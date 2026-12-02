@@ -62,9 +62,13 @@ impl MockModel {
                 "function": {"name": "todo", "arguments": "{\"operation\":\"create\",\"contents\":[\"write a poem\"]}"}
             }]})
         } else if scope.agent_id.as_deref() == Some("parent") && !has_tool_result {
+            let mut arguments = json!({"agent_id": "worker", "input": "child task"});
+            if scope.execution.is_none() {
+                arguments["session_id"] = json!("override");
+            }
             json!({"role": "assistant", "content": null, "tool_calls": [{
                 "id": "delegate", "type": "function",
-                "function": {"name": "agent", "arguments": "{\"agent_id\":\"worker\",\"input\":\"child task\",\"session_id\":\"override\"}"}
+                "function": {"name": "agent", "arguments": arguments.to_string()}
             }]})
         } else {
             json!({"role": "assistant", "content": "done"})
@@ -202,6 +206,76 @@ impl SingleAgentHook for SteerGate {
     }
 }
 
+fn prepare_coordinated_agent(
+    engine: &Engine,
+    home: &std::path::Path,
+    agent_id: &str,
+) -> anyhow::Result<(Arc<SessionCoordinator>, ExecutionHandle)> {
+    let target = PlanTarget::Agent {
+        agent_id: agent_id.into(),
+    };
+    let session = SessionCoordinator::new(
+        engine.clone(),
+        ContextData {
+            user_info: UserInfo {
+                user_id: UserId::new("alice")?,
+                name: None,
+            },
+            session_config: SessionConfig {
+                session_id: SessionId::new("chat")?,
+                name: "test".into(),
+                lifecycle: SessionLifecycle::Open,
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
+                target: target.clone(),
+                workspace: WorkspaceBinding {
+                    root: home.to_string_lossy().into_owned(),
+                    project_files: vec![],
+                },
+                options: ExecutionOptions::default(),
+                channels: vec![],
+            },
+            memory_view: MemoryView::default(),
+            latest_execution_view: None,
+        },
+    )?;
+    let execution = session.prepare(ExecutionSettings {
+        target,
+        workspace: home.to_string_lossy().into_owned(),
+        options: ExecutionOptions::default(),
+        definitions: vec![],
+    })?;
+    Ok((session, execution))
+}
+
+#[tokio::test]
+async fn coordinated_sub_agent_reuses_its_registered_definition() -> anyhow::Result<()> {
+    let (engine, home, _, calls) = fixture().await?;
+    let (session, execution) = prepare_coordinated_agent(&engine, &home, "parent")?;
+    let execution_id = execution.execution_id.clone();
+    let (env, _) = SingleAgentEnv::from_agent_id_with_user_id("parent", "delegate", "alice");
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::execute_session(&engine, execution, env.with_session_id("chat")),
+    )
+    .await??;
+
+    let view = session.execution(Some(&execution_id))?;
+    assert_eq!(view.status, ExecutionStatus::Succeeded);
+    assert_eq!(view.effective.definitions.len(), 2);
+    let observed_agents = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.ctx.scope().unwrap().agent_id.clone().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(observed_agents, ["parent", "worker", "parent"]);
+
+    engine.exit().await?;
+    tokio::fs::remove_dir_all(home).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn coordinated_agent_steer_records_application_and_rejection() -> anyhow::Result<()> {
     for (query, expected) in [
@@ -215,40 +289,7 @@ async fn coordinated_agent_steer_records_application_and_rejection() -> anyhow::
         });
         let (engine, home, _, calls) =
             fixture_with_hook(Some(Arc::new(SteerGateBuilder(gate.clone())))).await?;
-        let target = PlanTarget::Agent {
-            agent_id: "worker".into(),
-        };
-        let session = SessionCoordinator::new(
-            engine.clone(),
-            ContextData {
-                user_info: UserInfo {
-                    user_id: UserId::new("alice")?,
-                    name: None,
-                },
-                session_config: SessionConfig {
-                    session_id: SessionId::new("chat")?,
-                    name: "test".into(),
-                    lifecycle: SessionLifecycle::Open,
-                    created_at: Timestamp::now(),
-                    updated_at: Timestamp::now(),
-                    target: target.clone(),
-                    workspace: WorkspaceBinding {
-                        root: home.to_string_lossy().into_owned(),
-                        project_files: vec![],
-                    },
-                    options: ExecutionOptions::default(),
-                    channels: vec![],
-                },
-                memory_view: MemoryView::default(),
-                latest_execution_view: None,
-            },
-        )?;
-        let execution = session.prepare(ExecutionSettings {
-            target,
-            workspace: home.to_string_lossy().into_owned(),
-            options: ExecutionOptions::default(),
-            definitions: vec![],
-        })?;
+        let (session, execution) = prepare_coordinated_agent(&engine, &home, "worker")?;
         let execution_id = execution.execution_id.clone();
         let (env, _) = SingleAgentEnv::from_agent_id_with_user_id("worker", "first", "alice");
         let env = env.with_session_id("chat");

@@ -422,14 +422,11 @@ impl SingleAgentPlanBuilder {
                 !config.agent.desc.trim().is_empty(),
                 "sub-agent `{agent_id}` description cannot be empty"
             );
-            let agents_dir = self.home_dir.join("agents");
             agents.push(ResolvedSubAgent {
                 agent_id: agent_id.clone(),
                 desc: config.agent.desc,
-                source: SingleAgentSource::Paths {
-                    config: agents_dir.join(format!("{agent_id}_config.json")),
-                    prompt: agents_dir.join(format!("{agent_id}_prompt.txt")),
-                },
+                // Reuse the source that was pinned in this execution.
+                source,
             });
         }
         Ok(agents)

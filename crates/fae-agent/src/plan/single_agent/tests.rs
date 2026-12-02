@@ -349,9 +349,7 @@ mod tests {
         assert_eq!(agents[0].desc, "Research focused topics");
         assert!(matches!(
             &agents[0].source,
-            SingleAgentSource::Paths { config, prompt }
-                if config == &agents_dir.join("researcher_config.json")
-                    && prompt == &agents_dir.join("researcher_prompt.txt")
+            SingleAgentSource::AgentId(id) if id == "researcher"
         ));
         tokio::fs::remove_dir_all(home).await.unwrap();
     }
