@@ -19,7 +19,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 tokio-stream = { workspace = true }
 serde_yaml.workspace = true
-async-openai = {path = "../async-openai", version = "0.40.2",features = ["full"]}
+async-openai = {package = "fae-async-openai", path = "../async-openai", version = "0.40.2",features = ["full"]}
 fae-agent = {path = "../fae-agent", version = "0.1.0"}
 reqwest = { version = "0.13.3", features = ["json"] }
 rmcp = { version = "3.2.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }

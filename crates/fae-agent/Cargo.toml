@@ -20,7 +20,7 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 tokio-stream = { workspace = true }
 serde_yaml = { workspace = true }
-async-openai = {path = "../async-openai", version = "0.40.2",features = ["full"]}
+async-openai = {package = "fae-async-openai", path = "../async-openai", version = "0.40.2",features = ["full"]}
 pin-project = "1.1.10"
 dirs = "6.0.0"
 chrono = "0.4"

@@ -93,6 +93,16 @@ SDK 需要安装到后台服务使用的 Python 环境；使用虚拟环境时�
 
 ## 发布
 
+本仓库的 OpenAI fork 包名为 `fae-async-openai` 和 `fae-async-openai-macros`，目录及 Rust 导入名保持不变。首次发布时，在仓库根目录按依赖顺序执行，并等待前一个包在 crates.io 可用。若 Cargo 配置了 crates.io 镜像替换，且 `--registry crates-io` 报 `registry index was not found`，可用环境变量显式指定官方索引：
+
+```bash
+export CARGO_REGISTRIES_CRATES_IO_INDEX="sparse+https://index.crates.io/"
+cargo publish --registry crates-io -p fae-async-openai-macros
+cargo publish --registry crates-io -p fae-async-openai
+cargo publish --registry crates-io -p fae-agent
+cargo publish --registry crates-io -p fae-engine
+```
+
 [Release 工作流](.github/workflows/release.yml) 在推送 `v*` Tag 后并行编译五个平台；所有构建及 `fae --help` 检查成功后，统一创建 GitHub Release。Tag 必须与 `app/fae/Cargo.toml` 的版本一致：
 
 ```bash

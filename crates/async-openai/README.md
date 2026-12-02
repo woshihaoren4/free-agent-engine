@@ -1,16 +1,16 @@
 <div align="center">
-  <a href="https://docs.rs/async-openai">
+  <a href="https://docs.rs/fae-async-openai">
   <img width="50px" src="https://raw.githubusercontent.com/64bit/async-openai/assets/create-image-b64-json/img-1.png" />
   </a>
 </div>
-<h1 align="center"> async-openai </h1>
+<h1 align="center"> fae-async-openai </h1>
 <p align="center"> Async Rust library for OpenAI </p>
 <div align="center">
-    <a href="https://crates.io/crates/async-openai">
-    <img src="https://img.shields.io/crates/v/async-openai.svg" />
+    <a href="https://crates.io/crates/fae-async-openai">
+    <img src="https://img.shields.io/crates/v/fae-async-openai.svg" />
     </a>
-    <a href="https://docs.rs/async-openai">
-    <img src="https://docs.rs/async-openai/badge.svg" />
+    <a href="https://docs.rs/fae-async-openai">
+    <img src="https://docs.rs/fae-async-openai/badge.svg" />
     </a>
 </div>
 <div align="center">
@@ -19,7 +19,7 @@
 
 ## Overview
 
-`async-openai` is an unofficial Rust library for OpenAI, based on [OpenAI OpenAPI spec](https://github.com/openai/openai-openapi).
+`fae-async-openai` is the [Free Agent Engine](https://github.com/woshihaoren4/free-agent-engine) fork of [async-openai](https://github.com/64bit/async-openai), an unofficial Rust library for OpenAI based on [OpenAI OpenAPI spec](https://github.com/openai/openai-openapi).
   - Requests are retried with exponential backoff when [rate limited](https://platform.openai.com/docs/guides/rate-limits).
   - Ergonomic builder pattern for all request objects.
   - SSE streaming.
@@ -54,6 +54,15 @@
 
 ## Usage
 
+Add the fork using a dependency alias to keep existing `async_openai` imports:
+
+```toml
+[dependencies]
+async-openai = { package = "fae-async-openai", version = "0.40.2", features = ["full"] }
+```
+
+The Rust library name remains `async_openai`; macros are provided by `fae-async-openai-macros`.
+
 The library reads [API key](https://platform.openai.com/account/api-keys) from the environment variable `OPENAI_API_KEY`.
 
 ```bash
@@ -68,8 +77,8 @@ $Env:OPENAI_API_KEY='sk-...'
 
 Other official environment variables supported are: `OPENAI_ADMIN_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`
 
-- Visit [examples](https://github.com/64bit/async-openai/tree/main/examples) directory on how to use `async-openai`.
-- Visit [docs.rs/async-openai](https://docs.rs/async-openai) for docs.
+- Visit the upstream [examples](https://github.com/64bit/async-openai/tree/main/examples) directory on how to use the API.
+- Visit [docs.rs/fae-async-openai](https://docs.rs/fae-async-openai) for docs.
 
 
 ## Image Generation Example
@@ -243,7 +252,7 @@ Support for webhook includes event types, signature verification, and building w
 
 ## Middleware
 
-Middleware is supported via Tower ecosystem, which can be enabled with `middleware` feature. See [middleware](https://github.com/64bit/async-openai/blob/main/async-openai/MIDDLEWARE.md) for more detail.
+Middleware is supported via Tower ecosystem, which can be enabled with `middleware` feature. See [middleware](MIDDLEWARE.md) for more detail.
 
 ## Contributing
 

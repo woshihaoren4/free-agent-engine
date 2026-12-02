@@ -1,15 +1,18 @@
 [package]
-name = "async-openai"
+name = "fae-async-openai"
 version = "0.40.2"
 authors = ["Himanshu Neema"]
 categories = ["api-bindings", "web-programming", "asynchronous"]
 keywords = ["openai", "async", "openapi", "ai"]
-description = "Rust library for OpenAI"
+description = "FAE fork of the async-openai Rust library for OpenAI"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/64bit/async-openai"
-repository = "https://github.com/64bit/async-openai"
+homepage = "https://github.com/woshihaoren4/free-agent-engine"
+repository = "https://github.com/woshihaoren4/free-agent-engine"
+
+[lib]
+name = "async_openai"
 
 [features]
 default = ["rustls"]
@@ -163,7 +166,7 @@ bytes = { version = "1.11", optional = true }
 
 # API dependencies - only needed when API features are enabled
 # We use a feature gate to enable these when any API feature is enabled
-async-openai-macros = { path = "../async-openai-macros", version = "0.3.0", optional = true }
+async-openai-macros = { package = "fae-async-openai-macros", path = "../async-openai-macros", version = "0.3.0", optional = true }
 base64 = { version = "0.22", optional = true }
 futures = { version = "0.3", optional = true }
 rand = { version = "0.9", optional = true }
