@@ -131,7 +131,7 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                                 Err(anyhow::anyhow!("Lark channel requires gateway authentication"))
                             } else { Ok(()) };
                             match validation {
-                                Ok(()) => registry.create(request.clone(), principal.clone(), out.clone()).await,
+                                Ok(()) => registry.create(request.clone(), principal.clone(), out.clone(), route == crate::protocol::TUI_SESSION_ROUTE).await,
                                 Err(error) => Err(ProtocolError::new("forbidden", error)),
                             }
                         } else {

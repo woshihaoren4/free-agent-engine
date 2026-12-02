@@ -354,6 +354,7 @@ impl Registry {
         request: Message,
         principal: Option<LarkPrincipal>,
         out: Outbound,
+        use_configured_session: bool,
     ) -> Result<(Key, mpsc::Sender<Command>), ProtocolError> {
         let RequestPayload::SessionCreate(create) = request
             .as_request()
@@ -364,7 +365,7 @@ impl Registry {
                 "Expected session/create",
             ));
         };
-        // A create never resumes or subscribes. An explicit existing SID is resolved by get.
+        let mut configured_session = None;
         let builder = SingleAgentPlanBuilder::with_home_dir(&self.home);
         let (target, user, model, definition) = match &create.target {
             PlanTarget::Agent { agent_id } => {
@@ -373,6 +374,9 @@ impl Registry {
                     .load_config(&source)
                     .await
                     .map_err(|e| ProtocolError::new("config_not_found", e))?;
+                if use_configured_session && principal.is_none() {
+                    configured_session = Some(config.agent.session_id);
+                }
                 (
                     config.agent.name.clone(),
                     principal
@@ -430,9 +434,11 @@ impl Registry {
             out.send(fae_agent::protocol::ServerFrame::Response(response));
             return Ok(entry);
         }
+        let use_configured_session = configured_session.is_some();
         let session = principal
             .as_ref()
             .map(crate::lark::identity::session_id)
+            .or(configured_session)
             .unwrap_or_else(wd_tools::uuid::v4);
         let key = Key {
             kind: match create.target {
@@ -446,6 +452,44 @@ impl Registry {
             session: session.clone(),
         };
         SessionRuntimeCheck::validate(&self.home, &key)?;
+        if use_configured_session {
+            let existing = {
+                let state = self.state.lock().unwrap();
+                state
+                    .entries
+                    .values()
+                    .find(|entry| entry.key.session == session && entry.open.binding.is_none())
+                    .map(|entry| {
+                        if entry.key != key || entry.closing {
+                            return Err(ProtocolError::new(
+                                "session_binding_conflict",
+                                "Configured session is closing or belongs to another target or user",
+                            ));
+                        }
+                        let handle = entry.handle.as_ref().ok_or_else(|| {
+                            ProtocolError::new(
+                                "session_not_found",
+                                "Configured session is still starting",
+                            )
+                        })?;
+                        Ok((handle.clone(), entry.tx.clone()))
+                    })
+                    .transpose()?
+            };
+            if let Some((handle, tx)) = existing {
+                use fae_agent::protocol::{ResponseMessage, ResponsePayload, ServerFrame};
+                let response = ResponseMessage::success(
+                    &request,
+                    Some(handle.key().session_id),
+                    "OK",
+                    Some(ResponsePayload::SessionCreate(handle.read_summary())),
+                )
+                .map_err(|e| ProtocolError::new("internal_error", e))?;
+                out.send(ServerFrame::Response(response.clone()));
+                requests.push(rid, content, response);
+                return Ok((key, tx));
+            }
+        }
         let store = SessionWorkspace::new(&self.home, &key)?;
         let workspace =
             store.resolve(create.workspace.as_deref().map(std::path::Path::new), None)?;
@@ -467,11 +511,10 @@ impl Registry {
                     "At most 32 sessions may be retained",
                 ));
             }
-            if state
-                .entries
-                .values()
-                .any(|e| e.key.session == session && e.key.user == user)
-            {
+            if state.entries.values().any(|e| {
+                e.key.session == session
+                    && (e.key.user == user || (use_configured_session && e.open.binding.is_none()))
+            }) {
                 return Err(ProtocolError::new(
                     "session_binding_conflict",
                     "Session already exists; use get",

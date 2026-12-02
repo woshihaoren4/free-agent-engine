@@ -224,7 +224,29 @@ impl Client {
         principal: Option<LarkPrincipal>,
         resume: Option<SubscribeRequest>,
     ) -> anyhow::Result<Self> {
-        let route = if principal.is_some() {
+        Self::open_session(home, config, create, session_id, principal, resume, false).await
+    }
+
+    pub(crate) async fn open_tui_default(
+        home: &Path,
+        config: &ServerConfig,
+        create: SessionCreateRequest,
+    ) -> anyhow::Result<Self> {
+        Self::open_session(home, config, create, None, None, None, true).await
+    }
+
+    async fn open_session(
+        home: &Path,
+        config: &ServerConfig,
+        create: SessionCreateRequest,
+        session_id: Option<String>,
+        principal: Option<LarkPrincipal>,
+        resume: Option<SubscribeRequest>,
+        tui_default: bool,
+    ) -> anyhow::Result<Self> {
+        let route = if tui_default {
+            crate::protocol::TUI_SESSION_ROUTE
+        } else if principal.is_some() {
             "/api/0.1.0/lark/session"
         } else {
             "/api/0.1.0/session"
@@ -273,7 +295,9 @@ impl Client {
             ResponsePayload::SessionGet(info) | ResponsePayload::SessionCreate(info) => info,
             _ => anyhow::bail!("Expected session summary"),
         };
-        if candidate.is_some() && principal.is_none() && resume.is_none() {
+        let selected_local =
+            tui_default || (candidate.is_some() && principal.is_none() && resume.is_none());
+        if selected_local {
             anyhow::ensure!(
                 info.session_config.target == create.target,
                 "session_conflict: Existing Session has a different target"
@@ -291,7 +315,7 @@ impl Client {
             pending: VecDeque::new(),
             replay_gap: false,
         };
-        if candidate.is_some() && client.principal.is_none() && resume.is_none() {
+        if selected_local {
             if let Some(workspace) = &create.workspace {
                 if workspace != &client.info.session_config.workspace.root {
                     let ResponsePayload::SessionConfigUpdate(updated) = client

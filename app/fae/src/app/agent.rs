@@ -1,4 +1,5 @@
 use super::{
+    agent_history::{DEFAULT_LIMIT, HistoryCursor},
     args::{AgentArgs, ColorChoice},
     client::{Client, outcome_result, text_content},
     paths,
@@ -84,6 +85,48 @@ async fn start(
         .await?;
     Ok(())
 }
+
+fn history_path(home: &Path, client: &Client) -> anyhow::Result<PathBuf> {
+    let PlanTarget::Agent { agent_id } = &client.info.session_config.target else {
+        anyhow::bail!("Expected an Agent session");
+    };
+    Ok(
+        fae_engine::SessionRuntime::with_host_dir(home).session_path(
+            agent_id,
+            client.info.user_info.user_id.as_str(),
+            client.sid(),
+        )?,
+    )
+}
+
+async fn load_history(
+    ui: &mut TerminalUi,
+    client: &Client,
+    home: &Path,
+    cursor: &mut HistoryCursor,
+    limit: usize,
+    reveal: bool,
+) -> anyhow::Result<bool> {
+    let messages = cursor.load(history_path(home, client)?, limit).await?;
+    if messages.is_empty() {
+        return Ok(false);
+    }
+    ui.prepend_history(messages, reveal);
+    Ok(true)
+}
+
+fn history_limit(argument: &str) -> anyhow::Result<usize> {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Ok(DEFAULT_LIMIT);
+    }
+    argument
+        .parse::<usize>()
+        .ok()
+        .filter(|&limit| limit > 0)
+        .ok_or_else(|| anyhow::anyhow!("Usage: /session history [positive number]"))
+}
+
 pub async fn run(
     args: AgentArgs,
     home: &Path,
@@ -102,9 +145,8 @@ pub async fn run(
         options: Default::default(),
         channels: vec![],
     };
-    let mut client =
-        Client::open(home, config, create.clone(), args.session_id, None, None).await?;
     if !args.prompt.is_empty() {
+        let mut client = Client::open(home, config, create, args.session_id, None, None).await?;
         let (input, options) = prompt(args.prompt.join(" "), vec![])?;
         start(&mut client, input, options).await?;
         return super::output::stream(&mut client, false).await;
@@ -112,6 +154,11 @@ pub async fn run(
     let (agent_config, _) = fae_agent::SingleAgentPlanBuilder::with_home_dir(home)
         .load_config(&fae_agent::SingleAgentSource::AgentId(id))
         .await?;
+    let mut client = if let Some(session_id) = args.session_id {
+        Client::open(home, config, create.clone(), Some(session_id), None, None).await?
+    } else {
+        Client::open_tui_default(home, config, create.clone()).await?
+    };
     let mut ui = TerminalUi::new(
         Mode::Agent,
         &client.info.session_config.name,
@@ -121,6 +168,12 @@ pub async fn run(
         color.enabled(),
         no_alt_screen,
     )?;
+    let mut history = HistoryCursor::default();
+    if let Err(error) =
+        load_history(&mut ui, &client, home, &mut history, DEFAULT_LIMIT, false).await
+    {
+        ui.push_error(format!("Could not load conversation history: {error:#}"));
+    }
     loop {
         if client.active().is_some() {
             match run_round(&mut ui, &mut client, true).await {
@@ -135,28 +188,56 @@ pub async fn run(
         };
         match text.as_str() {
             "/exit" | "/quit" => { let _ = client.close().await; return Ok(()); }
-            "/clear" => ui.clear_transcript(),
+            "/clear" => {
+                ui.clear_transcript();
+                let reset = async { Ok::<_, anyhow::Error>(
+                    HistoryCursor::at_end(&history_path(home, &client)?).await?
+                ) }.await;
+                match reset {
+                    Ok(cursor) => history = cursor,
+                    Err(error) => ui.push_error(format!("Could not reset conversation history position: {error:#}")),
+                }
+            }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
             "/help" | "/session -h" | "/session --help" => ui.push_system(
-                "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
+                "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),
             },
             "/clean" | "/session clean" => match client.request(RequestPayload::SessionConversationClear(Empty {})).await {
-                Ok(_) => { ui.clear_transcript(); ui.push_notice(format!("session: {}", client.sid())); }
+                Ok(_) => { ui.clear_transcript(); history = HistoryCursor::at_start(); ui.push_notice(format!("session: {}", client.sid())); }
                 Err(error) => ui.push_error(format!("{error:#}")),
             },
             "/session new" => {
                 match Client::open(home, config, create.clone(), None, None, None).await {
-                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); ui.set_subject(client.sid()); }
+                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); history = HistoryCursor::at_start(); ui.set_subject(client.sid()); }
                     Err(error) => ui.push_error(format!("{error:#}")),
                 }
             }
             value if value.starts_with("/session id=") => {
                 let id = value.trim_start_matches("/session id=");
                 match Client::open(home, config, create.clone(), Some(id.into()), None, None).await {
-                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); ui.set_subject(client.sid()); }
+                    Ok(new) => {
+                        let _ = client.close().await;
+                        client = new;
+                        ui.clear_transcript();
+                        ui.set_subject(client.sid());
+                        history = HistoryCursor::default();
+                        if let Err(error) = load_history(&mut ui, &client, home, &mut history, DEFAULT_LIMIT, false).await {
+                            ui.push_error(format!("Could not load conversation history: {error:#}"));
+                        }
+                    }
                     Err(error) => ui.push_error(format!("{error:#}")),
+                }
+            }
+            value if value.strip_prefix("/session history").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) => {
+                match history_limit(&value["/session history".len()..]) {
+                    Ok(limit) => match load_history(&mut ui, &client, home, &mut history, limit, true).await {
+                        Ok(true) => {}
+                        Ok(false) => ui.push_notice("No older conversation messages"),
+                        Err(error) => ui.push_error(format!("Could not load conversation history: {error:#}")),
+                    }
+                    Err(error) => ui.push_error(error.to_string()),
                 }
             }
             value if value.starts_with('/') && !value.starts_with("/todo ") => ui.push_error("Unknown command. Use /help."),

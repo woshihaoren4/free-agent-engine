@@ -267,6 +267,50 @@ impl TerminalUi {
         self.scroll_from_bottom = 0;
     }
 
+    pub(crate) fn prepend_history(
+        &mut self,
+        messages: Vec<fae_agent::SessionMessage>,
+        reveal: bool,
+    ) {
+        let restored = messages.into_iter().filter_map(|message| {
+            use fae_agent::SessionMessageRole::*;
+            let mut content = message.content;
+            match message.role {
+                User => {
+                    if let Some(images) = message.images.filter(|images| !images.is_empty()) {
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        content.push_str(&format!("[Images: {}]", images.len()));
+                    }
+                    Some(Message::new(
+                        MessageKind::User,
+                        user_title(&self.agent_name),
+                        content,
+                        None,
+                    ))
+                }
+                Assistant => {
+                    let mut restored = Message::new(
+                        MessageKind::Assistant,
+                        agent_title(&self.agent_name, "Assistant"),
+                        content,
+                        None,
+                    );
+                    restored.render_markdown = true;
+                    Some(restored)
+                }
+                Summary => None,
+            }
+        });
+        self.messages.splice(..0, restored);
+        if reveal {
+            let area = frame_areas(self.terminal.get_frame().area(), &self.composer)[1];
+            let paragraph = transcript_paragraph(&self.messages, self.color, self.spinner);
+            self.scroll_from_bottom = transcript_scroll_limit(&paragraph, area);
+        }
+    }
+
     pub fn push_steer(&mut self, content: impl Into<String>) {
         self.finish_stream();
         self.messages.push(Message::new(
@@ -1274,15 +1318,22 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
 }
 
 fn draw_transcript(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
-    let text = transcript_text(view.messages, view.color, view.spinner);
-    let paragraph = Paragraph::new(text)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().padding(Padding::horizontal(1)));
-    let width = area.width.saturating_sub(2);
-    let total_lines = paragraph.line_count(width).min(u16::MAX as usize) as u16;
-    let max_scroll = total_lines.saturating_sub(area.height);
+    let paragraph = transcript_paragraph(view.messages, view.color, view.spinner);
+    let max_scroll = transcript_scroll_limit(&paragraph, area);
     let scroll = max_scroll.saturating_sub(view.scroll_from_bottom.min(max_scroll));
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+fn transcript_paragraph(messages: &[Message], color: bool, spinner: usize) -> Paragraph<'_> {
+    Paragraph::new(transcript_text(messages, color, spinner))
+        .wrap(Wrap { trim: false })
+        .block(Block::default().padding(Padding::horizontal(1)))
+}
+
+fn transcript_scroll_limit(paragraph: &Paragraph<'_>, area: Rect) -> u16 {
+    let width = area.width.saturating_sub(2);
+    let total_lines = paragraph.line_count(width).min(u16::MAX as usize) as u16;
+    total_lines.saturating_sub(area.height)
 }
 
 fn draw_composer(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {

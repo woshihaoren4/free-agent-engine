@@ -127,7 +127,10 @@ pub async fn upgrade(
                     && !request.headers().contains_key("origin")
                     && matches!(
                         request.uri().path(),
-                        "/api/0.1.0/control" | "/api/0.1.0/session" | "/api/0.1.0/lark/session"
+                        "/api/0.1.0/control"
+                            | "/api/0.1.0/session"
+                            | "/api/0.1.0/lark/session"
+                            | crate::protocol::TUI_SESSION_ROUTE
                     );
                 if !accepted {
                     return Err(Response::builder()

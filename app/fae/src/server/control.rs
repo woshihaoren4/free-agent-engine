@@ -343,7 +343,10 @@ class Echo(ChainRuntime):
             "api_version":"0.1.0","request_id":"create","event":"/request/session/create",
             "payload":{"name":"Report","default":true},"session":null,"plan":{"plan_id":"report_plan"}
         })).unwrap().into_message().unwrap();
-        let (key, commands) = registry.create(create, None, out.clone()).await.unwrap();
+        let (key, commands) = registry
+            .create(create, None, out.clone(), false)
+            .await
+            .unwrap();
         let _ = received.recv().await.unwrap();
         let handle = registry.state.lock().unwrap().entries[&key.logical()]
             .handle

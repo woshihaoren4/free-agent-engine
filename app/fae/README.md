@@ -522,6 +522,8 @@ cargo run -p fae -- agent \
 Use `/todo <message>` to run that message in single-agent todo mode. Available
 session commands also include `/help`, `/status`, `/clear`, `/exit`,
 `/session new`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).
+The TUI restores the 10 most recent messages when opening a session.
+Use `/session history` to load 10 older messages, or `/session history 100` to load 100.
 `/stop` cancels the active round and returns to the prompt without leaving the session;
 it is ignored when idle.
 Cleaning removes this session's history and the agent/user's shared todos;
