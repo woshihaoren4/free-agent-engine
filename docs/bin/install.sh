@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_NAME="${BIN_NAME:-fae}"
-BASE_URL="${FAE_INSTALL_BASE_URL:-https://woshihaoren4.github.io/free-agent-engine/bin}"
-SKILLS_BASE_URL="${FAE_SKILLS_BASE_URL:-${BASE_URL%/bin}/skills}"
-DRAWIO_SKILL_URL="${FAE_DRAWIO_SKILL_URL:-${SKILLS_BASE_URL}/drawio-skill.zip}"
-AGENT_PROMPT_URL="${FAE_AGENT_PROMPT_URL:-${BASE_URL%/bin}/agents/fae_prompt.txt}"
-
 die() {
   echo "fae install: $*" >&2
   exit 1
@@ -14,24 +8,24 @@ die() {
 
 os="$(uname -s)"
 arch="$(uname -m)"
-case "${os}" in
-  Darwin)
-    [[ "${arch}" == "arm64" ]] || die "macOS package currently supports arm64 only; detected ${arch}"
-    platform="mac"
-    ;;
-  Linux)
-    [[ "${arch}" == "x86_64" ]] || die "Linux package currently supports x86_64 only; detected ${arch}"
-    platform="linux"
+case "${os}:${arch}" in
+  Darwin:arm64|Darwin:aarch64) platform="aarch64-apple-darwin" ;;
+  Darwin:x86_64) platform="x86_64-apple-darwin" ;;
+  Linux:x86_64|Linux:amd64) platform="x86_64-unknown-linux-gnu" ;;
+  Linux:aarch64|Linux:arm64) platform="aarch64-unknown-linux-gnu" ;;
+  MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64)
+    native_arch="${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-AMD64}}"
+    [[ "${native_arch}" == "AMD64" ]] ||
+      die "unsupported system/architecture: Windows/${native_arch}; supported: Windows x64"
+    platform="x86_64-pc-windows-msvc"
     ;;
   *)
-    die "unsupported system: ${os}"
+    die "unsupported system/architecture: ${os}/${arch}; supported: Linux x86_64/ARM64, macOS Intel/Apple Silicon, Windows x64"
     ;;
 esac
 
 download() {
-  local url="$1"
-  local output="$2"
-
+  local url="$1" output="$2"
   if command -v curl >/dev/null 2>&1; then
     if [[ "${url}" == https://* ]]; then
       curl --proto '=https' --tlsv1.2 -fsSL "${url}" -o "${output}"
@@ -63,145 +57,86 @@ expand_home() {
   esac
 }
 
-install_dir="/usr/local/bin"
+version="${FAE_VERSION:-latest}"
+repository="${FAE_RELEASE_REPOSITORY:-woshihaoren4/free-agent-engine}"
+if [[ "${version}" == "latest" ]]; then
+  release_url="https://github.com/${repository}/releases/latest/download"
+else
+  [[ "${version}" == v* ]] || version="v${version}"
+  release_url="https://github.com/${repository}/releases/download/${version}"
+fi
+base_url="${FAE_INSTALL_BASE_URL:-${release_url}}"
+archive_name="fae-${platform}.zip"
+bin_name="fae"
+default_install_dir="/usr/local/bin"
+if [[ "${platform}" == *-windows-msvc ]]; then
+  bin_name="fae.exe"
+  default_install_dir="${HOME}/.local/bin"
+fi
+install_dir="$(expand_home "${FAE_INSTALL_DIR:-${default_install_dir}}")"
 fae_host="$(expand_home "${FAE_HOST:-${HOME}/.fae}")"
 skills_dir="$(expand_home "${FAE_SKILLS_DIR:-${fae_host}/skills}")"
 agents_dir="${fae_host}/agents"
-skill_files=(
-  "fae-agent/SKILL.md"
-  "fae-agent/references/agent-api.md"
-  "fae-agent/references/lark-gateway.md"
-  "fae-agent/references/recipes.md"
-  "fae-workflow/SKILL.md"
-  "fae-workflow/references/recipes.md"
-  "fae-workflow/references/workflow-api.md"
-  "weather/SKILL.md"
-)
+command -v unzip >/dev/null 2>&1 || die "unzip is required to extract the release package"
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "${tmp_dir}"' EXIT
-tmp_bin="${tmp_dir}/${BIN_NAME}"
-tmp_checksum="${tmp_dir}/${BIN_NAME}.sha256"
-
-script_path="${BASH_SOURCE[0]:-}"
-if [[ -n "${script_path}" && -f "${script_path}" ]]; then
-  script_dir="$(cd -- "$(dirname -- "${script_path}")" && pwd)"
-  local_bin="${script_dir}/${platform}/${BIN_NAME}"
-  local_skills_dir="${script_dir}/../skills"
-  local_agent_prompt="${script_dir}/../agents/fae_prompt.txt"
+archive="${tmp_dir}/${archive_name}"
+checksum="${archive}.sha256"
+if [[ -n "${FAE_INSTALL_PACKAGE_DIR:-}" ]]; then
+  cp "${FAE_INSTALL_PACKAGE_DIR}/${archive_name}" "${archive}" ||
+    die "release package not found: ${FAE_INSTALL_PACKAGE_DIR}/${archive_name}"
+  cp "${FAE_INSTALL_PACKAGE_DIR}/${archive_name}.sha256" "${checksum}" ||
+    die "checksum file not found for ${archive_name}"
 else
-  local_bin=""
-  local_skills_dir=""
-  local_agent_prompt=""
+  echo "Downloading ${base_url%/}/${archive_name}"
+  download "${base_url%/}/${archive_name}" "${archive}" ||
+    die "release package unavailable for ${os}/${arch} (${version}): ${archive_name}"
+  download "${base_url%/}/${archive_name}.sha256" "${checksum}" ||
+    die "checksum file unavailable for ${archive_name}"
 fi
 
-if [[ -n "${local_bin}" && -f "${local_bin}" ]]; then
-  cp "${local_bin}" "${tmp_bin}"
-  local_checksum="${local_bin}.sha256"
-  [[ -f "${local_checksum}" ]] ||
-    die "checksum file not found: ${local_checksum}"
-  cp "${local_checksum}" "${tmp_checksum}"
-else
-  url="${BASE_URL}/${platform}/${BIN_NAME}"
-  echo "Downloading ${url}"
-  download "${url}" "${tmp_bin}" ||
-    die "failed to download ${url}"
-  download "${url}.sha256" "${tmp_checksum}" ||
-    die "failed to download ${url}.sha256"
-fi
-
-expected_hash="$(awk 'NF { print $1; exit }' "${tmp_checksum}")"
+expected_hash="$(awk 'NF { print $1; exit }' "${checksum}")"
 [[ "${expected_hash}" =~ ^[[:xdigit:]]{64}$ ]] ||
-  die "invalid checksum received for ${BIN_NAME}"
-actual_hash="$(sha256 "${tmp_bin}")"
+  die "invalid checksum received for ${archive_name}"
+expected_hash="$(printf '%s' "${expected_hash}" | tr '[:upper:]' '[:lower:]')"
+actual_hash="$(sha256 "${archive}")"
 [[ "${actual_hash}" == "${expected_hash}" ]] ||
-  die "checksum verification failed for ${BIN_NAME}"
-
-tmp_skills_dir="${tmp_dir}/skills"
-for skill_file in "${skill_files[@]}"; do
-  tmp_skill="${tmp_skills_dir}/${skill_file}"
-  mkdir -p "$(dirname -- "${tmp_skill}")"
-  if [[ -n "${local_skills_dir}" && -f "${local_skills_dir}/${skill_file}" ]]; then
-    cp "${local_skills_dir}/${skill_file}" "${tmp_skill}"
-  else
-    download "${SKILLS_BASE_URL}/${skill_file}" "${tmp_skill}" ||
-      die "failed to download skill file ${skill_file}"
-  fi
-  [[ -s "${tmp_skill}" ]] ||
-    die "downloaded skill file is empty: ${skill_file}"
+  die "checksum verification failed for ${archive_name}"
+package_dir="${tmp_dir}/package"
+unzip -q "${archive}" -d "${package_dir}" || die "failed to extract ${archive_name}"
+[[ -s "${package_dir}/${bin_name}" ]] || die "release package does not contain ${bin_name}"
+[[ -s "${package_dir}/agents/fae_prompt.txt" ]] || die "release package does not contain the default agent prompt"
+for skill in fae-agent fae-workflow weather drawio-skill; do
+  [[ -s "${package_dir}/skills/${skill}/SKILL.md" ]] ||
+    die "release package does not contain skill ${skill}"
 done
 
-tmp_drawio_skill_zip="${tmp_dir}/drawio-skill.zip"
-if [[ -n "${local_skills_dir}" && -f "${local_skills_dir}/drawio-skill.zip" ]]; then
-  cp "${local_skills_dir}/drawio-skill.zip" "${tmp_drawio_skill_zip}"
-else
-  download "${DRAWIO_SKILL_URL}" "${tmp_drawio_skill_zip}" ||
-    die "failed to download drawio skill archive"
-fi
-[[ -s "${tmp_drawio_skill_zip}" ]] ||
-  die "downloaded drawio skill archive is empty"
-command -v unzip >/dev/null 2>&1 ||
-  die "unzip is required to install the drawio skill"
-unzip -q "${tmp_drawio_skill_zip}" "drawio-skill/*" -d "${tmp_skills_dir}" ||
-  die "failed to extract drawio skill archive"
-[[ -s "${tmp_skills_dir}/drawio-skill/SKILL.md" ]] ||
-  die "drawio skill archive does not contain drawio-skill/SKILL.md"
-
-tmp_agent_prompt="${tmp_dir}/fae_prompt.txt"
-if [[ -n "${local_agent_prompt}" && -f "${local_agent_prompt}" ]]; then
-  cp "${local_agent_prompt}" "${tmp_agent_prompt}"
-else
-  download "${AGENT_PROMPT_URL}" "${tmp_agent_prompt}" ||
-    die "failed to download default agent prompt"
-fi
-[[ -s "${tmp_agent_prompt}" ]] ||
-  die "default agent prompt is empty"
-
-target="${install_dir}/${BIN_NAME}"
+target="${install_dir}/${bin_name}"
 if [[ -d "${install_dir}" && -w "${install_dir}" ]]; then
-  install -m 755 "${tmp_bin}" "${target}"
-elif [[ "$(id -u)" -eq 0 ]]; then
-  mkdir -p "${install_dir}"
-  install -m 755 "${tmp_bin}" "${target}"
+  install -m 755 "${package_dir}/${bin_name}" "${target}"
+elif mkdir -p "${install_dir}" 2>/dev/null && [[ -w "${install_dir}" ]]; then
+  install -m 755 "${package_dir}/${bin_name}" "${target}"
 elif command -v sudo >/dev/null 2>&1; then
-  echo "Installing ${BIN_NAME} to ${install_dir} requires administrator privileges."
+  echo "Installing ${bin_name} to ${install_dir} requires administrator privileges."
   sudo mkdir -p "${install_dir}"
-  sudo install -m 755 "${tmp_bin}" "${target}"
+  sudo install -m 755 "${package_dir}/${bin_name}" "${target}"
 else
-  die "administrator privileges are required to install ${target}; sudo is not available"
+  die "cannot write ${install_dir}; set FAE_INSTALL_DIR to a writable directory or install sudo"
 fi
 
-for skill_file in "${skill_files[@]}"; do
-  skill_target="${skills_dir}/${skill_file}"
-  mkdir -p "$(dirname -- "${skill_target}")" ||
-    die "cannot create skill directory under ${skills_dir}"
-  install -m 644 "${tmp_skills_dir}/${skill_file}" "${skill_target}" ||
-    die "cannot install skill file ${skill_target}"
-done
-
-drawio_skill_target="${skills_dir}/drawio-skill"
-mkdir -p "${drawio_skill_target}" ||
-  die "cannot create drawio skill directory ${drawio_skill_target}"
-cp -R "${tmp_skills_dir}/drawio-skill/." "${drawio_skill_target}/" ||
-  die "cannot install drawio skill to ${drawio_skill_target}"
-
+mkdir -p "${skills_dir}" "${agents_dir}"
+cp -R "${package_dir}/skills/." "${skills_dir}/"
 agent_prompt_target="${agents_dir}/fae_prompt.txt"
-mkdir -p "${agents_dir}" ||
-  die "cannot create agent directory ${agents_dir}"
 if [[ -e "${agent_prompt_target}" ]]; then
   echo "Preserved existing agent prompt at ${agent_prompt_target}"
 else
-  install -m 644 "${tmp_agent_prompt}" "${agent_prompt_target}" ||
-    die "cannot install agent prompt ${agent_prompt_target}"
-  echo "Installed default agent prompt to ${agent_prompt_target}"
+  install -m 644 "${package_dir}/agents/fae_prompt.txt" "${agent_prompt_target}"
 fi
-
-echo "Installed ${BIN_NAME} to ${target} (checksum verified)"
+echo "Installed ${bin_name} to ${target} (checksum verified)"
 echo "Installed bundled skills to ${skills_dir}"
-
-cat <<EOF
-
-Initialize the default agent, set OPENAI_API_KEY, and run:
-  fae init
-  fae
-EOF
+case ":${PATH}:" in
+  *":${install_dir}:"*) ;;
+  *) echo "Add ${install_dir} to PATH before running fae." ;;
+esac
+echo "Set OPENAI_API_KEY, then run: fae init && fae"

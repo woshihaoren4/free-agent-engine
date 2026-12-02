@@ -1,16 +1,26 @@
 # Free Agent Engine（风筝）
 
-FAE 是一个用 Rust 编写的 Agent 运行框架。用 `fae` CLI 可以配置和运行 Agent、在终端交互，或执行定义好的 Workflow；也可以把引擎嵌入 Rust 应用，或用 Python 插件扩展它。
+FAE 是一个用 Rust 编写的 Agent 运行框架。恰如其名，FAE是一个绝对自由的框架， 用 `fae` CLI 可以配置和运行 Agent、在终端交互，或执行定义好的 Workflow；也可以把引擎嵌入 Rust 应用，或用 Python 插件扩展它。
 
 单个 Agent 按 ReAct 方式运行：模型可以调用工具、读取结果，再决定下一步。Agent 可配置 Prompt、内置工具、Skill、MCP、子 Agent 和 Workflow。需要按明确步骤执行时，可以用 JSON 定义 Workflow，编排 Agent、工具和子流程，支持条件分支、并行分支和有界循环。
 
 ## 快速上手
 
-安装包支持 Apple Silicon macOS（`arm64`）和 Linux（`x86_64`）。[安装脚本](docs/bin/install.sh) 会校验二进制文件的 SHA-256，并将 `fae` 安装到 `/usr/local/bin`。
+安装包支持 Linux x86_64 / ARM64、macOS Intel / Apple Silicon 和 Windows x64。安装脚本自动选择当前系统与架构对应的 GitHub Release 包，校验 SHA-256，并安装程序、Skills 和默认 Prompt；不支持的平台会报错。
+
+Linux / macOS（需要 `curl` 和 `unzip`，默认安装到 `/usr/local/bin`）：
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSfL https://woshihaoren4.github.io/free-agent-engine/bin/install.sh | bash
 ```
+
+Windows x64（PowerShell，默认安装到 `%LOCALAPPDATA%\fae\bin` 并添加到用户 PATH）：
+
+```powershell
+Invoke-RestMethod https://woshihaoren4.github.io/free-agent-engine/bin/install.ps1 | Invoke-Expression
+```
+
+默认安装最新稳定 Release。设置 `FAE_VERSION=0.1.0` 可安装指定版本，`FAE_INSTALL_DIR` 可指定程序目录，`FAE_HOST` 和 `FAE_SKILLS_DIR` 可指定配置和 Skills 目录。已有的 `fae_prompt.txt` 会保留。安装脚本也可从 [Bash 源码](docs/bin/install.sh) 或 [PowerShell 源码](docs/bin/install.ps1) 下载后执行。
 
 先设置模型凭据，再初始化并启动。使用 OpenAI 兼容服务时，按需设置 `OPENAI_BASE_URL`，并用 `fae init --model <模型名>` 选择该服务提供的模型。
 
@@ -18,14 +28,11 @@ curl --proto '=https' --tlsv1.2 -sSfL https://woshihaoren4.github.io/free-agent-
 export OPENAI_API_KEY="你的 API Key"
 fae init
 fae                          # 打开交互终端
-fae agent "用一句话介绍 FAE"  # 执行一轮并将回复输出到终端
 ```
 
-默认 Agent 的配置在 `~/.fae/agents/fae_config.json`，可用同目录下的 `fae_prompt.txt` 定义角色和行为。CLI 默认以当前目录为工作区，可用 `--workspace` 指定其他目录；`--fae-home` 或 `FAE_HOST` 可切换实例目录。
+<br />
 
-从源码使用时，在仓库根目录运行 `cargo run -p fae -- init` 和 `cargo run -p fae`，同样先设置模型凭据。更多命令见 [CLI 文档](app/fae/README.md)；第一个 JSON 流程见 [Workflow 最小示例](docs/skills/fae-workflow/SKILL.md#最小配置)。
-
-## 架构
+# 架构
 
 ```mermaid
 flowchart LR
@@ -58,11 +65,11 @@ Rust 集成可从 [`fae-agent`](crates/fae-agent/src/lib.rs) 的 Plan、Runtime 
 
 **Python 插件** 由 CLI 安装，可提供 Hook，也可注册全新的 Plan 或 Runtime。当前支持 Python 3.10+：
 
-| 扩展点 | 用途 | 模式 |
-| --- | --- | --- |
+| 扩展点                                       | 用途                    | 模式                 |
+| ----------------------------------------- | --------------------- | ------------------ |
 | `SingleAgentHook`、`ToolsHook`、`ModelHook` | 定制 Agent 生命周期、工具或模型调用 | `direct` / `chain` |
-| `Plan` | 实现新的任务编排逻辑 | `chain` |
-| `Runtime` | 注册并执行新的任务类型 | `direct` / `chain` |
+| `Plan`                                    | 实现新的任务编排逻辑            | `chain`            |
+| `Runtime`                                 | 注册并执行新的任务类型           | `direct` / `chain` |
 
 `direct` 由 Rust 按安装顺序调用各插件；`chain` 在 Python 中通过 `await next(...)` 串联。Hook 插件 API 为 `0.2.0`，Plan/Runtime 插件 API 为 `0.3.0`。
 
@@ -83,5 +90,18 @@ SDK 需要安装到后台服务使用的 Python 环境；使用虚拟环境时�
 - [Agent 配置指南](docs/skills/fae-agent/SKILL.md)：模型、Prompt、工具、Skill、MCP 和子 Agent。
 - [Workflow 配置指南](docs/skills/fae-workflow/SKILL.md)：节点、分支、循环和子流程。
 - [实现文档](docs/faeplan/README.md)：服务与会话协议、插件、Prompt、飞书网关和定时器。
+
+## 发布
+
+[Release 工作流](.github/workflows/release.yml) 在推送 `v*` Tag 后并行编译五个平台；所有构建及 `fae --help` 检查成功后，统一创建 GitHub Release。Tag 必须与 `app/fae/Cargo.toml` 的版本一致：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+每个平台生成 `fae-<Rust target>.zip` 和对应的 `.sha256`，包含程序、许可证、安装脚本、Skills 和默认 Prompt。工作流设置 `OPENSSL_STATIC=1`，在使用 OpenSSL 的平台静态链接该库。Linux 包使用 Ubuntu 22.04 构建，需要 glibc 2.35 或更高版本；Python 插件仍需单独安装 Python 和 SDK。macOS 包未签名或公证。带预发布后缀的版本（如 `v0.1.0-rc.1`）标记为 Pre-release，不会被默认安装的最新稳定版选中。
+
+本地打包已编译的程序可运行 `python3 scripts/package-release.py --target <Rust target> --output <输出目录>`。离线安装时，将 ZIP 和校验文件放在同一目录，并设置 `FAE_INSTALL_PACKAGE_DIR` 指向该目录；`FAE_INSTALL_BASE_URL` 可替换 Release 资源下载目录，`FAE_RELEASE_REPOSITORY` 可替换 GitHub 仓库。
 
 [Apache License 2.0](LICENSE)
