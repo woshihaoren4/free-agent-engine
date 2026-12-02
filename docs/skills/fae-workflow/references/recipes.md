@@ -3,10 +3,10 @@
 以下配方均以 `${FAE_HOST:-~/.fae}/workflows/` 为根目录。复制完整 JSON 后，修改 ID、节点和业务
 参数，不要改成 Rust Builder。
 
-示例命令默认以非交互模式运行，并将最终 JSON 写入 stdout。需要观察实时节点和 action 事件时，
-在 workflow ID 后添加 `--interactive`。
-每次命令创建新 Session 与 Execution；执行固定本次依赖定义和工作区。
-父子流程共享 Session/Execution，并以独立 Invocation 区分事件。
+示例命令默认以非交互模式运行，最终 JSON 写入 stdout；主动推送的插件通知也可能写到 stdout。
+需要观察实时节点和 action 事件时，在 workflow ID 后添加 `--interactive`。
+每次命令创建新 Session 与 Execution，使用固定工作区，依赖定义在首次加载后于本次执行内复用。
+父子流程共享 Session 和 Execution，并用独立 Invocation 区分事件。
 
 ## 1. 串行 Tool Workflow
 
@@ -106,8 +106,9 @@ fae workflow read-file --input '{"path":"Cargo.toml"}'
 fae workflow score-route --input '{"score":86}'
 ```
 
-两个分支都输出相同结构，因此可以安全使用 end 的隐式分支结果。若分支输出结构不同，应在每个
-分支后做归一化；不要在 end 中引用只会执行其中一个的节点。
+两个互斥分支汇入同一个 end，因此使用 DAG 执行器。只有被选中的前驱产生输出，end 省略
+`output` 时直接返回该值。若调用方需要固定结构，在各分支里统一结果字段；不要在 end 中直接
+引用可能未执行的分支节点。
 
 ## 3. 并行 Fan-out 与 Join
 
@@ -151,10 +152,10 @@ fae workflow score-route --input '{"score":86}'
       "type": "execute",
       "action": {
         "type": "python",
-        "code": "result = {\"source_bytes\": len(arguments[\"source\"]), \"manifest_bytes\": len(arguments[\"manifest\"])}",
+        "code": "result = {\"source_bytes\": arguments[\"source\"], \"manifest_bytes\": arguments[\"manifest\"]}",
         "arguments": {
-          "source": "{$read_source.content}",
-          "manifest": "{$read_manifest.content}"
+          "source": "{$read_source.bytes_read}",
+          "manifest": "{$read_manifest.bytes_read}"
         }
       },
       "next": ["end"]
@@ -167,9 +168,11 @@ fae workflow score-route --input '{"score":86}'
 }
 ```
 
+在 FAE 仓库根目录运行：
+
 ```bash
 fae workflow parallel-inspect --input \
-  '{"source_path":"src/main.rs","manifest_path":"Cargo.toml"}'
+  '{"source_path":"app/fae/src/main.rs","manifest_path":"Cargo.toml"}'
 ```
 
 `summarize` 有两个前驱，只有两个活跃分支都完成后才执行。并行分支中使用明确节点 ID，不使用
@@ -354,119 +357,49 @@ fae workflow process-order --input '{"order":{"id":"order-42"}}'
 ```
 
 ```bash
-fae workflow agent-review --interactive --input @review-input.json
+fae workflow agent-review --interactive --input '{"content":"The release notes omit the migration step."}'
 ```
 
 Agent 的最终文本是 `review` 节点输出。此处启用交互模式，因此其模型和工具事件会实时显示在
-workflow TUI 中；省略 `--interactive` 时只向 stdout 输出最终 JSON。
+workflow TUI 中。Agent 继承本次执行的用户、Session 和工作区，使用自己的 Agent 历史分区。
 
-## 7. 读取并更新 Session
+## 7. 让 Agent 调用 Workflow
 
-保存为 `session-reply.json`：
+将第 5 节的 `validate-order.json` 放到同一个 FAE home 的 `workflows/` 下。在调用方 Agent 的
+`<agent-id>_config.json` 顶层加入以下字段，保留原有配置：
 
 ```json
 {
-  "version": 1,
-  "id": "session-reply",
-  "desc": "Load session history and save a reply",
-  "nodes": {
-    "start": {
-      "type": "start",
-      "next": ["history"]
-    },
-    "history": {
-      "type": "execute",
-      "action": {
-        "type": "session",
-        "request": {
-          "Query": {
-            "agent_id": "{$input.agent_id}",
-            "user_id": "{$input.user_id}",
-            "session_id": "{$input.session_id}",
-            "limit": 20,
-            "offset": null
-          }
-        }
-      },
-      "next": ["reply"]
-    },
-    "reply": {
-      "type": "execute",
-      "action": {
-        "type": "single_agent",
-        "source": {
-          "agent_id": "fae"
-        },
-        "input": {
-          "history": "{$history}",
-          "message": "{$input.message}"
-        }
-      },
-      "next": ["save"]
-    },
-    "save": {
-      "type": "execute",
-      "action": {
-        "type": "session",
-        "request": {
-          "Add": {
-            "agent_id": "{$input.agent_id}",
-            "user_id": "{$input.user_id}",
-            "session_id": "{$input.session_id}",
-            "messages": [
-              {
-                "role": "user",
-                "content": "{$input.message}"
-              },
-              {
-                "role": "assistant",
-                "content": "{$reply}"
-              }
-            ]
-          }
-        }
-      },
-      "next": ["end"]
-    },
-    "end": {
-      "type": "end",
-      "output": "{$reply}"
-    }
-  }
+  "workflows": ["validate-order"]
 }
 ```
 
-`single_agent.input` 可以是任意 JSON 值，但对象最终会按 JSON 文本交给 Agent。需要精确控制
-提示词时，使用一个字符串模板。
+例如，调用方 Agent ID 为 `fae` 时：
 
-输入需包含 `agent_id`、`user_id`、`session_id` 和 `message`。
-这些定位字段只选择 Query/Add 的历史分区，不改变 Workflow 的可信用户或当前 Session。
-此配方显式复制对话到指定分区；Single Agent 自身也会保存其绑定分区的历史，
-避免把两者设为同一分区造成重复追加。`session` action 不替代公共 Session 控制接口。
+```bash
+fae agent fae '请调用 validate-order workflow，传入 {"order_id":"order-42"}，并报告结果。'
+```
+
+模型根据 Workflow 的 `desc` 和提示词决定是否调用；查看工具调用确认它实际传入了
+`{"workflow_id":"validate-order","input":{"order_id":"order-42"}}`。需要保证执行指定 Workflow 时，
+直接用 `fae workflow validate-order --input '{"order_id":"order-42"}'`。
 
 ## 8. 使用隔离目录测试
 
-准备目录：
-
-```text
-/tmp/fae-workflow-test/
-├── agents/
-├── mcp/
-├── skills/
-└── workflows/
-    └── example.json
-```
-
-执行：
+新建临时目录，把 [入口文档的最小配置](../SKILL.md#最小配置) 保存到该目录下的
+`workflows/echo-input.json`，再运行：
 
 ```bash
-jq empty /tmp/fae-workflow-test/workflows/example.json
-fae --fae-home /tmp/fae-workflow-test --workspace /tmp/fae-workflow-test workflow example --input @input.json
+jq empty /tmp/fae-workflow-test/workflows/echo-input.json
+fae --fae-home /tmp/fae-workflow-test server start --port 16666
+fae --fae-home /tmp/fae-workflow-test --workspace /tmp/fae-workflow-test workflow echo-input
+fae --fae-home /tmp/fae-workflow-test server stop
 ```
 
-隔离 home 能分开配置与持久化数据；工具仍可访问执行工作区及运行环境允许的文件。
-同时使用 `--workspace` 指向测试目录，并选择适当的测试输入。若配置
-使用 Agent、Skill 或 MCP，必须同时把对应依赖放入隔离目录。
+上面以 `/tmp/fae-workflow-test` 为例。选用独立目录和空闲端口，避免复用已有服务。
+该示例应返回 `{"received":{}}`。
+隔离 home 能分开配置与持久化数据；`--workspace` 指定工具和 Python 默认使用的目录，
+工具仍可访问运行环境允许的文件。若配置使用 Agent、Skill 或 MCP，也要把依赖放入隔离目录。
 
 ## 9. 排错清单
 
@@ -490,6 +423,7 @@ fae --fae-home /tmp/fae-workflow-test --workspace /tmp/fae-workflow-test workflo
 - Workflow：确认子配置位于同一 home 且 ID 一致。
 - Single Agent：确认 Agent config、prompt 和模型环境变量可用。
 - Python：确认 `python3` 可执行，脚本给 `result` 赋值且结果可 JSON 序列化。
+- Session：确认请求的三个 ID 与当前执行绑定匹配；顶层 CLI Workflow 没有 Agent 分区。
 - Custom：标准 CLI 不会自动注册项目自定义 runtime。
 
 ### 模板解析失败
@@ -500,9 +434,9 @@ fae --fae-home /tmp/fae-workflow-test --workspace /tmp/fae-workflow-test workflo
 - 需要数字或对象时，是否误把模板嵌入普通字符串。
 - 并行 DAG 中是否错误使用 `{$last}`。
 
-### 并行流程卡住
+### 并行汇合结果不符合预期
 
-- 每个活跃分支是否都能到达汇合节点。
-- 汇合节点是否列为每个分支的后继。
+- 检查图中的依赖边是否表达了汇合节点要等待的步骤。
+- 检查 `decision` 实际选中了哪些分支；跳过的分支不会阻挡汇合，也不会产生输出。
 - 汇合后的模板是否只读取确定会执行的分支。
 - 使用 `--interactive` 重跑，确认各分支最后到达的节点。
