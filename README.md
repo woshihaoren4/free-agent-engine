@@ -1,14 +1,12 @@
 # Free Agent Engine（风筝）
 
-FAE 是一个用 Rust 编写的 Agent 运行框架。恰如其名，FAE是一个绝对自由的框架， 用 `fae` CLI 可以配置和运行 Agent、在终端交互，或执行定义好的 Workflow；也可以把引擎嵌入 Rust 应用，或用 Python 插件扩展它。
+FAE（中文风筝）是一个用 Rust 编写的 Agent 运行引擎。恰如其名，FAE是绝对自由的，你可以用它搭建任何你想要设计的agent。
 
-单个 Agent 按 ReAct 方式运行：模型可以调用工具、读取结果，再决定下一步。Agent 可配置 Prompt、内置工具、Skill、MCP、子 Agent 和 Workflow。需要按明确步骤执行时，可以用 JSON 定义 Workflow，编排 Agent、工具和子流程，支持条件分支、并行分支和有界循环。
+FAE默认实现了一个示例终端应用和飞书扩展，用 `fae` CLI 可以配置和运行 Agent、在终端交互，或执行定义好的 Workflow。当然你也可以把引擎嵌入 Rust 应用，或用 Python 插件扩展它。
 
 ## 快速上手
 
-安装包支持 Linux x86_64 / ARM64、macOS Intel / Apple Silicon 和 Windows x64。安装脚本自动选择当前系统与架构对应的 GitHub Release 包，校验 SHA-256，并安装程序、Skills 和默认 Prompt；不支持的平台会报错。
-
-Linux / macOS（需要 `curl` 和 `unzip`，默认安装到 `/usr/local/bin`）：
+安装示例终端程序 或者更新它：
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSfL https://woshihaoren4.github.io/free-agent-engine/bin/install.sh | bash
@@ -19,8 +17,6 @@ Windows x64（PowerShell，默认安装到 `%LOCALAPPDATA%\fae\bin` 并添加到
 ```powershell
 Invoke-RestMethod https://woshihaoren4.github.io/free-agent-engine/bin/install.ps1 | Invoke-Expression
 ```
-
-默认安装最新稳定 Release。设置 `FAE_VERSION=0.1.0` 可安装指定版本，`FAE_INSTALL_DIR` 可指定程序目录，`FAE_HOST` 和 `FAE_SKILLS_DIR` 可指定配置和 Skills 目录。已有的 `fae_prompt.txt` 会保留。安装脚本也可从 [Bash 源码](docs/bin/install.sh) 或 [PowerShell 源码](docs/bin/install.ps1) 下载后执行。
 
 先设置模型凭据，再初始化并启动。使用 OpenAI 兼容服务时，按需设置 `OPENAI_BASE_URL`，并用 `fae init --model <模型名>` 选择该服务提供的模型。
 
@@ -85,33 +81,9 @@ SDK 需要安装到后台服务使用的 Python 环境；使用虚拟环境时�
 
 完整调用步骤见 [Plan/Runtime 示例](examples/plugin/plan_runtime/README.md)，安装格式与开发接口见 [插件文档](docs/faeplan/plugins.md) 和 [Python SDK](python/fae-plugin-py/README.md)。
 
-## 更多文档
+## 更多文档和协议
 
 - [Agent 配置指南](docs/skills/fae-agent/SKILL.md)：模型、Prompt、工具、Skill、MCP 和子 Agent。
 - [Workflow 配置指南](docs/skills/fae-workflow/SKILL.md)：节点、分支、循环和子流程。
 - [实现文档](docs/faeplan/README.md)：服务与会话协议、插件、Prompt、飞书网关和定时器。
-
-## 发布
-
-本仓库的 OpenAI fork 包名为 `fae-async-openai` 和 `fae-async-openai-macros`，目录及 Rust 导入名保持不变。首次发布时，在仓库根目录按依赖顺序执行，并等待前一个包在 crates.io 可用。若 Cargo 配置了 crates.io 镜像替换，且 `--registry crates-io` 报 `registry index was not found`，可用环境变量显式指定官方索引：
-
-```bash
-export CARGO_REGISTRIES_CRATES_IO_INDEX="sparse+https://index.crates.io/"
-cargo publish --registry crates-io -p fae-async-openai-macros
-cargo publish --registry crates-io -p fae-async-openai
-cargo publish --registry crates-io -p fae-agent
-cargo publish --registry crates-io -p fae-engine
-```
-
-[Release 工作流](.github/workflows/release.yml) 在推送 `v*` Tag 后并行编译五个平台；所有构建及 `fae --help` 检查成功后，统一创建 GitHub Release。Tag 必须与 `app/fae/Cargo.toml` 的版本一致：
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-每个平台生成 `fae-<Rust target>.zip` 和对应的 `.sha256`，包含程序、许可证、安装脚本、Skills 和默认 Prompt。工作流设置 `OPENSSL_STATIC=1`，在使用 OpenSSL 的平台静态链接该库。Linux 包使用 Ubuntu 22.04 构建，需要 glibc 2.35 或更高版本；Python 插件仍需单独安装 Python 和 SDK。macOS 包未签名或公证。带预发布后缀的版本（如 `v0.1.0-rc.1`）标记为 Pre-release，不会被默认安装的最新稳定版选中。
-
-本地打包已编译的程序可运行 `python3 scripts/package-release.py --target <Rust target> --output <输出目录>`。离线安装时，将 ZIP 和校验文件放在同一目录，并设置 `FAE_INSTALL_PACKAGE_DIR` 指向该目录；`FAE_INSTALL_BASE_URL` 可替换 Release 资源下载目录，`FAE_RELEASE_REPOSITORY` 可替换 GitHub 仓库。
-
-[Apache License 2.0](LICENSE)
+- [协议：Apache License 2.0](LICENSE)
