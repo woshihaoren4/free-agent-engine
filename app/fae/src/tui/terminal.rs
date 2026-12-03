@@ -40,7 +40,7 @@ use tui_markdown::{AlertKind, Options as MarkdownOptions, StyleSheet, from_str_w
 use unicode_width::UnicodeWidthStr;
 
 use super::file_browser::FileBrowser;
-use super::input::{Composer, parse_steer};
+use super::input::{Composer, ComposerLayout, parse_steer};
 use super::log_capture::{CapturedLog, LogCapture, LogKind};
 #[cfg(test)]
 use super::log_capture::{LogStream, captured_log_kind, strip_ansi};
@@ -305,7 +305,7 @@ impl TerminalUi {
         });
         self.messages.splice(..0, restored);
         if reveal {
-            let area = frame_areas(self.terminal.get_frame().area(), &self.composer)[1];
+            let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
             let paragraph = transcript_paragraph(&self.messages, self.color, self.spinner);
             self.scroll_from_bottom = transcript_scroll_limit(&paragraph, area);
         }
@@ -988,14 +988,10 @@ impl TerminalUi {
             return;
         }
         let frame_area = self.terminal.get_frame().area();
-        let areas = frame_areas(frame_area, &self.composer);
-        let composer_area = areas[2];
-        let attachment_area = areas[3];
-        let composer_width = composer_area.width.saturating_sub(4).max(1) as usize;
-        let composer_height = composer_area.height.saturating_sub(2).max(1);
-        let max_composer_scroll = self
-            .composer
-            .max_vertical_scroll(composer_width, composer_height);
+        let ([_, _, composer_area, attachment_area, _], layout) =
+            frame_areas(frame_area, &self.composer);
+        let max_composer_scroll =
+            layout.max_vertical_scroll(composer_area.height.saturating_sub(2));
         let composer_is_editable = matches!(self.state, RunState::Idle | RunState::Failed)
             || self.state == RunState::Running && self.mode == Mode::Agent;
         let over_scrollable_composer = composer_is_editable
@@ -1035,8 +1031,7 @@ impl TerminalUi {
 
     fn toggle_message_at(&mut self, column: u16, row: u16) {
         let frame_area = self.terminal.get_frame().area();
-        let areas = frame_areas(frame_area, &self.composer);
-        let transcript_area = areas[1];
+        let ([_, transcript_area, ..], _) = frame_areas(frame_area, &self.composer);
         let Some(index) = message_at_position(
             &self.messages,
             transcript_area,
@@ -1167,25 +1162,26 @@ struct ViewModel<'a> {
     copy_mode: bool,
 }
 
-fn frame_areas(area: Rect, composer: &Composer) -> [Rect; 5] {
-    let composer_width = area.width.saturating_sub(4).max(1) as usize;
-    let composer_height = (composer.visual_lines(composer_width) as u16 + 2).clamp(3, 8);
-    Layout::vertical([
+fn frame_areas<'a>(area: Rect, composer: &'a Composer) -> ([Rect; 5], ComposerLayout<'a>) {
+    let composer_layout = composer.layout(area.width.saturating_sub(4));
+    let composer_height = composer_layout.lines.len().min(6) as u16 + 2;
+    let areas = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(3),
         Constraint::Length(composer_height),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .areas(area)
+    .areas(area);
+    (areas, composer_layout)
 }
 
 fn draw_frame(frame: &mut Frame<'_>, view: ViewModel<'_>) {
-    let areas = frame_areas(frame.area(), view.composer);
+    let (areas, composer_layout) = frame_areas(frame.area(), view.composer);
 
     draw_header(frame, areas[0], &view);
     draw_transcript(frame, areas[1], &view);
-    draw_composer(frame, areas[2], &view);
+    draw_composer(frame, areas[2], &view, &composer_layout);
     draw_attachments(frame, areas[3], &view);
     draw_footer(frame, areas[4], &view);
 }
@@ -1336,19 +1332,23 @@ fn transcript_scroll_limit(paragraph: &Paragraph<'_>, area: Rect) -> u16 {
     total_lines.saturating_sub(area.height)
 }
 
-fn draw_composer(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
+fn draw_composer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    view: &ViewModel<'_>,
+    layout: &ComposerLayout<'_>,
+) {
     let accent = color(view.color, Color::Cyan);
     let editable = matches!(view.state, RunState::Idle | RunState::Failed)
         || view.state == RunState::Running && view.mode == Mode::Agent;
-    let (title, border, content) = match view.state {
+    let (title, border, notice) = match view.state {
         RunState::Idle => (
             " Message ",
             accent,
-            if view.composer.text.is_empty() {
-                "Ask FAE to work in this repository".to_string()
-            } else {
-                view.composer.text.clone()
-            },
+            view.composer
+                .text
+                .is_empty()
+                .then(|| "Ask FAE to work in this repository".to_string()),
         ),
         RunState::Running => (
             if view.mode == Mode::Agent {
@@ -1358,39 +1358,25 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
             },
             color(view.color, Color::Yellow),
             if view.mode == Mode::Agent {
-                if view.composer.text.is_empty() {
+                view.composer.text.is_empty().then(|| {
                     format!(
                         "{} Running... /steer <message> or /stop",
                         SPINNER[view.spinner % SPINNER.len()]
                     )
-                } else {
-                    view.composer.text.clone()
-                }
+                })
             } else {
-                format!(
+                Some(format!(
                     "{} Running... Esc to interrupt",
                     SPINNER[view.spinner % SPINNER.len()]
-                )
+                ))
             },
         ),
         RunState::Completed => (
             " Done ",
             color(view.color, Color::Green),
-            "Press Enter to close".to_string(),
+            Some("Press Enter to close".to_string()),
         ),
-        RunState::Failed => (
-            " Message ",
-            color(view.color, Color::Red),
-            view.composer.text.clone(),
-        ),
-    };
-    let shows_placeholder = view.composer.text.is_empty()
-        && (view.state == RunState::Idle
-            || view.state == RunState::Running && view.mode == Mode::Agent);
-    let content_style = if shows_placeholder {
-        Style::default().fg(color(view.color, Color::DarkGray))
-    } else {
-        Style::default()
+        RunState::Failed => (" Message ", color(view.color, Color::Red), None),
     };
     let block = Block::default()
         .title(title)
@@ -1398,28 +1384,33 @@ fn draw_composer(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border))
         .padding(Padding::horizontal(1));
-    let inner_width = area.width.saturating_sub(4).max(1) as usize;
-    let inner_height = area.height.saturating_sub(2).max(1);
-    let scroll = editable
-        .then(|| view.composer.vertical_scroll(inner_width, inner_height))
-        .unwrap_or_default();
-    frame.render_widget(
-        Paragraph::new(content)
-            .style(content_style)
+    let inner = block.inner(area);
+    let scroll = layout.vertical_scroll(inner.height);
+    let paragraph = if let Some(notice) = notice {
+        let style = if editable {
+            Style::default().fg(color(view.color, Color::DarkGray))
+        } else {
+            Style::default()
+        };
+        Paragraph::new(notice)
+            .style(style)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(block),
-        area,
-    );
+    } else {
+        let lines = layout.lines.iter().skip(scroll).take(inner.height.into());
+        Paragraph::new(Text::from_iter(lines.map(|line| Line::raw(*line))))
+    };
+    frame.render_widget(paragraph.block(block), area);
 
-    if !view.copy_mode && editable {
-        let (cursor_x, cursor_y) = view.composer.visual_cursor(inner_width);
-        if cursor_y >= scroll && cursor_y < scroll.saturating_add(inner_height) {
-            frame.set_cursor_position(Position::new(
-                area.x + 2 + cursor_x,
-                area.y + 1 + cursor_y - scroll,
-            ));
-        }
+    if !view.copy_mode
+        && editable
+        && layout.cursor_column < inner.width
+        && let Some(row) = layout.cursor_row.checked_sub(scroll)
+        && row < usize::from(inner.height)
+    {
+        frame.set_cursor_position(Position::new(
+            inner.x + layout.cursor_column,
+            inner.y + row as u16,
+        ));
     }
 }
 
@@ -1992,7 +1983,10 @@ fn display_cwd() -> String {
 #[cfg(test)]
 mod tests {
     use fae_agent::{SessionEvent, SessionEventData};
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{
+        Terminal,
+        backend::{Backend, TestBackend},
+    };
 
     use super::*;
 
@@ -2013,25 +2007,21 @@ mod tests {
         let mut composer = Composer::default();
         composer.insert("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight");
 
-        assert_eq!(composer.vertical_scroll(40, 6), 2);
+        assert_eq!(composer.layout(40).vertical_scroll(6), 2);
 
         composer.scroll_up(1, 2);
-        assert_eq!(composer.vertical_scroll(40, 6), 1);
+        assert_eq!(composer.layout(40).vertical_scroll(6), 1);
 
         composer.insert("!");
-        assert_eq!(composer.vertical_scroll(40, 6), 2);
+        assert_eq!(composer.layout(40).vertical_scroll(6), 2);
     }
 
-    #[test]
-    fn composer_renders_new_lines_after_reaching_max_height() {
-        let backend = TestBackend::new(60, 16);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut composer = Composer::default();
-        composer.insert("FIRST\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\nLAST");
-
+    fn render_test_composer(terminal: &mut Terminal<TestBackend>, composer: &Composer) -> Rect {
+        let mut area = Rect::default();
         terminal
             .draw(|frame| {
-                let area = frame_areas(frame.area(), &composer)[2];
+                let (areas, layout) = frame_areas(frame.area(), composer);
+                area = areas[2];
                 draw_composer(
                     frame,
                     area,
@@ -2046,49 +2036,65 @@ mod tests {
                         state: RunState::Idle,
                         spinner: 0,
                         messages: &[],
-                        composer: &composer,
+                        composer,
                         attachments: &[],
                         scroll_from_bottom: 0,
                         copy_mode: false,
                     },
+                    &layout,
                 );
             })
             .unwrap();
+        area
+    }
 
+    #[test]
+    fn composer_renders_wrapped_lines_after_reaching_max_height() {
+        let backend = TestBackend::new(60, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut composer = Composer::default();
+        let input = format!("FIRST{}LAST", ".".repeat(56 * 7 - 5));
+        composer.insert(&input);
+
+        let area = render_test_composer(&mut terminal, &composer);
+        assert_eq!(area.height, 8);
         let content = terminal.backend().to_string();
         assert!(content.contains("LAST"));
         assert!(!content.contains("FIRST"));
 
         composer.scroll_up(MOUSE_SCROLL_LINES, 2);
-        terminal
-            .draw(|frame| {
-                let area = frame_areas(frame.area(), &composer)[2];
-                draw_composer(
-                    frame,
-                    area,
-                    &ViewModel {
-                        color: false,
-                        mode: Mode::Agent,
-                        agent_name: "agent",
-                        user_id: Some("user"),
-                        model: "model",
-                        subject: "session",
-                        cwd: "/workspace",
-                        state: RunState::Idle,
-                        spinner: 0,
-                        messages: &[],
-                        composer: &composer,
-                        attachments: &[],
-                        scroll_from_bottom: 0,
-                        copy_mode: false,
-                    },
-                );
-            })
-            .unwrap();
-
+        render_test_composer(&mut terminal, &composer);
         let content = terminal.backend().to_string();
         assert!(content.contains("FIRST"));
         assert!(!content.contains("LAST"));
+        assert_eq!(composer.take().as_deref(), Some(input.as_str()));
+    }
+
+    #[test]
+    fn composer_wraps_wide_text_and_keeps_the_caret_inside_the_box() {
+        let mut terminal = Terminal::new(TestBackend::new(16, 16)).unwrap();
+        let mut composer = Composer::default();
+        composer.insert("123456789你x");
+
+        let area = render_test_composer(&mut terminal, &composer);
+        assert_eq!(area.height, 4);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::new(area.x + 2, area.y + 2),
+        );
+
+        composer.insert("123456789ab👩‍💻z\nlast");
+        let area = render_test_composer(&mut terminal, &composer);
+        assert_eq!(area.height, 6);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(area.x + 11, area.y + 1)].symbol(), "你");
+        assert_eq!(buffer[(area.x + 2, area.y + 2)].symbol(), "1");
+        assert_eq!(buffer[(area.x + 2, area.y + 3)].symbol(), "👩‍💻");
+        assert_eq!(buffer[(area.x + 2, area.y + 4)].symbol(), "l");
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::new(area.x + 6, area.y + 4),
+        );
     }
 
     #[test]

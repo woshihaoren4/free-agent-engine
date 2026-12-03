@@ -1,10 +1,30 @@
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Default)]
 pub(super) struct Composer {
     pub(super) text: String,
     pub(super) cursor: usize,
-    pub(super) scroll_back: u16,
+    scroll_back: usize,
+}
+
+pub(super) struct ComposerLayout<'a> {
+    pub(super) lines: Vec<&'a str>,
+    pub(super) cursor_column: u16,
+    pub(super) cursor_row: usize,
+    scroll_back: usize,
+}
+
+impl ComposerLayout<'_> {
+    pub(super) fn vertical_scroll(&self, visible_height: u16) -> usize {
+        self.max_vertical_scroll(visible_height)
+            .saturating_sub(self.scroll_back)
+    }
+
+    pub(super) fn max_vertical_scroll(&self, visible_height: u16) -> usize {
+        self.cursor_row
+            .saturating_sub(usize::from(visible_height.saturating_sub(1)))
+    }
 }
 
 impl Composer {
@@ -60,48 +80,68 @@ impl Composer {
         self.follow_cursor();
         (!value.is_empty()).then_some(value)
     }
-    pub(super) fn visual_cursor(&self, width: usize) -> (u16, u16) {
-        let width = width.max(1);
-        let (mut row, mut column) = (0usize, 0usize);
-        for character in self.text[..self.cursor].chars() {
-            if character == '\n' {
-                row += 1;
+    pub(super) fn layout(&self, width: u16) -> ComposerLayout<'_> {
+        let width = usize::from(width.max(1));
+        let mut lines = Vec::new();
+        let mut line_start = 0;
+        let mut column = 0;
+        let mut cursor = None;
+        for (start, grapheme) in self.text.grapheme_indices(true) {
+            let newline = matches!(grapheme, "\n" | "\r\n");
+            // Match the cells that Ratatui can display in this width.
+            let cells = grapheme.width();
+            let cells = if grapheme.contains(char::is_control) || cells > width {
+                0
+            } else {
+                cells
+            };
+            if column + cells > width {
+                lines.push(&self.text[line_start..start]);
+                line_start = start;
                 column = 0;
-                continue;
             }
-            let character_width = character.to_string().width().max(1);
-            if column + character_width > width {
-                row += 1;
-                column = 0;
+            let end = start + grapheme.len();
+            if cursor.is_none() && self.cursor < end {
+                let caret_column = if self.cursor == start {
+                    column
+                } else {
+                    column + cells
+                };
+                cursor = Some((lines.len(), caret_column));
             }
-            column += character_width;
-            if column == width {
-                row += 1;
+            if newline {
+                lines.push(&self.text[line_start..start]);
+                line_start = end;
                 column = 0;
+            } else {
+                column += cells;
             }
         }
-        (column as u16, row as u16)
+        let (mut cursor_row, mut cursor_column) = cursor.unwrap_or((lines.len(), column));
+        lines.push(&self.text[line_start..]);
+        // A caret after the last cell belongs at the start of the next row.
+        if cursor_column == width {
+            cursor_row += 1;
+            cursor_column = 0;
+        }
+        if cursor_row == lines.len() {
+            lines.push("");
+        }
+        ComposerLayout {
+            lines,
+            cursor_column: cursor_column as u16,
+            cursor_row,
+            scroll_back: self.scroll_back,
+        }
     }
-    pub(super) fn visual_lines(&self, width: usize) -> usize {
-        let width = width.max(1);
-        self.text
-            .split('\n')
-            .map(|line| line.width().max(1).div_ceil(width))
-            .sum()
-    }
-    pub(super) fn vertical_scroll(&self, width: usize, visible_height: u16) -> u16 {
-        let follow_scroll = self.max_vertical_scroll(width, visible_height);
-        follow_scroll.saturating_sub(self.scroll_back.min(follow_scroll))
-    }
-    pub(super) fn max_vertical_scroll(&self, width: usize, visible_height: u16) -> u16 {
-        let (_, cursor_row) = self.visual_cursor(width);
-        cursor_row.saturating_sub(visible_height.saturating_sub(1))
-    }
-    pub(super) fn scroll_up(&mut self, lines: u16, max_scroll: u16) {
-        self.scroll_back = self.scroll_back.saturating_add(lines).min(max_scroll);
+    pub(super) fn scroll_up(&mut self, lines: u16, max_scroll: usize) {
+        self.scroll_back = self
+            .scroll_back
+            .saturating_add(usize::from(lines))
+            .min(max_scroll);
     }
     pub(super) fn scroll_down(&mut self, lines: u16) {
-        self.scroll_back = self.scroll_back.saturating_sub(lines);
+        self.scroll_back = self.scroll_back.saturating_sub(usize::from(lines));
     }
     pub(super) fn follow_cursor(&mut self) {
         self.scroll_back = 0;
