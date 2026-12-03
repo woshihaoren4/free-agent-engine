@@ -219,8 +219,7 @@ Keep the final summary concise.
   "execute_python",
   "memory_update",
   "todo",
-  "timer",
-  "volcengine_search"
+  "timer"
 ]
 ```
 
@@ -287,8 +286,9 @@ CLI 会话清理删除当前 agent/user 的全部计划及旧文件；活跃计�
 
 ### 火山搜索 `volcengine_search`
 
-使用豆包搜索 Custom 版搜索网页。在 `tools` 中加入 `volcengine_search`，并为主服务
-设置环境变量 `ARK_WEB_SEARCH_APIKEY`。已有主服务需重启以读取新环境变量。
+使用豆包搜索 Custom 版搜索网页。`fae init` 默认不启用此工具。需要联网搜索时，在
+`tools` 中加入 `volcengine_search`，并为主服务设置环境变量 `ARK_WEB_SEARCH_APIKEY`。
+已有主服务需重启以读取新环境变量。
 必填参数 `query` 为 1–100 个字符；`count` 为 1–50，默认 10。支持时间范围、站点过滤
 等可选参数，具体以工具描述为准。
 

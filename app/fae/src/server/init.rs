@@ -8,7 +8,7 @@ use fae_agent::{
     DEFAULT_HISTORY_TURNS, DEFAULT_USER_ID, SingleAgentConfig, SingleAgentInfo,
     SingleAgentModelConfig, SkillQuery,
 };
-use fae_engine::DEFAULT_TOOL_NAMES;
+use fae_engine::{DEFAULT_TOOL_NAMES, VOLCENGINE_SEARCH};
 use tokio::io::AsyncWriteExt;
 
 use fae_agent::protocol::InitializeRequest as InitArgs;
@@ -72,7 +72,7 @@ pub async fn initialize(home: &Path, args: &InitArgs) -> anyhow::Result<InitResu
         prompt_sections: Vec::new(),
         tools: DEFAULT_TOOL_NAMES
             .iter()
-            .filter(|name| !matches!(**name, "agent" | "workflow"))
+            .filter(|name| !matches!(**name, "agent" | "workflow" | VOLCENGINE_SEARCH))
             .map(|name| (*name).to_string())
             .collect(),
         skills: skills.iter().cloned().map(SkillQuery::Name).collect(),
@@ -189,7 +189,7 @@ mod tests {
             config.tools,
             DEFAULT_TOOL_NAMES
                 .iter()
-                .filter(|name| !matches!(**name, "agent" | "workflow"))
+                .filter(|name| !matches!(**name, "agent" | "workflow" | "volcengine_search"))
                 .map(|name| (*name).to_string())
                 .collect::<Vec<_>>()
         );

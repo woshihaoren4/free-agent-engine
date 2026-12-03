@@ -34,8 +34,9 @@ fae init --agent-id reviewer --model gpt-5
 ```
 
 3. 编辑 `${FAE_HOST:-~/.fae}/agents/reviewer_config.json`，只保留 Agent 实际需要的 Tool、
-   Skill 和 MCP。配置 Skill 时保留 `read_file`、`execute_command` 或 `execute_python`，
-   用于读取 Skill 正文及其引用。
+   Skill 和 MCP。只有用户明确要求联网搜索时才在 `tools` 中配置 `volcengine_search`；
+   如果旧版 `fae init` 生成的配置包含该工具，创建时应移除。配置 Skill 时保留
+   `read_file`、`execute_command` 或 `execute_python`，用于读取 Skill 正文及其引用。
 4. 创建或修改 `${FAE_HOST:-~/.fae}/agents/reviewer_prompt.txt`，写清角色、边界、工作步骤和
    输出要求。
 5. 使用 `fae agent` 启动并验证：
@@ -72,7 +73,7 @@ Agent ID 必须是单个非空路径组件。配置中的 `agent.name` 必须与
 `fae init`：
 
 - 创建 Agent config 及所需的 home 子目录。
-- 启用默认内置工具；`agent` 和 `workflow` 由资源列表单独挂载。
+- 启用默认内置工具，不包含 `volcengine_search`；`agent` 和 `workflow` 由资源列表单独挂载。
 - 收集当前 `<FAE_HOST>/skills/*/SKILL.md` 对应的已安装 Skill。
 - 已有 config 默认不会覆盖；使用 `--force` 才会替换。
 - 不创建也不覆盖 prompt。自定义 Agent 必须准备对应的 prompt 文件。
@@ -126,7 +127,7 @@ Prompt 文件保存长期指令，运行时包装为 `<setting>`；模型请求�
 - 允许 Agent 维护当前用户长期记忆：在 `tools` 中保留 `memory_update`。
 - 允许 Agent 跟踪当前运行中的任务进度：在 `tools` 中保留 `todo`。
 - 允许 Agent 创建 Cron 定时任务：在 `tools` 中保留 `timer`；每次触发启动新会话。
-- 允许 Agent 联网搜索：在 `tools` 中保留 `volcengine_search`，主服务需设置环境变量
+- 用户明确要求 Agent 联网搜索时：在 `tools` 中加入 `volcengine_search`，主服务需设置环境变量
   `ARK_WEB_SEARCH_APIKEY`。
 - 增减 Skill：修改 `skills`，按名称或路径配置。
 - 增减 MCP：修改 `mcp_servers`，名称必须与 home 下 MCP 配置一致。
