@@ -45,6 +45,10 @@ free-agent-engine/
 
 <br />
 
+## 发布说明
+
+发布 FAE CLI（`app/fae`）、Python SDK（`fae-plugin-py`）或 Rust crates 时，请参照 [FAE 发布操作手册](.fea/release.md)。
+
 ## 注意事项
 
 - 项目使用 Rust 2024 edition，需要较新版本的 Rust 工具链
