@@ -258,12 +258,9 @@ fae agent --agent-id reviewer "List the MCP tools available to you."
 }
 ```
 
-分别运行，不传 session ID 时各自创建新会话：
-
-```bash
-fae agent --agent-id assistant
-fae agent --agent-id release-reviewer
-```
+Agent TUI 不传 session ID 时固定打开或创建 `default`，不会按任务生成新 ID。
+在 TUI 内用 `/session new` 为新任务创建独立会话；如果 `default` 已被另一个 Agent 占用，
+请用 `--session-id` 连接目标 Agent 的已有会话，或用独立的 `--fae-home` 打开另一个 TUI。
 
 配置里的 `session_id` 不选择 CLI 会话，`user_id` 也不能覆盖宿主身份。
 在 TUI 用 `/status` 取得实际 ID，再恢复同一任务：
@@ -398,7 +395,7 @@ fae agent --agent-id reviewer "List the MCP tools available to you."
 ### 历史不符合预期
 
 - 用 `/status` 检查实际用户、Session ID 和目标；config 中的用户与会话字段会被宿主覆盖。
-- 检查是否省略了 `--session-id` 而创建新会话；恢复必须传已有 ID。
+- 检查是否省略了 `--session-id`：Agent TUI 使用 `default`，非交互模式创建新会话；恢复其他会话须传已有 ID。
 - 检查 `history_turns` 是否为 0 或过小。
 - 检查运行时是否使用了不同的 `--fae-home`。
 - `/clear` 只清空界面，不会删除持久化历史。

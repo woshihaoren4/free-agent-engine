@@ -366,6 +366,78 @@ async fn execution_limits_keep_queries_responsive_and_busy_start_is_never_steere
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tui_default_ignores_config_and_existing_sessions() {
+    let mut service = Service::start(None).await;
+    service.init("fae").await;
+    let config_path = service.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["agent"]["session_id"] = json!("configured-id");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let regular = agent(&service).await;
+    assert_ne!(regular.sid(), "default");
+    assert_ne!(regular.sid(), "configured-id");
+    let history = service.home.join(format!(
+        "session/fae/{}/{}.jsonl",
+        regular.info.user_info.user_id,
+        regular.sid()
+    ));
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    let message = fae_agent::SessionMessage::user("another session's history");
+    std::fs::write(
+        history,
+        format!("{}\n", serde_json::to_string(&message).unwrap()),
+    )
+    .unwrap();
+
+    let mut create = create(
+        &service,
+        PlanTarget::Agent {
+            agent_id: "fae".into(),
+        },
+    );
+    let error = Client::open(
+        &service.home,
+        &service.config,
+        create.clone(),
+        Some("default".into()),
+        None,
+        None,
+    )
+    .await
+    .err()
+    .expect("explicit IDs must not create sessions");
+    assert_eq!(
+        error.downcast_ref::<client::ResponseError>().unwrap().code,
+        ResponseCode::NotFound
+    );
+
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/tui/session")
+        .await
+        .unwrap();
+    for rid in ["create-default", "reopen-default"] {
+        let request = ProtocolMessage::request(
+            RequestId::new(rid).unwrap(),
+            None,
+            RequestPayload::SessionCreate(create.clone()),
+        )
+        .unwrap();
+        let response = exchange(&mut socket, &request).await;
+        response.validate_for(&request).unwrap();
+        assert_eq!(response.code, ResponseCode::Success);
+        let Some(ResponsePayload::SessionCreate(summary)) = response.decode_for(&request).unwrap()
+        else {
+            panic!("expected session summary");
+        };
+        assert_eq!(summary.session_config.session_id.as_str(), "default");
+        assert_eq!(summary.session_config.name, "test session");
+        // A fresh open must return the same session, not overwrite its configuration.
+        create.name = "should not replace the existing name".into();
+    }
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_use_public_content_multiple_starts_stop_and_existing_history_partition() {
     let (base, mut requests, model_task) = model().await;
     let mut service = Service::start(Some(&base)).await;

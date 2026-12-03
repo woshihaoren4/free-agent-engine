@@ -170,7 +170,8 @@ pub struct AgentArgs {
     #[arg(long, default_value = "fae")]
     pub agent_id: String,
 
-    /// Session ID used to load and save conversation history
+    /// Select an existing session. Omit to open or create `default` in the TUI,
+    /// or create a new session when passing a prompt.
     #[arg(long)]
     pub session_id: Option<String>,
 

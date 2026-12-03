@@ -90,6 +90,7 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                 connections.spawn(async move {
                     let Ok((ws, route, principal)) = connection::upgrade(stream, token, lark_token).await else { return };
                     if route == "/api/0.1.0/lark/session" && !peer.ip().is_loopback() { return; }
+                    let open_tui_default = route == crate::protocol::TUI_SESSION_ROUTE;
                     let (out, mut input, transport) = connection::transport(ws);
                     let _guard = connection::ConnectionGuard(out.clone());
                     let mut attached = std::collections::HashMap::new();
@@ -131,7 +132,7 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                                 Err(anyhow::anyhow!("Lark channel requires gateway authentication"))
                             } else { Ok(()) };
                             match validation {
-                                Ok(()) => registry.create(request.clone(), principal.clone(), out.clone(), route == crate::protocol::TUI_SESSION_ROUTE).await,
+                                Ok(()) => registry.create(request.clone(), principal.clone(), out.clone(), open_tui_default).await,
                                 Err(error) => Err(ProtocolError::new("forbidden", error)),
                             }
                         } else {

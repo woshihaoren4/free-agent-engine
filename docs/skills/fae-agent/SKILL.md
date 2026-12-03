@@ -16,8 +16,8 @@ description: Configures and runs FAE agents and the Feishu gateway. Use for fae 
   `<FAE_HOST>/session/<agent-id>/<user-id>/todo/<plan-id>.json`，按外层 todo 编排计划隔离。
 - 使用 `<agent-id>_prompt.txt` 管理 Agent 的角色、行为和输出要求。
 - Agent 本地运行和验证使用 `fae agent`；飞书接入配置与操作使用 `fae lark`。
-- CLI 不传 `--session-id` 时由宿主创建新会话；恢复上下文时使用已存在的 ID，
-  不通过修改 config 中的 `agent.session_id` 选择 CLI 会话。
+- 不传 `--session-id` 时，Agent TUI 打开或创建 `default` 会话，带 prompt 的非交互模式则创建新会话。
+  用已有 ID 选择其他会话；config 中的 `agent.session_id` 不选择 CLI 会话。
 - 每次 Execution 固定定义、工作区和插件快照；修改 config 或 prompt 后，
   下一次执行重新加载，当前执行及其子调用继续使用原快照。
 - Lark 网关使用独立的 `<FAE_HOST>/lark.config`；处理网关任务时先阅读

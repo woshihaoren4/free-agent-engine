@@ -9,7 +9,8 @@
 另见 [Plan/Runtime 示例](plan_runtime/README.md)，声明插件 API `0.3.0`。
 `plugin_version: "1.0.0"` 是示例自身版本，与宿主 API 版本分别管理。
 
-不传 `--session-id` 时由宿主创建新 Session；该选项仅用于连接已存在的会话。
+不传 `--session-id` 时，Agent TUI 打开或创建 `default`，非交互模式则创建新 Session。
+该选项仅用于连接已存在的会话。
 在 TUI 查看 session ID，后续使用 `--session-id <已有ID>` 或 `/session id=<已有ID>`。
 
 | 目录 / 加载 ID | 接口 | 可见效果 |

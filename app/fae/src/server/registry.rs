@@ -354,7 +354,7 @@ impl Registry {
         request: Message,
         principal: Option<LarkPrincipal>,
         out: Outbound,
-        use_configured_session: bool,
+        tui_session_route: bool,
     ) -> Result<(Key, mpsc::Sender<Command>), ProtocolError> {
         let RequestPayload::SessionCreate(create) = request
             .as_request()
@@ -365,7 +365,11 @@ impl Registry {
                 "Expected session/create",
             ));
         };
-        let mut configured_session = None;
+        // Only the dedicated local Agent TUI route opens or creates the fixed ID.
+        // Agent config and session storage are not sources of session identity.
+        let open_tui_default = tui_session_route
+            && principal.is_none()
+            && matches!(&create.target, PlanTarget::Agent { .. });
         let builder = SingleAgentPlanBuilder::with_home_dir(&self.home);
         let (target, user, model, definition) = match &create.target {
             PlanTarget::Agent { agent_id } => {
@@ -374,9 +378,6 @@ impl Registry {
                     .load_config(&source)
                     .await
                     .map_err(|e| ProtocolError::new("config_not_found", e))?;
-                if use_configured_session && principal.is_none() {
-                    configured_session = Some(config.agent.session_id);
-                }
                 (
                     config.agent.name.clone(),
                     principal
@@ -434,11 +435,10 @@ impl Registry {
             out.send(fae_agent::protocol::ServerFrame::Response(response));
             return Ok(entry);
         }
-        let use_configured_session = configured_session.is_some();
         let session = principal
             .as_ref()
             .map(crate::lark::identity::session_id)
-            .or(configured_session)
+            .or_else(|| open_tui_default.then(|| "default".to_owned()))
             .unwrap_or_else(wd_tools::uuid::v4);
         let key = Key {
             kind: match create.target {
@@ -452,7 +452,7 @@ impl Registry {
             session: session.clone(),
         };
         SessionRuntimeCheck::validate(&self.home, &key)?;
-        if use_configured_session {
+        if open_tui_default {
             let existing = {
                 let state = self.state.lock().unwrap();
                 state
@@ -463,13 +463,13 @@ impl Registry {
                         if entry.key != key || entry.closing {
                             return Err(ProtocolError::new(
                                 "session_binding_conflict",
-                                "Configured session is closing or belongs to another target or user",
+                                "Default session is closing or belongs to another target or user",
                             ));
                         }
                         let handle = entry.handle.as_ref().ok_or_else(|| {
                             ProtocolError::new(
                                 "session_not_found",
-                                "Configured session is still starting",
+                                "Default session is still starting",
                             )
                         })?;
                         Ok((handle.clone(), entry.tx.clone()))
@@ -513,7 +513,7 @@ impl Registry {
             }
             if state.entries.values().any(|e| {
                 e.key.session == session
-                    && (e.key.user == user || (use_configured_session && e.open.binding.is_none()))
+                    && (e.key.user == user || (open_tui_default && e.open.binding.is_none()))
             }) {
                 return Err(ProtocolError::new(
                     "session_binding_conflict",

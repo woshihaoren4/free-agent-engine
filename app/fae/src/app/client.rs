@@ -227,6 +227,7 @@ impl Client {
         Self::open_session(home, config, create, session_id, principal, resume, false).await
     }
 
+    // The dedicated server route opens or creates the literal `default` Agent session.
     pub(crate) async fn open_tui_default(
         home: &Path,
         config: &ServerConfig,

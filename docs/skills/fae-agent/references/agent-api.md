@@ -112,7 +112,8 @@ ${FAE_HOST:-~/.fae}/
 | `agent.metadata` | 可省略，默认为空对象；用于保存业务标签 |
 
 逻辑 Session 由可信用户与 session ID 确定，执行目标与历史存储分区另行绑定。
-CLI 不传 `--session-id` 时创建新会话；传入时只连接已有会话，不能用任意 ID 创建。
+不传 `--session-id` 时，Agent TUI 打开或创建固定 ID `default`，不从配置或历史中选 ID；
+带 prompt 的非交互模式则创建新会话。传入该选项时只连接已有会话，不能用任意 ID 创建。
 不要通过修改这两个配置字段选择 CLI 会话或切换用户。
 
 ### Model 字段
@@ -428,9 +429,9 @@ fae --color never agent --agent-id reviewer
 创建与恢复会话：
 
 ```bash
-# 创建新会话；从 TUI 或 /status 获取宿主分配的 ID。
+# 打开或创建 default；需要新 ID 时，在 TUI 中使用 /session new。
 fae agent --agent-id reviewer
-# 使用上一步已有的 ID，继续同一会话。
+# 从 TUI 或 /status 查看 ID，用它继续已有会话。
 fae agent --agent-id reviewer --session-id <existing-id>
 fae --workspace /absolute/path/to/workspace agent --agent-id reviewer --session-id <existing-id>
 ```

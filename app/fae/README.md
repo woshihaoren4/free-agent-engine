@@ -500,9 +500,12 @@ files from that workspace and appends them to the system prompt:
 cargo run -p fae -- --workspace ~/projects/example "review this project"
 ```
 
-Omit `--session-id` to create a new Session with a host-generated ID. Use the
-ID shown by the TUI with `--session-id` to select an existing Session in
-interactive or direct mode; an unknown ID returns 404:
+Without `--session-id`, the Agent TUI opens or creates the Session with the
+literal ID `default`. It does not use `agent.session_id` from the Agent config
+or search for another session in stored history. With a prompt (direct mode),
+omitting `--session-id` still creates a new Session with a host-generated ID.
+In either mode, pass `--session-id` to select an existing Session; an unknown
+ID returns 404:
 
 ```bash
 cargo run -p fae -- agent --agent-id reviewer \
