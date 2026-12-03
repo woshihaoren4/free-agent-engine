@@ -199,7 +199,7 @@ pub async fn run(
                 }
             }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
-            "/help" | "/session -h" | "/session --help" => ui.push_system(
+            "/help" | "/session -h" | "/session --help" => ui.push_help(
                 "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),

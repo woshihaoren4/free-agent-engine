@@ -21,13 +21,17 @@ pub(super) enum MessageKind {
     Workflow,
     Notice,
     System,
+    Help,
     LogOutput,
     LogError,
     Error,
 }
 impl MessageKind {
     pub(super) fn folds_by_default(self) -> bool {
-        !matches!(self, Self::User | Self::Assistant | Self::Error)
+        !matches!(
+            self,
+            Self::User | Self::Assistant | Self::Help | Self::Error
+        )
     }
 }
 

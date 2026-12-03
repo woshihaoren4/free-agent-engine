@@ -326,6 +326,10 @@ impl TerminalUi {
         self.push_message(MessageKind::System, content);
     }
 
+    pub(crate) fn push_help(&mut self, content: impl Into<String>) {
+        self.push_message(MessageKind::Help, content);
+    }
+
     pub fn push_notice(&mut self, content: impl Into<String>) {
         self.push_message(MessageKind::Notice, content);
     }
@@ -1523,6 +1527,7 @@ fn transcript_text(messages: &[Message], use_color: bool, pulse: usize) -> Text<
             MessageKind::Workflow => ("+", Color::Green, Modifier::BOLD),
             MessageKind::Notice => ("-", Color::Blue, Modifier::BOLD),
             MessageKind::System => ("-", Color::DarkGray, Modifier::DIM),
+            MessageKind::Help => ("-", Color::White, Modifier::empty()),
             MessageKind::LogOutput => ("-", Color::Gray, Modifier::empty()),
             MessageKind::LogError => ("!", Color::Red, Modifier::BOLD),
             MessageKind::Error => ("!", Color::Red, Modifier::BOLD),
@@ -1660,6 +1665,7 @@ fn message_content_lines(message: &Message, use_color: bool) -> Vec<Line<'static
             .collect()
     } else {
         let content_color = match message.kind {
+            MessageKind::Help => Some(Color::White),
             MessageKind::LogOutput => Some(Color::Gray),
             MessageKind::LogError => Some(Color::Red),
             _ => None,
@@ -2537,6 +2543,44 @@ mod tests {
         assert!(!tool.shows_content());
         assert!(assistant.expanded);
         assert!(assistant.shows_content());
+    }
+
+    #[test]
+    fn help_is_white_and_always_visible_without_disclosure() {
+        let mut help = Message::new(MessageKind::Help, "/status", "/session new\n/exit", None);
+        assert!(!help.is_collapsible());
+        help.expanded = false;
+
+        assert_eq!(message_heading(&help, true), "- /status");
+        for (use_color, expected_color) in [(true, Color::White), (false, Color::Reset)] {
+            let rendered = transcript_text(std::slice::from_ref(&help), use_color, 0);
+            let lines: Vec<_> = rendered.lines.iter().map(ToString::to_string).collect();
+            assert_eq!(lines, ["- /status", " /session new", " /exit"]);
+            for span in rendered.lines.iter().flat_map(|line| &line.spans) {
+                assert_eq!(span.style.fg, Some(expected_color));
+                assert!(span.style.add_modifier.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_output_that_mentions_help_keeps_its_style() {
+        let messages = [
+            Message::new(MessageKind::System, "/help", "status details", None),
+            Message::new(MessageKind::Tool, "/session -h", "tool details", None),
+        ];
+        assert!(messages.iter().all(Message::is_collapsible));
+
+        let rendered = transcript_text(&messages, true, 0);
+        assert_eq!(rendered.lines.len(), 3);
+        let system = &rendered.lines[0].spans[0];
+        assert_eq!(system.content, "[+] - /help");
+        assert_eq!(system.style.fg, Some(Color::DarkGray));
+        assert!(system.style.add_modifier.contains(Modifier::DIM));
+        let tool = &rendered.lines[2].spans[0];
+        assert_eq!(tool.content, "[+] $ /session -h");
+        assert_eq!(tool.style.fg, Some(Color::Yellow));
+        assert!(tool.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
