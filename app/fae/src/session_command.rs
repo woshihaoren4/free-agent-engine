@@ -87,13 +87,15 @@ fn format_list(sessions: &[SessionListItem]) -> String {
         let name = entry.name.split_whitespace().collect::<Vec<_>>().join(" ");
         write!(
             text,
-            "\n{}. 名称：{} · ID: {} · {}",
+            "\n{}. {}【{}】",
             index + 1,
-            name,
+            format_time(&entry.last_used_at),
             entry.session_id,
-            format_time(&entry.last_used_at)
         )
         .unwrap();
+        if !name.is_empty() {
+            write!(text, " {name}").unwrap();
+        }
     }
     text
 }
