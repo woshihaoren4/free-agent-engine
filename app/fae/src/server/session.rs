@@ -13,7 +13,10 @@ use fae_agent::{
     SessionId, SessionLifecycle, SessionOperation, SessionReservation, SingleAgentEnv,
     SingleAgentPlanBuilder, UserId, UserInfo, WorkflowEnv, WorkspaceBinding, protocol::*,
 };
-use fae_engine::{EngineAdapters, SessionCoordinator, SessionRuntime, TodoTool};
+use fae_engine::{
+    EngineAdapters, SessionCoordinator, SessionRuntime, StoredSessionConfig, TodoTool,
+    name_from_query,
+};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
@@ -46,6 +49,7 @@ pub struct Actor {
     target: DefinitionTarget,
     info: SessionFacts,
     initial_config: Option<SessionConfig>,
+    name_pending: bool,
     handle: Option<SessionHandle>,
     builder: SingleAgentPlanBuilder,
     lark_hook: Option<crate::lark::hook::LarkHook>,
@@ -99,6 +103,7 @@ impl Actor {
             options: Default::default(),
             channels: vec![],
         };
+        let name_pending = config.name.is_empty();
         Self {
             registry,
             key,
@@ -106,6 +111,7 @@ impl Actor {
             target,
             info,
             initial_config: Some(config),
+            name_pending,
             handle: None,
             builder,
             lark_hook: None,
@@ -122,12 +128,30 @@ impl Actor {
             done,
         }
     }
-    pub fn configure(&mut self, create: &SessionCreateRequest) {
+    pub fn configure(&mut self, create: &SessionCreateRequest, saved: Option<StoredSessionConfig>) {
         let config = self.initial_config.as_mut().expect("not running");
-        config.name = create.name.clone();
+        self.name_pending = create.name.trim().is_empty();
+        config.name = if self.name_pending {
+            String::new()
+        } else {
+            create.name.clone()
+        };
         config.target = create.target.clone();
         config.options = create.options.clone();
         config.channels = create.channels.clone();
+        match saved {
+            Some(StoredSessionConfig::Snapshot(entry)) => {
+                self.name_pending = entry.name_pending.unwrap_or(false);
+                let saved = entry.summary.session_config;
+                config.name = saved.name;
+                if saved.target == config.target {
+                    config.options = saved.options;
+                    config.lifecycle = saved.lifecycle;
+                    config.created_at = saved.created_at;
+                }
+            }
+            Some(StoredSessionConfig::Workspace(_)) | None => {}
+        }
     }
     pub fn reserve_internal_round(&mut self) {
         self.round_reserved = true;
@@ -146,6 +170,20 @@ impl Actor {
     }
     fn summary(&self) -> SessionSummary {
         self.handle().read_summary()
+    }
+    fn record_session_use(&self) {
+        if let Err(error) = self.save_session(self.summary(), self.name_pending) {
+            eprintln!("save session catalog for {}: {error:#}", self.key.session);
+        }
+    }
+    fn save_session(
+        &self,
+        summary: SessionSummary,
+        name_pending: bool,
+    ) -> Result<(), ProtocolError> {
+        SessionRuntime::with_host_dir(&self.registry.home)
+            .save_session(&self.key.target, &self.key.user, summary, name_pending)
+            .map_err(|error| ProtocolError::new("storage_failed", error))
     }
     fn active(&self) -> Option<ExecutionId> {
         self.summary().active_execution
@@ -306,6 +344,19 @@ impl Actor {
                 )
                 .map_err(control_error)?;
         }
+        if self.name_pending
+            && let Some(name) = input
+                .as_ref()
+                .and_then(|input| name_from_query(&input.text))
+            && self
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .name_from_initial_query(&execution.execution_id, name)
+        {
+            self.name_pending = false;
+        }
+        self.record_session_use();
         let id = execution.execution_id.to_string();
         let engine = self.engine.as_ref().unwrap().engine.clone();
         let user = self.key.user.clone();
@@ -445,6 +496,9 @@ impl Actor {
                 self.subscribers
                     .insert(subscription_id.clone(), out.clone());
                 self.registry.subscribed(&self.key, &out.id);
+                if cursor.stream_id.is_none() {
+                    self.record_session_use();
+                }
                 // Response is queued before replay and live events.
                 let data = ResponsePayload::SessionSubscribe(SubscribeResult {
                     subscription_id,
@@ -703,30 +757,44 @@ impl Actor {
                     SessionReservation::new(self.handle().clone(), SessionOperation::Configure)
                         .map_err(control_error)?;
                 let mut update = args.clone();
+                let mut proposed = self.summary();
+                let config = &mut proposed.session_config;
                 if let Some(target) = &update.target {
-                    if self.lark_hook.is_some() && target != &self.summary().session_config.target {
+                    if target != &config.target
+                        && (self.lark_hook.is_some()
+                            || config.channels.iter().any(|channel| {
+                                matches!(channel, fae_agent::ChannelBinding::Lark { .. })
+                            }))
+                    {
                         return Err(ProtocolError::new(
                             "session_binding_conflict",
                             "Lark session target is immutable",
                         ));
                     }
                     self.validate_target(target).await?;
+                    config.target = target.clone();
                 }
                 if let Some(workspace) = &update.workspace {
-                    let store = super::workspace::SessionWorkspace::new(
-                        &self.registry.home,
-                        &self.storage_key(),
-                    )?;
+                    let store =
+                        super::workspace::SessionWorkspace::new(&self.registry.home, &self.key)?;
                     let path = store.resolve(Some(std::path::Path::new(workspace)), None)?;
-                    store
-                        .save(&path)
-                        .map_err(|e| ProtocolError::new("storage_failed", e))?;
-                    update.workspace = Some(path.to_string_lossy().into());
+                    config.workspace.root = path.to_string_lossy().into();
+                    update.workspace = Some(config.workspace.root.clone());
                 }
+                if let Some(name) = &update.name {
+                    config.name.clone_from(name);
+                }
+                if let Some(options) = &update.options {
+                    config.options.clone_from(options);
+                }
+                // Persist before committing so storage errors leave the live configuration unchanged.
+                let name_pending = self.name_pending && update.name.is_none();
+                self.save_session(proposed, name_pending)?;
                 let config = self
                     .handle()
                     .commit_config(reservation.token(), update)
                     .map_err(control_error)?;
+                self.name_pending = name_pending;
                 Ok(ResponsePayload::SessionConfigUpdate(config))
             }
             RequestPayload::SessionArchive(_) => {
@@ -885,6 +953,7 @@ impl Actor {
                     }
                 }
                 self.stop |= self.registry.finish_round(&self.key);
+                self.record_session_use();
                 EventPayload::ExecutionFinished(ExecutionFinished {
                     execution_id,
                     outcome,
@@ -979,12 +1048,23 @@ impl Actor {
                     out,
                     reply,
                 } => {
-                    let response = ResponseMessage::success(
-                        &request,
-                        Some(self.handle().key().session_id),
-                        "OK",
-                        Some(ResponsePayload::SessionCreate(self.summary())),
-                    )
+                    let summary = self.summary();
+                    let response = match self.save_session(summary.clone(), self.name_pending) {
+                        Ok(()) => ResponseMessage::success(
+                            &request,
+                            Some(self.handle().key().session_id),
+                            "OK",
+                            Some(ResponsePayload::SessionCreate(summary)),
+                        ),
+                        Err(error) => {
+                            self.stop = true;
+                            ResponseMessage::error(
+                                &request,
+                                response_code(&error),
+                                error.to_string(),
+                            )
+                        }
+                    }
                     .unwrap();
                     out.send(ServerFrame::Response(response.clone()));
                     let _ = reply.send(response);
@@ -1002,6 +1082,19 @@ impl Actor {
                         Err(error) => Err(error),
                         Ok(None) => self.request(&request, &out).await,
                     };
+                    if matches!(
+                        &result,
+                        Ok(ResponsePayload::SessionExecutionSteer(_)
+                            | ResponsePayload::SessionExecutionStop(ExecutionStopResult {
+                                accepted: true,
+                                ..
+                            })
+                            | ResponsePayload::SessionConversationClear(_)
+                            | ResponsePayload::SessionConfigUpdate(_)
+                            | ResponsePayload::SessionArchive(_))
+                    ) {
+                        self.record_session_use();
+                    }
                     let response = match result {
                         Ok(data) => ResponseMessage::success(
                             &request,
@@ -1104,6 +1197,28 @@ pub fn response_code(error: &ProtocolError) -> ResponseCode {
         _ => ResponseCode::InternalError,
     }
 }
+#[cfg(test)]
+mod naming_tests {
+    use super::name_from_query;
+
+    #[test]
+    fn initial_query_names_fit_sixty_columns() {
+        let han = "中".repeat(30);
+        let latin = "a".repeat(60);
+        let mixed = format!("{}ab", "中".repeat(29));
+        for prefix in [han, latin, mixed] {
+            assert_eq!(name_from_query(&format!("{prefix}多")), Some(prefix));
+        }
+        let emoji = "👩‍💻".repeat(30);
+        assert_eq!(name_from_query(&format!("{emoji}人")), Some(emoji));
+        assert_eq!(
+            name_from_query(" \t修复\nSession   命名 "),
+            Some("修复 Session 命名".into())
+        );
+        assert_eq!(name_from_query(" \n\t"), None);
+    }
+}
+
 pub async fn input_data(content: &Content) -> Result<fae_agent::AgentInput, ProtocolError> {
     let mut text = String::new();
     let mut images = vec![];

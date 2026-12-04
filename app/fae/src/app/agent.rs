@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     protocol::ServerConfig,
+    session_command,
     tui::{Mode, PromptAction, TerminalUi, UiAction},
 };
 use fae_agent::{AgentMode, ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
@@ -137,7 +138,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let id = definition(home, &args).await?;
     let create = SessionCreateRequest {
-        name: id.clone(),
+        name: String::new(),
         target: PlanTarget::Agent {
             agent_id: id.clone(),
         },
@@ -152,7 +153,7 @@ pub async fn run(
         return super::output::stream(&mut client, false).await;
     }
     let (agent_config, _) = fae_agent::SingleAgentPlanBuilder::with_home_dir(home)
-        .load_config(&fae_agent::SingleAgentSource::AgentId(id))
+        .load_config(&fae_agent::SingleAgentSource::AgentId(id.clone()))
         .await?;
     let mut client = if let Some(session_id) = args.session_id {
         Client::open(home, config, create.clone(), Some(session_id), None, None).await?
@@ -161,7 +162,7 @@ pub async fn run(
     };
     let mut ui = TerminalUi::new(
         Mode::Agent,
-        &client.info.session_config.name,
+        &id,
         Some(client.info.user_info.user_id.to_string()),
         agent_config.model.model,
         client.sid(),
@@ -176,7 +177,7 @@ pub async fn run(
     }
     loop {
         if client.active().is_some() {
-            match run_round(&mut ui, &mut client, true).await {
+            match run_round(&mut ui, &mut client, Some((home, config, &id))).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
                 Err(error) => ui.push_error(format!("{error:#}")),
@@ -186,6 +187,10 @@ pub async fn run(
             let _ = client.close().await;
             return Ok(());
         };
+        if let Some(query) = session_command::parse(&text) {
+            show_session_query(&mut ui, query, home, config, &id).await;
+            continue;
+        }
         match text.as_str() {
             "/exit" | "/quit" => { let _ = client.close().await; return Ok(()); }
             "/clear" => {
@@ -200,7 +205,7 @@ pub async fn run(
             }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
             "/help" | "/session -h" | "/session --help" => ui.push_help(
-                "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
+                "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),
             },
@@ -248,11 +253,26 @@ pub async fn run(
         }
     }
 }
+async fn show_session_query(
+    ui: &mut TerminalUi,
+    query: anyhow::Result<session_command::Query>,
+    home: &Path,
+    config: &ServerConfig,
+    agent_id: &str,
+) {
+    let result = async { query?.run(home, config, None, agent_id).await }.await;
+    match result {
+        Ok(text) => ui.push_query_result(&text),
+        Err(error) => ui.push_error(format!("{error:#}")),
+    }
+}
+
 pub async fn run_round(
     ui: &mut TerminalUi,
     client: &mut Client,
-    can_steer: bool,
+    agent: Option<(&Path, &ServerConfig, &str)>,
 ) -> anyhow::Result<bool> {
+    let can_steer = agent.is_some();
     let mut exiting = false;
     let mut stopping = false;
     loop {
@@ -263,6 +283,11 @@ pub async fn run_round(
                 UiAction::Stop => {
                     let active = client.active();
                     match client.stop_round(active).await { Ok(_) => stopping = true, Err(error) => ui.push_error(format!("{error:#}")) }
+                }
+                UiAction::SessionQuery(text) => {
+                    if let Some(((home, config, id), query)) = agent.zip(session_command::parse(&text)) {
+                        show_session_query(ui, query, home, config, id).await;
+                    }
                 }
                 UiAction::Steer(text) => {
                     if let Some(active) = client.active() {

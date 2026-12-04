@@ -83,6 +83,7 @@ enum RunningAction {
     Interrupt,
     Stop,
     Steer(String),
+    SessionQuery(String),
     InvalidSteer,
 }
 
@@ -90,12 +91,15 @@ pub enum UiAction {
     Cancel,
     Stop,
     Steer(String),
+    SessionQuery(String),
     Exit,
 }
 
 fn parse_running_command(input: &str) -> RunningAction {
     if input.trim() == "/stop" {
         RunningAction::Stop
+    } else if crate::session_command::parse(input).is_some() {
+        RunningAction::SessionQuery(input.into())
     } else {
         parse_steer(input)
             .map(ToOwned::to_owned)
@@ -326,6 +330,13 @@ impl TerminalUi {
         self.push_message(MessageKind::System, content);
     }
 
+    pub(crate) fn push_query_result(&mut self, content: &str) {
+        let mut message = self.transcript_message(MessageKind::System, content);
+        message.expanded = true;
+        self.messages.push(message);
+        self.scroll_from_bottom = 0;
+    }
+
     pub(crate) fn push_help(&mut self, content: impl Into<String>) {
         self.push_message(MessageKind::Help, content);
     }
@@ -353,12 +364,13 @@ impl TerminalUi {
     fn push_message(&mut self, kind: MessageKind, content: impl Into<String>) {
         self.finish_stream();
         let content = content.into();
-        let (title, details) = content
-            .split_once('\n')
-            .map_or((content.as_str(), ""), |(title, details)| (title, details));
-        self.messages
-            .push(Message::new(kind, self.title(title), details, None));
+        self.messages.push(self.transcript_message(kind, &content));
         self.scroll_from_bottom = 0;
+    }
+
+    fn transcript_message(&self, kind: MessageKind, content: &str) -> Message {
+        let (title, details) = content.split_once('\n').unwrap_or((content, ""));
+        Message::new(kind, self.title(title), details, None)
     }
 
     pub fn clear_transcript(&mut self) {
@@ -506,6 +518,9 @@ impl TerminalUi {
                                 RunningAction::Stop => return Ok(UiAction::Stop),
                                 RunningAction::Steer(content) => {
                                     return Ok(UiAction::Steer(content));
+                                }
+                                RunningAction::SessionQuery(text) => {
+                                    return Ok(UiAction::SessionQuery(text));
                                 }
                                 RunningAction::InvalidSteer => {
                                     self.push_system(

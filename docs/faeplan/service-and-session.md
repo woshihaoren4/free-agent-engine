@@ -19,6 +19,8 @@
 
 `create`、`get` 和 `subscribe` 不启动工作。`start` 校验输入并返回受理结果，业务结果通过 `execution/get` 或 `finished` 获取；忙时再次 `start` 返回冲突。Agent 接受文本或图片内容；Workflow 接受一个 JSON 内容块。Agent 运行期间可用 `steer` 明确提交补充输入，受理后状态先为 `Queued`，实际处理后变为 `Applied` 或 `NotApplied`；Workflow 不支持 `steer`。`stop` 校验预期的 `execution_id` 并传播取消，不回滚已发生的外部副作用。
 
+新 Agent 会话未指定名称时保持为空，直到第一条非空文本查询被受理后再命名，最多相当于 30 个中文字符（英文字母按半个计算）。已确定的名称会保存，后续输入不会覆盖。旧快照若未明确保存命名状态且仍使用 Agent ID 占位，会从第一条历史查询恢复名称。
+
 执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和子 Agent 在同一次 Execution 中派生 Invocation；Timer 则为每次触发创建新 Session。
 
 `start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；TUI 默认明确传入客户端当前目录。运行中的工具和子调用使用固定 workspace，不切换进程 cwd。
@@ -26,7 +28,7 @@
 | 路径（相对于 FAE home） | 内容 |
 | --- | --- |
 | `session/<target>/<user>/<session>.jsonl` | 会话历史；子 Agent 按实际 Agent 分区，Workflow 不自动汇总各节点历史 |
-| `session/<target>/<user>/<session>.json` | 保存的 workspace 路径；完整 Session 配置和活动执行状态保存在内存 |
+| `session/<target>/<user>/<session>.json` | Session 配置与最近一次状态快照；活动执行由服务进程管理 |
 | `memory/<user>.jsonl` | 用户长期记忆，与会话历史分开 |
 | `requests/<hash>.json` | 宿主写入的外部请求受理事实，用于恢复时判定是否已经受理 |
 
@@ -53,14 +55,16 @@
 }
 ```
 
-后续会话请求使用响应关联的 `session.session_id`。
+对已知会话的操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
+
+会话 Runtime 将配置和状态快照存到 `<FAE Home>/session/<agent_id>/<user_id>/<session_id>.json`，`.jsonl` 对话历史位于同一目录。TUI 和飞书使用相同的存储和查询规则，按 Agent 和用户 ID 区分会话。新建、打开会话及执行或更新配置会记录使用时间，列表和状态查询不会改变排序。离线会话可查看最后保存的配置和执行摘要；只有历史或工作区文件的会话使用文件修改时间，未保存的状态无法查询。
 
 下表列出公共请求前缀及其操作名；完整字段见 [协议事件](../../crates/fae-agent/src/protocol/event.rs)、[业务类型](../../crates/fae-agent/src/protocol/payload.rs) 与 [信封校验](../../crates/fae-agent/src/protocol/codec.rs)。
 
 | 前缀 | 操作 |
 | --- | --- |
 | `/request/engine/` | `hello`、`status`、`initialize`、`shutdown`、`plugin/show`、`plugin/install`、`plugin/uninstall` |
-| `/request/session/` | `create`、`get`、`config/update`、`conversation/list`、`conversation/clear`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
+| `/request/session/` | `create`、`get`、`list`、`state`、`config/update`、`conversation/list`、`conversation/clear`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
 | `/request/plan/` | `call` |
 | `/request/runtime/` | `exec`、`select` |
 | `/request/stream/` | `next`、`close` |

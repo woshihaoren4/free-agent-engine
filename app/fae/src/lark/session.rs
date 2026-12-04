@@ -32,7 +32,7 @@ pub struct Gateway {
     pub tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 fn thread_help() -> &'static str {
-    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/todo <message>  规划并执行\n/session clean, /clean  清理当前话题历史和 todos\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中除 /stop 和会话切换命令外，所有输入自动作为 /steer"
+    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/session list [N]  查看自己最近使用的会话（默认 10 个）\n/session state <名称或 ID>  查看会话状态和配置\n/todo <message>  规划并执行\n/session clean, /clean  清理当前话题历史和 todos\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中的普通输入自动作为 /steer"
 }
 impl Gateway {
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
@@ -150,6 +150,26 @@ impl Gateway {
         if let Some(error) = &record.rejection {
             anyhow::bail!("{error}");
         }
+        if record.state == State::Received
+            && let Some(query) = crate::session_command::parse(&record.text)
+        {
+            let query = match query {
+                Ok(query) => query,
+                Err(error) => return self.notice(id, error.to_string()),
+            };
+            let server = crate::app::daemon::discover(&self.home)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("服务不可用，请稍后重试"))?;
+            let text = query
+                .run(
+                    &self.home,
+                    &server,
+                    Some(&record.binding),
+                    &self.config.agent_id,
+                )
+                .await?;
+            return self.notice(id, text);
+        }
         let thread_mode = record.session_mapping_version == 2;
         if thread_mode {
             let command = record.text.trim().to_owned();
@@ -242,7 +262,7 @@ impl Gateway {
                     &self.home,
                     &server,
                     SessionCreateRequest {
-                        name: self.config.agent_id.clone(),
+                        name: String::new(),
                         target: PlanTarget::Agent {
                             agent_id: self.config.agent_id.clone(),
                         },

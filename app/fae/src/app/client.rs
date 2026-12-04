@@ -167,6 +167,27 @@ pub async fn control(
     validate_response(&request, &response)?;
     response_data(&request, response)
 }
+pub(crate) async fn query_sessions(
+    home: &Path,
+    config: &ServerConfig,
+    principal: Option<&LarkPrincipal>,
+    body: RequestPayload,
+) -> anyhow::Result<ResponsePayload> {
+    let route = if principal.is_some() {
+        "/api/0.1.0/lark/session"
+    } else {
+        "/api/0.1.0/session"
+    };
+    let mut socket = Transport::new(connect_principal(home, config, route, principal).await?);
+    let request = Message::request(RequestId::new(wd_tools::uuid::v4())?, None, body)?;
+    socket.send(&request).await?;
+    let ServerFrame::Response(response) =
+        tokio::time::timeout(Duration::from_secs(10), socket.receive()).await??
+    else {
+        anyhow::bail!("Expected session query response");
+    };
+    response_data(&request, response)
+}
 pub async fn hello(home: &Path, config: &ServerConfig) -> anyhow::Result<HelloResult> {
     anyhow::ensure!(
         config.protocol_version == API_VERSION,
@@ -477,11 +498,16 @@ impl Client {
                 continue;
             }
             self.seq = seq;
-            if let MessagePayload::Event(EventPayload::ExecutionFinished(finished)) = &event.payload
-            {
-                if self.info.active_execution.as_ref() == Some(&finished.execution_id) {
+            match &event.payload {
+                MessagePayload::Event(EventPayload::ExecutionFinished(finished))
+                    if self.info.active_execution.as_ref() == Some(&finished.execution_id) =>
+                {
                     self.info.active_execution = None;
                 }
+                MessagePayload::Event(EventPayload::ConfigUpdated(updated)) => {
+                    self.info.session_config = updated.config.clone();
+                }
+                _ => {}
             }
             return Ok(event);
         }

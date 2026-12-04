@@ -75,6 +75,23 @@ pub fn validate(
     target: &PlanTarget,
     recovering: bool,
 ) -> anyhow::Result<()> {
+    validate_catalog(config, binding, target)?;
+    anyhow::ensure!(
+        owns_session(binding, &session_id(binding)),
+        "Lark session identity mismatch"
+    );
+    anyhow::ensure!(
+        binding.session_mapping_version == 2 || recovering,
+        "Legacy Lark mapping is only available for recovery"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_catalog(
+    config: &Config,
+    binding: &SessionBinding,
+    target: &PlanTarget,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         binding.channel == "lark"
             && binding.app_id == config.app_id
@@ -86,14 +103,6 @@ pub fn validate(
             && !binding.chat_id.is_empty()
             && matches!(binding.chat_type.as_str(), "p2p" | "group"),
         "Invalid Lark identity"
-    );
-    anyhow::ensure!(
-        owns_session(binding, &session_id(binding)),
-        "Lark session identity mismatch"
-    );
-    anyhow::ensure!(
-        binding.session_mapping_version == 2 || recovering,
-        "Legacy Lark mapping is only available for recovery"
     );
     anyhow::ensure!(
         matches!(target, PlanTarget::Agent { agent_id } if agent_id == &config.agent_id),

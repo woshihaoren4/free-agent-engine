@@ -29,6 +29,8 @@ chrono-tz = "0.10"
 fs2 = "0.4"
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3.27.0"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [dev-dependencies]
 http = "1"

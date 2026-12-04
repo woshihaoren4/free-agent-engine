@@ -61,7 +61,7 @@ pub async fn run(
         color.enabled(),
         no_alt_screen,
     )?;
-    if super::agent::run_round(&mut ui, &mut client, false).await? {
+    if super::agent::run_round(&mut ui, &mut client, None).await? {
         ui.wait_for_close().await?;
     }
     let _ = client.close().await;

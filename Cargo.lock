@@ -1427,6 +1427,8 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
+ "unicode-segmentation",
+ "unicode-width",
  "wd_log",
  "wd_tools 0.14.15",
 ]

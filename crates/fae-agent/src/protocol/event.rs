@@ -31,7 +31,8 @@ macro_rules! requests {
                 match self { $(Self::$variant => concat!("/request/", $suffix),)+ }
             }
             pub fn requires_session(self) -> bool {
-                self.as_str().starts_with("/request/session/") && self != Self::SessionCreate
+                self.is_session()
+                    && !matches!(self, Self::SessionCreate | Self::SessionList | Self::SessionState)
             }
             pub fn is_plugin(self) -> bool {
                 self.as_str().starts_with("/request/plugin/")
@@ -76,6 +77,8 @@ requests! {
     StreamClose => "stream/close", BoundaryStreamRequest, Empty;
     SessionCreate => "session/create", SessionCreateRequest, SessionSummary;
     SessionGet => "session/get", Empty, SessionSummary;
+    SessionList => "session/list", SessionListRequest, Vec<SessionListItem>;
+    SessionState => "session/state", SessionStateRequest, SessionStateResult;
     SessionConfigUpdate => "session/config/update", ConfigUpdateRequest, SessionConfig;
     SessionConversationList => "session/conversation/list", ConversationListRequest, ConversationPage;
     SessionConversationClear => "session/conversation/clear", Empty, ConversationClearResult;

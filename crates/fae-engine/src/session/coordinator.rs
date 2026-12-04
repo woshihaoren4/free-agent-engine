@@ -67,6 +67,31 @@ impl SessionEvents {
 }
 
 impl SessionCoordinator {
+    /// Apply the host's name for the first accepted query before its plan starts.
+    pub fn name_from_initial_query(&self, id: &ExecutionId, name: String) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.active.is_none()
+            || state
+                .data
+                .latest_execution_view
+                .as_ref()
+                .is_none_or(|view| {
+                    &view.execution_id != id || view.status != ExecutionStatus::Preparing
+                })
+        {
+            return false;
+        }
+        let config = &mut state.data.session_config;
+        if config.name != name {
+            config.name = name;
+            config.updated_at = Timestamp::now();
+            let config = config.clone();
+            state.revision += 1;
+            let _ = self.events.send(SessionControlEvent::ConfigUpdated(config));
+        }
+        true
+    }
+
     pub fn new(engine: Engine, data: ContextData) -> ControlResult<Arc<Self>> {
         if data
             .latest_execution_view

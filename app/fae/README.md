@@ -76,7 +76,7 @@ without a saved directory fall back to the service's current directory.
 The TUI always supplies a directory: the current directory by default, or the
 value of `--workspace`. Changes apply to subsequent rounds; a running round
 retains its original workspace. Conversation history stays with the session.
-Session workspace defaults are saved in `session/<agent>/<user>/<session>.json`,
+Session configuration and the latest state snapshot are saved in `session/<agent>/<user>/<session>.json`,
 alongside the corresponding `<session>.jsonl` conversation history.
 An active session can be observed by multiple clients. Clients can resume
 within the same service instance using ordered event replay (up to 4096
@@ -119,8 +119,9 @@ Chats that cannot return a real thread ID do not execute the Agent.
 Idle thread sessions accept `/help`, `/status`, `/session`, `/session clean`
 (or `/clean`), and `/todo <message>`. Cleanup keeps the thread binding.
 `/session new` asks users to send a message outside the thread; `/session id=<id>`
-asks them to reply in the corresponding thread. Management commands outside
-threads do not operate on a previous session. Durable bindings survive receipt
+asks them to reply in the corresponding thread. `/session list [N]` and
+`/session state <name or ID>` can run inside or outside a thread without opening
+a session. They see the sender's sessions for the configured Agent. Durable bindings survive receipt
 retention and actor eviction. Old chat histories and selection files are retained
 but are not used for newly received messages.
 
@@ -525,6 +526,10 @@ cargo run -p fae -- agent \
 Use `/todo <message>` to run that message in single-agent todo mode. Available
 session commands also include `/help`, `/status`, `/clear`, `/exit`,
 `/session new`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).
+Use `/session list 10` to list the current Agent's 10 most recently used sessions,
+or `/session state <name or ID>` to inspect a session without switching to it.
+TUI and Feishu both store session configuration in
+`<FAE Home>/session/<agent_id>/<user_id>/<session_id>.json`, next to the `.jsonl` history.
 The TUI restores the 10 most recent messages when opening a session.
 Use `/session history` to load 10 older messages, or `/session history 100` to load 100.
 `/stop` cancels the active round and returns to the prompt without leaving the session;

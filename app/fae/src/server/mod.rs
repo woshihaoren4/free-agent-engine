@@ -8,6 +8,7 @@ pub mod registry;
 pub mod replay;
 pub mod runtime;
 pub mod session;
+mod session_catalog;
 pub mod timer;
 pub mod workspace;
 
@@ -41,6 +42,7 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                 }
             )
         })?;
+    fae_engine::SessionRuntime::with_host_dir(&home).migrate_session_catalog()?;
     let config = ServerConfig {
         instance_id: wd_tools::uuid::v4(),
         pid: std::process::id(),
@@ -108,6 +110,14 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                         let Ok(payload) = request.as_request() else { out.close(); break; };
                         if !payload.event().is_session() {
                             let response = ResponseMessage::error(&request, fae_agent::protocol::ResponseCode::BadRequest, "Expected session operation").unwrap();
+                            out.send(ServerFrame::Response(response));
+                            continue;
+                        }
+                        if matches!(payload, RequestPayload::SessionList(_) | RequestPayload::SessionState(_)) {
+                            let response = match session_catalog::query(&registry, payload, principal.as_ref()).await {
+                                Ok(data) => ResponseMessage::success(&request, None, "OK", Some(data)),
+                                Err(error) => ResponseMessage::error(&request, session::response_code(&error), error.to_string()),
+                            }.unwrap();
                             out.send(ServerFrame::Response(response));
                             continue;
                         }

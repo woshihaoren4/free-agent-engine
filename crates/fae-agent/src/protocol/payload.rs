@@ -182,6 +182,7 @@ pub struct PluginShowResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub target: PlanTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +227,39 @@ pub struct SessionSummary {
     pub session_config: SessionConfig,
     pub context: ContextSummary,
     pub active_execution: Option<ExecutionId>,
+}
+
+pub const SESSION_LIST_MAX: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionListRequest {
+    pub agent_id: String,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStateRequest {
+    pub agent_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionListItem {
+    pub session_id: crate::SessionId,
+    pub name: String,
+    pub last_used_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionStateResult {
+    pub last_used_at: Timestamp,
+    pub online: bool,
+    pub legacy: bool,
+    pub summary: SessionSummary,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use fae_agent::{
         EventPayload, ExecutionGetRequest, ExecutionStartRequest, ExecutionSteerRequest,
         ExecutionStopRequest, Message as ProtocolMessage, MessagePayload, RequestPayload,
         ResponseCode, ResponseMessage, ResponsePayload, ServerFrame, SessionCreateRequest,
-        SubscribeRequest,
+        SessionListRequest, SessionStateRequest, SubscribeRequest,
     },
 };
 
@@ -18,6 +18,159 @@ fn create(service: &Service, target: PlanTarget) -> SessionCreateRequest {
         options: Default::default(),
         channels: vec![],
     }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_catalog_orders_usage_and_resolves_names_without_touching_sessions() {
+    let mut service = Service::start(None).await;
+    service.init("fae").await;
+    let mut first = agent(&service).await;
+    let second = agent(&service).await;
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let list = |limit| {
+        ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionList(SessionListRequest {
+                agent_id: "fae".into(),
+                limit,
+            }),
+        )
+        .unwrap()
+    };
+    let state = |name: &str| {
+        ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionState(SessionStateRequest {
+                agent_id: "fae".into(),
+                name: name.into(),
+            }),
+        )
+        .unwrap()
+    };
+    let request = list(1);
+    let Some(ResponsePayload::SessionList(rows)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected catalog list");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id.as_str(), second.sid());
+    assert_eq!(
+        exchange(&mut socket, &state("test session")).await.code,
+        ResponseCode::Conflict
+    );
+    first
+        .request(RequestPayload::SessionConfigUpdate(ConfigUpdateRequest {
+            name: Some("发布排查".into()),
+            options: Some(fae_agent::ExecutionOptions {
+                mode: Some(fae_agent::AgentMode::Todo),
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let request = state("发布排查");
+    let Some(ResponsePayload::SessionState(found)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected catalog state");
+    };
+    assert!(found.online);
+    assert_eq!(
+        found.summary.session_config.session_id.as_str(),
+        first.sid()
+    );
+    assert_eq!(
+        found.summary.session_config.options.mode,
+        Some(fae_agent::AgentMode::Todo)
+    );
+    let request = state(second.sid());
+    let Some(ResponsePayload::SessionState(queried)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected catalog state by ID");
+    };
+    assert_eq!(queried.last_used_at, rows[0].last_used_at);
+    let request = list(10);
+    let Some(ResponsePayload::SessionList(rows)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected updated order");
+    };
+    assert_eq!(rows[0].session_id.as_str(), first.sid());
+    assert_eq!(rows[0].name, "发布排查");
+    assert_eq!(rows[1].session_id.as_str(), second.sid());
+    assert_eq!(rows[1].name, "test session");
+    assert_eq!(
+        exchange(&mut socket, &state("不存在")).await.code,
+        ResponseCode::NotFound
+    );
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    runtime
+        .add(
+            "fae",
+            "master",
+            "older-history",
+            &[fae_agent::SessionMessage::user("old")],
+        )
+        .await
+        .unwrap();
+    let request = state("older-history");
+    let Some(ResponsePayload::SessionState(older)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected legacy history session");
+    };
+    assert!(older.legacy && !older.online);
+    assert!(older.summary.active_execution.is_none());
+    let first_id = first.sid().to_owned();
+    let config_path = runtime
+        .session_config_path("fae", "master", &first_id)
+        .unwrap();
+    assert!(config_path.is_file());
+    assert!(!service.home.join("session-catalog").exists());
+    drop(socket);
+    drop(first);
+    drop(second);
+    service.stop().await;
+    // Inspect the persisted result after the host no longer has any live session.
+    let fae_engine::SessionCatalogMatch::Found(persisted) =
+        runtime.session_state("fae", "master", &first_id).unwrap()
+    else {
+        panic!("missing persisted session");
+    };
+    assert_eq!(persisted.summary.session_config.name, "发布排查");
+
+    // An old catalog snapshot and workspace-only file can coexist before migration.
+    let old = service
+        .home
+        .join(format!("session-catalog/fae/master/local/{first_id}.json"));
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::rename(&config_path, &old).unwrap();
+    std::fs::write(&config_path, serde_json::to_vec(&service.home).unwrap()).unwrap();
+    runtime.migrate_session_catalog().unwrap();
+    assert!(!service.home.join("session-catalog").exists());
+    let Some(fae_engine::StoredSessionConfig::Snapshot(migrated)) = runtime
+        .read_session_config("fae", "master", &first_id)
+        .unwrap()
+    else {
+        panic!("expected migrated snapshot alongside history");
+    };
+    assert_eq!(migrated.summary, persisted.summary);
+    assert_eq!(migrated.last_used_at, persisted.last_used_at);
 }
 async fn agent(service: &Service) -> Client {
     Client::open(
@@ -442,12 +595,77 @@ async fn agents_use_public_content_multiple_starts_stop_and_existing_history_par
     let (base, mut requests, model_task) = model().await;
     let mut service = Service::start(Some(&base)).await;
     service.init("fae").await;
-    let mut client = agent(&service).await;
-    for text in ["hello", "again"] {
+    let mut unnamed = create(
+        &service,
+        PlanTarget::Agent {
+            agent_id: "fae".into(),
+        },
+    );
+    unnamed.name.clear();
+    let mut client = Client::open(&service.home, &service.config, unnamed, None, None, None)
+        .await
+        .unwrap();
+    assert!(client.info.session_config.name.is_empty());
+    assert!(
+        client
+            .request(start_payload(client::text_content(" \n ")))
+            .await
+            .is_err()
+    );
+    let ResponsePayload::SessionGet(before_query) = client
+        .request(RequestPayload::SessionGet(Empty {}))
+        .await
+        .unwrap()
+    else {
+        panic!("expected session summary");
+    };
+    assert!(before_query.session_config.name.is_empty());
+    let first_query = format!("{}ab后续不进标题", "中".repeat(29));
+    let expected_name = format!("{}ab", "中".repeat(29));
+    for text in [first_query.as_str(), "again"] {
         let id = start_agent(&mut client, text).await;
         assert_eq!(requests.recv().await.as_deref(), Some(text));
         assert_eq!(finish(&mut client).await.0, id);
+        assert_eq!(client.info.session_config.name, expected_name);
     }
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let Some(fae_engine::StoredSessionConfig::Snapshot(saved)) = runtime
+        .read_session_config("fae", client.info.user_info.user_id.as_str(), client.sid())
+        .unwrap()
+    else {
+        panic!("expected stored session name");
+    };
+    assert_eq!(saved.summary.session_config.name, expected_name);
+    assert_eq!(saved.name_pending, Some(false));
+    // Reproduce a pre-upgrade snapshot where false was omitted and the Agent
+    // ID remained the placeholder after a conversation.
+    let config_path = runtime
+        .session_config_path("fae", client.info.user_info.user_id.as_str(), client.sid())
+        .unwrap();
+    let mut legacy = serde_json::to_value(&saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("name_pending");
+    legacy["summary"]["session_config"]["name"] = json!("fae");
+    std::fs::write(&config_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let user = client.info.user_info.user_id.as_str();
+    let fae_engine::SessionCatalogMatch::Found(restored) =
+        runtime.session_state("fae", user, &expected_name).unwrap()
+    else {
+        panic!("expected legacy name from the first query");
+    };
+    assert_eq!(
+        restored.summary.session_config.session_id.as_str(),
+        client.sid()
+    );
+    assert_eq!(restored.name_pending, Some(false));
+    legacy["name_pending"] = json!(false);
+    std::fs::write(&config_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let Some(fae_engine::StoredSessionConfig::Snapshot(explicit)) = runtime
+        .read_session_config("fae", user, client.sid())
+        .unwrap()
+    else {
+        panic!("expected explicitly named session");
+    };
+    assert_eq!(explicit.summary.session_config.name, "fae");
     let ResponsePayload::SessionConversationList(page) = client
         .request(RequestPayload::SessionConversationList(
             ConversationListRequest {
@@ -616,6 +834,13 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
     let (base, mut requests, model_task) = model().await;
     let mut service = Service::start(Some(&base)).await;
     service.init("fae").await;
+    let path = service.home.join("agents/fae_config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["agent"]["user_id"] = json!("alice");
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let local = agent(&service).await;
+    assert_eq!(local.info.user_info.user_id.as_str(), "alice");
     std::fs::write(service.home.join("lark.config"), serde_json::to_vec(&json!({
         "version":1,"app_id":"cli_test","app_secret":"test-secret","tenant_key":"tenant","agent_id":"fae","workspace":service.home
     })).unwrap()).unwrap();
@@ -629,12 +854,13 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
         chat_type: "group".into(),
         chat_id: "group".into(),
     };
-    let create = create(
+    let mut create = create(
         &service,
         PlanTarget::Agent {
             agent_id: "fae".into(),
         },
     );
+    create.name.clear();
     let mut alice = Client::open(
         &service.home,
         &service.config,
@@ -647,6 +873,56 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
     .unwrap();
     assert_eq!(alice.info.user_info.user_id.as_str(), "alice");
     assert_eq!(alice.sid(), "omt_public");
+    assert!(alice.info.session_config.name.is_empty());
+    // A chat-level command does not carry a thread ID. The query is bound to
+    // the authenticated sender and Agent, independently of the current chat.
+    let list = ProtocolMessage::request(
+        RequestId::new(wd_tools::uuid::v4()).unwrap(),
+        None,
+        RequestPayload::SessionList(SessionListRequest {
+            agent_id: "fae".into(),
+            limit: 10,
+        }),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(service.home.join("lark/lark.token")).unwrap();
+    for (user, chat, expected) in [
+        ("alice", "group", 2),
+        ("bob", "group", 0),
+        ("alice", "another_group", 2),
+    ] {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut connection = service
+            .config
+            .endpoint("/api/0.1.0/lark/session")
+            .into_client_request()
+            .unwrap();
+        let mut caller = principal.clone();
+        caller.thread_id.clear();
+        caller.chat_id = chat.into();
+        caller.user_id = user.into();
+        connection.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", token.trim()).parse().unwrap(),
+        );
+        connection.headers_mut().insert(
+            "x-fae-lark-principal",
+            serde_json::to_string(&caller).unwrap().parse().unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(connection).await.unwrap();
+        let Some(ResponsePayload::SessionList(rows)) = exchange(&mut socket, &list)
+            .await
+            .decode_for(&list)
+            .unwrap()
+        else {
+            panic!("expected scoped Lark sessions");
+        };
+        assert_eq!(rows.len(), expected);
+        if expected == 2 {
+            assert_eq!(rows[0].session_id.as_str(), "omt_public");
+            assert_eq!(rows[1].session_id.as_str(), local.sid());
+        }
+    }
     let rid = fae::lark::identity::receipt_id("cli_test", "tenant", "message");
     let payload = start_payload(client::text_content("hello"));
     let ResponsePayload::SessionExecutionStart(accepted) = alice
@@ -666,6 +942,7 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
     ));
     assert_eq!(requests.recv().await.as_deref(), Some("hello"));
     finish(&mut alice).await;
+    assert_eq!(alice.info.session_config.name, "hello");
     let ResponsePayload::SessionExecutionGet(result) = alice
         .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
             execution_id: None,

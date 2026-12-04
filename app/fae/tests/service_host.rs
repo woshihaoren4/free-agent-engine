@@ -241,10 +241,9 @@ async fn client_resume_validates_target_and_commits_idle_workspace() {
         .home
         .join("session/alpha/master")
         .join(format!("{}.json", original.sid()));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(stored).unwrap()).unwrap(),
-        json!(second_workspace.to_string_lossy()),
-    );
+    let snapshot: fae_engine::SessionCatalogEntry =
+        serde_json::from_slice(&std::fs::read(stored).unwrap()).unwrap();
+    assert_eq!(snapshot.summary.session_config, fact.session_config);
     original.close().await.unwrap();
     resumed.close().await.unwrap();
     service.stop().await;

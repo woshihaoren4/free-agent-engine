@@ -491,8 +491,11 @@ impl Registry {
             }
         }
         let store = SessionWorkspace::new(&self.home, &key)?;
-        let workspace =
-            store.resolve(create.workspace.as_deref().map(std::path::Path::new), None)?;
+        let saved = store.saved()?;
+        let workspace = store.resolve(
+            create.workspace.as_deref().map(std::path::Path::new),
+            saved.as_ref().map(|value| value.workspace()),
+        )?;
         let open = StoredSessionSpec {
             target: definition.clone(),
             session_id: Some(session.clone()),
@@ -521,7 +524,6 @@ impl Registry {
                 ));
             }
             self.persist_lark_binding(&open, &key)?;
-            store.save(&workspace)?;
             state.entries.insert(
                 key.logical(),
                 Entry {
@@ -559,7 +561,7 @@ impl Registry {
             tx.clone(),
             done,
         );
-        actor.configure(create);
+        actor.configure(create, saved);
         if let Some(binding) = principal {
             actor.bind_lark_environment(binding);
         }
@@ -670,7 +672,6 @@ impl Registry {
                     "Timer session already exists",
                 ));
             }
-            SessionWorkspace::new(&self.home, &key)?.save(&binding.workspace)?;
             state.entries.insert(
                 key.logical(),
                 Entry {
@@ -692,7 +693,7 @@ impl Registry {
         }
         let info = SessionFacts {
             target_id: key.target.clone(),
-            name: config.agent.name,
+            name: String::new(),
             user_id: key.user.clone(),
             model: config.model.model,
             session_id: key.session.clone(),

@@ -10,18 +10,22 @@ use fae_agent::{SingleAgentHook, SingleAgentHookBuilder, SingleAgentHookContext,
 use super::registry::Key;
 use crate::protocol::ProtocolError;
 
-/// Resolve and persist session defaults alongside conversation history.
+/// Resolve the workspace from the request or the stored session configuration.
 pub struct SessionWorkspace {
-    path: PathBuf,
+    runtime: fae_engine::SessionRuntime,
+    key: Key,
 }
 
 impl SessionWorkspace {
     pub fn new(home: &Path, key: &Key) -> Result<Self, ProtocolError> {
-        let path = fae_engine::SessionRuntime::with_host_dir(home)
-            .session_path(&key.target, &key.user, &key.session)
-            .map_err(|e| ProtocolError::new("invalid_session_id", e))?
-            .with_extension("json");
-        Ok(Self { path })
+        let runtime = fae_engine::SessionRuntime::with_host_dir(home);
+        runtime
+            .session_config_path(&key.target, &key.user, &key.session)
+            .map_err(|e| ProtocolError::new("invalid_session_id", e))?;
+        Ok(Self {
+            runtime,
+            key: key.clone(),
+        })
     }
 
     pub fn resolve(
@@ -32,13 +36,7 @@ impl SessionWorkspace {
         let workspace = if let Some(workspace) = explicit.or(current) {
             workspace.to_path_buf()
         } else {
-            match std::fs::read(&self.path) {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .map_err(|e| ProtocolError::new("internal_error", e))?,
-                Err(e) if e.kind() == ErrorKind::NotFound => std::env::current_dir()
-                    .map_err(|e| ProtocolError::new("invalid_workspace", e))?,
-                Err(e) => return Err(ProtocolError::new("internal_error", e)),
-            }
+            std::env::current_dir().map_err(|e| ProtocolError::new("invalid_workspace", e))?
         };
         if !workspace.is_absolute() || !workspace.is_dir() {
             return Err(ProtocolError::new(
@@ -51,12 +49,10 @@ impl SessionWorkspace {
             .map_err(|e| ProtocolError::new("invalid_workspace", e))
     }
 
-    pub fn save(&self, workspace: &Path) -> Result<(), ProtocolError> {
-        let save = || -> anyhow::Result<()> {
-            std::fs::create_dir_all(self.path.parent().unwrap())?;
-            super::lifecycle::atomic_write(&self.path, &serde_json::to_vec(workspace)?, true)
-        };
-        save().map_err(|e| ProtocolError::new("internal_error", e))
+    pub fn saved(&self) -> Result<Option<fae_engine::StoredSessionConfig>, ProtocolError> {
+        self.runtime
+            .read_session_config(&self.key.target, &self.key.user, &self.key.session)
+            .map_err(|e| ProtocolError::new("storage_failed", e))
     }
 }
 
