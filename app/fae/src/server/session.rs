@@ -1,5 +1,6 @@
 use super::{
     connection::Outbound,
+    planning::SessionPlanningHost,
     registry::{Key, Registry},
     replay::Replay,
 };
@@ -8,10 +9,12 @@ use crate::{
     session_host::{DefinitionTarget, LarkPrincipal, SessionFacts, StoredOutcome},
 };
 use fae_agent::{
-    ContextData, ExecutionId, ExecutionOutcome, ExecutionSettings, ExecutionStatus, MemoryView,
-    PlanTarget, RequestId, SessionConfig, SessionControlError, SessionControlEvent, SessionHandle,
-    SessionId, SessionLifecycle, SessionOperation, SessionReservation, SingleAgentEnv,
-    SingleAgentPlanBuilder, UserId, UserInfo, WorkflowEnv, WorkspaceBinding, protocol::*,
+    AgentMode, ContextData, ExecutionId, ExecutionOutcome, ExecutionSettings, ExecutionStatus,
+    MemoryView, PlanDocument, PlanTarget, PlanningContext, RequestId, SessionConfig,
+    SessionControlError, SessionControlEvent, SessionHandle, SessionId, SessionLifecycle,
+    SessionOperation, SessionReservation, SingleAgentEnv, SingleAgentPlanBuilder, UserId, UserInfo,
+    WorkflowEnv, WorkspaceBinding, create_plan_document, find_plan_document, plan_filename_suffix,
+    protocol::*,
 };
 use fae_engine::{
     EngineAdapters, SessionCoordinator, SessionRuntime, StoredSessionConfig, TodoTool,
@@ -34,6 +37,11 @@ pub enum Command {
         lease: String,
     },
     Control(SessionControlEvent),
+    CreatePlanDocument {
+        execution_id: ExecutionId,
+        path: String,
+        reply: oneshot::Sender<anyhow::Result<PlanDocument>>,
+    },
     InternalStart {
         input: String,
         occurrence: fae_agent::TimerOccurrence,
@@ -44,6 +52,7 @@ pub enum Command {
 
 pub struct Actor {
     registry: Arc<Registry>,
+    commands: mpsc::WeakSender<Command>,
     key: Key,
     stream: String,
     target: DefinitionTarget,
@@ -74,7 +83,7 @@ impl Actor {
         target: DefinitionTarget,
         info: SessionFacts,
         builder: SingleAgentPlanBuilder,
-        _tx: mpsc::Sender<Command>,
+        tx: mpsc::Sender<Command>,
         done: tokio::sync::watch::Sender<Option<String>>,
     ) -> Self {
         let now = fae_agent::Timestamp::now();
@@ -102,10 +111,12 @@ impl Actor {
             },
             options: Default::default(),
             channels: vec![],
+            plan_file_dir: None,
         };
         let name_pending = config.name.is_empty();
         Self {
             registry,
+            commands: tx.downgrade(),
             key,
             stream,
             target,
@@ -145,6 +156,9 @@ impl Actor {
                 let saved = entry.summary.session_config;
                 config.name = saved.name;
                 if saved.target == config.target {
+                    if saved.workspace.root == config.workspace.root {
+                        config.plan_file_dir = saved.plan_file_dir;
+                    }
                     config.options = saved.options;
                     config.lifecycle = saved.lifecycle;
                     config.created_at = saved.created_at;
@@ -187,6 +201,50 @@ impl Actor {
     }
     fn active(&self) -> Option<ExecutionId> {
         self.summary().active_execution
+    }
+    async fn create_plan_document(
+        &self,
+        execution_id: &ExecutionId,
+        path: &str,
+    ) -> anyhow::Result<PlanDocument> {
+        let mut summary = self.summary();
+        anyhow::ensure!(
+            summary.active_execution.as_ref() == Some(execution_id),
+            "plan document creation requires the active execution"
+        );
+        let config = &summary.session_config;
+        anyhow::ensure!(
+            config
+                .plan_file_dir
+                .as_deref()
+                .is_none_or(|dir| dir.trim().is_empty()),
+            "this session already has a plan document"
+        );
+        let PlanTarget::Agent { agent_id } = &config.target else {
+            anyhow::bail!("plan document creation requires a Single Agent");
+        };
+        let doc = create_plan_document(
+            std::path::Path::new(&config.workspace.root),
+            path,
+            agent_id,
+            &self.key.user,
+            &self.key.session,
+        )
+        .await?;
+        let result = self.coordinator.as_ref().unwrap().save_plan_file_dir(
+            execution_id,
+            doc.directory.to_string_lossy().into_owned(),
+            |config| {
+                summary.session_config = config.clone();
+                self.save_session(summary, self.name_pending)
+                    .map_err(anyhow::Error::msg)
+            },
+        );
+        if let Err(error) = result {
+            let _ = tokio::fs::remove_file(&doc.file).await;
+            return Err(error);
+        }
+        Ok(doc)
     }
     fn storage_key(&self) -> Key {
         let config = self.summary().session_config;
@@ -242,6 +300,19 @@ impl Actor {
         content: Content,
         request_id: Option<RequestId>,
     ) -> Result<String, ProtocolError> {
+        let config = self.summary().session_config;
+        let own_workspace =
+            settings.target == config.target && settings.workspace == config.workspace.root;
+        let interactive_agent = self.timer_occurrence.is_none()
+            && matches!(&config.target, PlanTarget::Agent { .. })
+            && own_workspace;
+        let explicit_plan = settings.options.mode == Some(AgentMode::Plan);
+        if explicit_plan && !interactive_agent {
+            return Err(ProtocolError::new(
+                "invalid_message",
+                "Plan mode requires an interactive Single Agent using the session workspace",
+            ));
+        }
         // Validate input before creating the Preparing execution.
         let input = match &settings.target {
             PlanTarget::Agent { .. } => Some(input_data(&content).await?),
@@ -264,6 +335,28 @@ impl Actor {
                 }
                 None
             }
+        };
+        let document = if interactive_agent && settings.options.mode != Some(AgentMode::Todo) {
+            if let Some(directory) = config
+                .plan_file_dir
+                .as_deref()
+                .filter(|dir| !dir.trim().is_empty())
+            {
+                Some(
+                    find_plan_document(
+                        directory.into(),
+                        config.target.definition_id(),
+                        &self.key.user,
+                        &self.key.session,
+                    )
+                    .await
+                    .map_err(|error| ProtocolError::new("storage_failed", error))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let snapshot = self.registry.plugins.snapshot();
         if self
@@ -363,6 +456,18 @@ impl Actor {
         let session_id = self.key.session.clone();
         let original_target = self.target.clone();
         let original_id = self.key.target.clone();
+        let planning = (explicit_plan || document.is_some()).then(|| PlanningContext {
+            document,
+            filename_suffix: plan_filename_suffix(
+                config.target.definition_id(),
+                &user,
+                &session_id,
+            ),
+            host: Arc::new(SessionPlanningHost {
+                actor: self.commands.clone(),
+                execution_id: execution.execution_id.clone(),
+            }),
+        });
         tokio::spawn(async move {
             match settings.target {
                 PlanTarget::Agent { agent_id } => {
@@ -375,7 +480,10 @@ impl Actor {
                     let mut env = env
                         .with_images(input.images.unwrap_or_default())
                         .with_session_id(session_id);
-                    env.mode = settings.options.mode.map(|_| "todo".into());
+                    env.mode = settings.options.mode.map(|mode| mode.as_str().into());
+                    if let Some(planning) = planning {
+                        env = env.with_planning_context(planning);
+                    }
                     if let Err(error) = fae_engine::execute_session(&engine, execution, env).await {
                         eprintln!("session execution: {error:#}");
                     }
@@ -772,12 +880,18 @@ impl Actor {
                         ));
                     }
                     self.validate_target(target).await?;
+                    if target != &config.target {
+                        config.plan_file_dir = None;
+                    }
                     config.target = target.clone();
                 }
                 if let Some(workspace) = &update.workspace {
                     let store =
                         super::workspace::SessionWorkspace::new(&self.registry.home, &self.key)?;
                     let path = store.resolve(Some(std::path::Path::new(workspace)), None)?;
+                    if path != std::path::Path::new(&config.workspace.root) {
+                        config.plan_file_dir = None;
+                    }
                     config.workspace.root = path.to_string_lossy().into();
                     update.workspace = Some(config.workspace.root.clone());
                 }
@@ -1143,6 +1257,13 @@ impl Actor {
                     let _ = reply.send(result);
                 }
                 Command::Control(event) => self.control_event(event).await,
+                Command::CreatePlanDocument {
+                    execution_id,
+                    path,
+                    reply,
+                } => {
+                    let _ = reply.send(self.create_plan_document(&execution_id, &path).await);
+                }
                 Command::Detach { lease } => {
                     self.subscribers.retain(|_, out| out.id != lease);
                     self.registry.detach(&self.key, &self.stream, &lease);

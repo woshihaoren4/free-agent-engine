@@ -67,6 +67,47 @@ impl SessionEvents {
 }
 
 impl SessionCoordinator {
+    /// Bind a plan document to the execution that created it. A failed save
+    /// leaves the live configuration intact.
+    pub fn save_plan_file_dir(
+        &self,
+        id: &ExecutionId,
+        directory: String,
+        persist: impl FnOnce(&SessionConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        anyhow::ensure!(
+            state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.cancel_reason.is_none())
+                && state
+                    .data
+                    .latest_execution_view
+                    .as_ref()
+                    .is_some_and(|view| {
+                        &view.execution_id == id
+                            && view.effective.options.mode == Some(fae_agent::AgentMode::Plan)
+                    }),
+            "plan document creation requires the active Plan execution"
+        );
+        let mut config = state.data.session_config.clone();
+        anyhow::ensure!(
+            config
+                .plan_file_dir
+                .as_deref()
+                .is_none_or(|dir| dir.trim().is_empty()),
+            "this session already has a plan document"
+        );
+        config.plan_file_dir = Some(directory);
+        config.updated_at = Timestamp::now();
+        persist(&config)?;
+        state.data.session_config = config.clone();
+        state.revision += 1;
+        let _ = self.events.send(SessionControlEvent::ConfigUpdated(config));
+        Ok(())
+    }
+
     /// Apply the host's name for the first accepted query before its plan starts.
     pub fn name_from_initial_query(&self, id: &ExecutionId, name: String) -> bool {
         let mut state = self.state.lock().unwrap();
@@ -343,6 +384,7 @@ impl SessionControl for SessionCoordinator {
         }
         if let Some(target) = update.target {
             if target != state.data.session_config.target {
+                state.data.session_config.plan_file_dir = None;
                 state.data.memory_view.history.clear();
                 state.data.memory_view.history_offset = 0;
                 state.data.memory_view.summary = None;
@@ -351,6 +393,9 @@ impl SessionControl for SessionCoordinator {
             }
         }
         if let Some(workspace) = update.workspace {
+            if workspace != state.data.session_config.workspace.root {
+                state.data.session_config.plan_file_dir = None;
+            }
             state.data.session_config.workspace.root = workspace;
             state.data.session_config.workspace.project_files.clear();
             state.project_files_loaded = false;

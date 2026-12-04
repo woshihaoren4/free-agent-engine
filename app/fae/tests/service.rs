@@ -247,6 +247,124 @@ async fn finish(client: &mut Client) -> (ExecutionId, ExecutionOutcome) {
     .await
     .unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_mode_creates_and_reuses_a_session_document() {
+    async fn open_default(service: &Service) -> Client {
+        let create = create(
+            service,
+            PlanTarget::Agent {
+                agent_id: "fae".into(),
+            },
+        );
+        let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/tui/session")
+            .await
+            .unwrap();
+        let request = ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionCreate(create.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            exchange(&mut socket, &request).await.code,
+            ResponseCode::Success
+        );
+        Client::open(
+            &service.home,
+            &service.config,
+            create,
+            Some("default".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    let (base, _requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    std::fs::write(service.home.join("protected.txt"), "unchanged").unwrap();
+    let mut session = open_default(&service).await;
+    let sid = session.sid().to_owned();
+    session
+        .request(RequestPayload::SessionExecutionStart(
+            ExecutionStartRequest {
+                input: client::text_content("Retry timeout handling"),
+                target: None,
+                workspace: None,
+                options: Some(fae_agent::ExecutionOptions {
+                    mode: Some(fae_agent::AgentMode::Plan),
+                }),
+            },
+        ))
+        .await
+        .unwrap();
+    let result = client::outcome_result(finish(&mut session).await.1).unwrap();
+    assert_eq!(result, json!("plan ready for review"));
+    let directory = service.home.join(".fae/plans");
+    let ResponsePayload::SessionGet(summary) = session
+        .request(RequestPayload::SessionGet(Empty {}))
+        .await
+        .unwrap()
+    else {
+        panic!("expected session configuration")
+    };
+    assert_eq!(
+        summary.session_config.plan_file_dir.as_deref(),
+        directory.to_str()
+    );
+    let plan = fae_agent::find_plan_document(
+        directory.clone(),
+        "fae",
+        summary.user_info.user_id.as_str(),
+        &sid,
+    )
+    .await
+    .unwrap()
+    .file;
+    assert!(
+        plan.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("retry-budget--")
+    );
+    assert_eq!(std::fs::metadata(&plan).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::read_to_string(service.home.join("protected.txt")).unwrap(),
+        "unchanged"
+    );
+
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let Some(fae_engine::StoredSessionConfig::Snapshot(saved)) = runtime
+        .read_session_config("fae", summary.user_info.user_id.as_str(), &sid)
+        .unwrap()
+    else {
+        panic!("expected persisted session snapshot")
+    };
+    assert_eq!(
+        saved.summary.session_config.plan_file_dir.as_deref(),
+        directory.to_str()
+    );
+    session.close().await.unwrap();
+    drop(session);
+    service.stop().await;
+    let home = std::mem::take(&mut service.home);
+    let mut service = Service::start_with_home(Some(&base), Some(&home)).await;
+    let mut session = open_default(&service).await;
+    assert_eq!(session.sid(), sid);
+    start_agent(&mut session, "plan:continue").await;
+    let result = client::outcome_result(finish(&mut session).await.1).unwrap();
+    assert_eq!(result, json!("progress appended"));
+    assert_eq!(
+        std::fs::read_to_string(&plan).unwrap(),
+        "\nVerified retry behavior.\n"
+    );
+    service.stop().await;
+    model_task.abort();
+}
 async fn exchange(
     socket: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,

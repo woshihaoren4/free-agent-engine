@@ -7,6 +7,7 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 | 段落 | 优先级 | 来源 |
 | --- | ---: | --- |
 | `setting` | 100 | Agent 的 prompt 文件，如 `$FAE_HOST/agents/<id>_prompt.txt`；仓库参考见 [fae_prompt.txt](../agents/fae_prompt.txt) |
+| `plan` | 100 | 显式 Plan 轮或已绑定规划目录的后续普通轮；包含审阅、开工与文档指引，以及当前文档路径或创建提示 |
 | 配置的 `prompt_sections` | 90 | Agent 配置中的 `tag`/`text`；与内置标签同名也不改变优先级 |
 | `skills` | 80 | 已选 Skill 的名称、说明和文件路径；正文由 Agent 需要时使用工具读取 |
 | `Workspace` | 70 | 主服务从当前 workspace 的 `.fae/workspace.md`、`rules.md`、`agents.md`、`project.md` 读取 |
@@ -18,7 +19,7 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 
 ## 消息与工具
 
-首轮请求按 System、裁剪后的普通历史、额外历史、本次 User 输入排列。历史从“最近 `history_turns * 2` 条消息的起点”与“最新 Summary 的位置”两者中选较晚者；窗口为零时不加载普通历史。图片随 User 内容传入。工具循环追加 assistant 的工具调用及 tool 结果，补充输入在执行处理点追加为 User 消息；普通工具迭代复用当轮 System。主服务的 [飞书网关](lark.md) 会按最新受理消息更新专用环境。
+首轮请求按 System、裁剪后的普通历史、额外历史、本次 User 输入排列。历史从“最近 `history_turns * 2` 条消息的起点”与“最新 Summary 的位置”两者中选较晚者；窗口为零时不加载普通历史。图片随 User 内容传入。工具循环追加 assistant 的工具调用及 tool 结果，补充输入在执行处理点追加为 User 消息；普通工具迭代复用当轮 System。`plan` 段落在每次模型请求组装时刷新，创建文件后改为显示实际路径；TODO 轮不添加该段落。主服务的 [飞书网关](lark.md) 会按最新受理消息更新专用环境。
 
 模型的 `tools` 字段传递已启用工具的结构化定义，与 System 里的能力目录分开。内置工具、MCP、子 Agent 和 Workflow 的参数契约由各自定义生成。已配置 Skill 的 Agent 需要可以读取 Skill 文件的工具，例如文件或命令工具。
 

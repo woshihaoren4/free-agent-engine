@@ -4,7 +4,7 @@ use super::{
     sdk::Sdk,
     store::{State, Store},
 };
-use crate::app::client::Client;
+use crate::{app::client::Client, session_command::mode_request};
 use fae_agent::{AgentMode, ExecutionOptions, PlanTarget, RequestId, protocol::*};
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
@@ -32,7 +32,7 @@ pub struct Gateway {
     pub tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 fn thread_help() -> &'static str {
-    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/session list [N]  查看自己最近使用的会话（默认 10 个）\n/session state <名称或 ID>  查看会话状态和配置\n/todo <message>  规划并执行\n/session clean, /clean  清理当前话题历史和 todos\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中的普通输入自动作为 /steer"
+    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/session list [N]  查看自己最近使用的会话（默认 10 个）\n/session state <名称或 ID>  查看会话状态和配置\n/plan <message>  编写方案供审阅\n/todo <message>  规划并执行\n/session clean, /clean  清理当前话题历史和 todos\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中的普通输入自动作为 /steer"
 }
 impl Gateway {
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
@@ -180,7 +180,10 @@ impl Gateway {
                 ) {
                     return self.notice(id, thread_help().into());
                 }
-                if command.starts_with('/') && !command.starts_with("/todo ") {
+                if let Some(Err(error)) = mode_request(&command) {
+                    return self.notice(id, error.to_string());
+                }
+                if command.starts_with('/') && mode_request(&command).is_none() {
                     return self.notice(id, "请在对应话题中发送命令；在话题外发送普通消息会开始新会话。使用 /help 查看帮助。".into());
                 }
             }
@@ -325,6 +328,17 @@ impl Gateway {
         }
         let client = live.client.as_mut().unwrap();
         let command = record.text.trim();
+        let requested_mode = if recovering {
+            None
+        } else {
+            match mode_request(command).transpose() {
+                Ok(mode) => mode,
+                Err(error) => return self.notice(id, error.to_string()),
+            }
+        };
+        if busy && requested_mode.is_some_and(|(mode, _)| mode == AgentMode::Plan) {
+            return self.notice(id, "当前执行尚未结束，请在会话空闲后发送 /plan。".into());
+        }
         if command == "/stop" {
             // Never replay a cancellation after a crash: a newer round may be running.
             let stopped = if !recovering {
@@ -376,7 +390,7 @@ impl Gateway {
                 }
                 value
                     if value.starts_with('/')
-                        && !value.starts_with("/todo ")
+                        && requested_mode.is_none()
                         && !value.starts_with("/steer ") =>
                 {
                     anyhow::bail!("未知命令或缺少参数，请使用 /help");
@@ -407,9 +421,8 @@ impl Gateway {
                 anyhow::ensure!(!text.trim().is_empty(), "/steer 需要补充内容");
                 text.to_string()
             } else if !busy {
-                command
-                    .strip_prefix("/todo ")
-                    .unwrap_or(&record.text)
+                requested_mode
+                    .map_or(&*record.text, |(_, text)| text)
                     .to_string()
             } else {
                 record.text.clone()
@@ -433,7 +446,7 @@ impl Gateway {
                     target: None,
                     workspace: None,
                     options: Some(ExecutionOptions {
-                        mode: command.starts_with("/todo ").then_some(AgentMode::Todo),
+                        mode: requested_mode.map(|(mode, _)| mode),
                     }),
                 })
             };

@@ -285,6 +285,8 @@ CLI 会话清理删除当前 agent/user 的全部计划及旧文件；活跃计�
 该模式要求 Agent 配置挂载 `todo` 工具，会先生成计划，再按 ID 顺序逐项执行并更新完成状态，
 同时将原始用户输入和各步骤的 Assistant 输出写入 todo 文件，最后生成总结回复。
 
+需要先审阅时，在 TUI 或飞书使用 `/plan <需求>`，或通过会话 API 在 `/request/session/execution/start` 的 `payload.options.mode` 传 `"plan"`。此模式用于交互会话的根 Single Agent；直接调用 `SingleAgentEnv` 不会提供会话规划宿主。方案在聊天中交付，宿主只在当前规划轮且会话尚未绑定规划目录时挂载 `plan`。该工具默认在工作区的 `.fae/plans/` 创建空文件；模型选择文件名并使用 Prompt 提供的会话后缀。审阅后在同一会话回复反馈或明确要求开工；如配置了文件读写工具，普通轮可以继续更新原文件。
+
 ### 火山搜索 `volcengine_search`
 
 使用豆包搜索 Custom 版搜索网页。`fae init` 默认不启用此工具。需要联网搜索时，在
@@ -447,6 +449,7 @@ fae --workspace /absolute/path/to/workspace agent --agent-id reviewer --session-
 | --- | --- |
 | `/help`、`/session -h`、`/session --help` | 显示命令 |
 | `/status` | 显示 Session 摘要与执行状态 |
+| `/plan <message>` | 启动 Single Agent 规划轮，在对话中给出方案供审阅 |
 | `/todo <message>` | 使用 single-agent todo mode 规划并执行该条消息 |
 | `/session new` | 创建并切换到新会话 |
 | `/session id=<id>` | 连接已存在且目标匹配的会话 |

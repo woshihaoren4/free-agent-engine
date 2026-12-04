@@ -1,6 +1,6 @@
 """Serializable public facts. Decoding never constructs a capability proxy."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, get_args, get_origin, get_type_hints, Union
 from types import UnionType
@@ -149,13 +149,13 @@ class WorkspaceBinding(DTO):
 
 @dataclass(frozen=True)
 class ExecutionOptions(DTO):
-    mode: Literal["todo"] | None = None
+    mode: Literal["todo", "plan"] | None = None
 
     @classmethod
     def from_dict(cls, value: dict) -> ExecutionOptions:
         if set(value) - {"mode"}:
             raise ValueError("Unknown execution options")
-        return cls(_decode(Literal["todo"] | None, value.get("mode")))
+        return cls(_decode(Literal["todo", "plan"] | None, value.get("mode")))
 
 
 @dataclass(frozen=True)
@@ -192,6 +192,13 @@ class SessionConfig(DTO):
     workspace: WorkspaceBinding
     options: ExecutionOptions
     channels: list[ChannelBinding]
+    plan_file_dir: str | None = field(default=None, metadata={"omit_none": True})
+
+    @classmethod
+    def from_dict(cls, value: dict) -> SessionConfig:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid SessionConfig fields")
+        return super().from_dict({"plan_file_dir": None, **value})
 
 
 @dataclass(frozen=True)

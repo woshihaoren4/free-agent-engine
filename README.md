@@ -26,6 +26,8 @@ fae init
 fae                          # 打开交互终端
 ```
 
+在 TUI 或飞书发送 `/plan <需求>`，可以先看方案再决定是否开工。需要直接规划并执行时，用 `/todo <需求>`。详见 [FAE CLI 用法](app/fae/README.md#single-agent)。
+
 <br />
 
 # 架构

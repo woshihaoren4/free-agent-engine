@@ -117,7 +117,9 @@ Group messages always require @bot, including thread replies and commands.
 Chats that cannot return a real thread ID do not execute the Agent.
 
 Idle thread sessions accept `/help`, `/status`, `/session`, `/session clean`
-(or `/clean`), and `/todo <message>`. Cleanup keeps the thread binding.
+(or `/clean`), `/plan <message>`, and `/todo <message>`. `/plan <message>` also
+works outside a thread and starts a new one. If the thread is busy, wait for
+the current turn to finish before sending `/plan`. Cleanup keeps the thread binding.
 `/session new` asks users to send a message outside the thread; `/session id=<id>`
 asks them to reply in the corresponding thread. `/session list [N]` and
 `/session state <name or ID>` can run inside or outside a thread without opening
@@ -523,6 +525,11 @@ cargo run -p fae -- agent \
   "review this workspace"
 ```
 
+Use `/plan <message>` in the TUI or Feishu to draft a plan for review in chat.
+The Agent can create an empty Markdown file under `.fae/plans/` in the session
+workspace. The planning turn does not write the draft into that file. Reply in
+the same session with feedback or clearly ask the Agent to start work. Later
+turns can update the same document if the Agent has file tools configured.
 Use `/todo <message>` to run that message in single-agent todo mode. Available
 session commands also include `/help`, `/status`, `/clear`, `/exit`,
 `/session new`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).

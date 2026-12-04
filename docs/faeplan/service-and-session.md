@@ -25,6 +25,14 @@
 
 `start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；TUI 默认明确传入客户端当前目录。运行中的工具和子调用使用固定 workspace，不切换进程 cwd。
 
+### Single Agent Plan 模式
+
+TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/session/execution/start`，在 `payload.options.mode` 传 `"plan"`。该模式用于交互会话的根 Single Agent，方案在对话中交付。用户可以继续反馈，或在同一会话明确要求开工；服务不匹配固定口令，也不记录审批状态或自动续跑。`/todo <需求>` 则会规划并执行。
+
+`plan` 由宿主按需挂载，无需写入 Agent 的 `tools`。尚未绑定规划目录时，模型选择与功能相关的文件名，带上 Prompt 给出的会话后缀，并通过 `plan({"path":"..."})` 在当前工作区创建空文件，默认目录为 `.fae/plans/`。文件创建成功后，本轮不再提供工具。规划功能只在会话快照中新增 `plan_file_dir` 字段。后续普通轮可定位同一文件，并使用已有的读写工具更新方案或进展。Prompt 分段见 [Agent Prompt](prompt.md#system-内容)。
+
+### 存储路径
+
 | 路径（相对于 FAE home） | 内容 |
 | --- | --- |
 | `session/<target>/<user>/<session>.jsonl` | 会话历史；子 Agent 按实际 Agent 分区，Workflow 不自动汇总各节点历史 |

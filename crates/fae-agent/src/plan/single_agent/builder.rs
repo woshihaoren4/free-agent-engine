@@ -206,6 +206,11 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             "agent environment and session users do not match"
         );
         let mode = SingleAgentMode::parse(env.mode.as_deref())?;
+        let explicit_plan = mode == Some(SingleAgentMode::Plan);
+        anyhow::ensure!(
+            !explicit_plan || env.planning.is_some(),
+            "single-agent plan mode requires an interactive session host"
+        );
         let (config_path, prompt_path, _) = self.source_paths(&env.source)?;
         let (mut config, base_prompt) = if ctx.scope().ok().is_some_and(|s| s.execution.is_some()) {
             self.load_execution_config(&ctx, &env.source).await?
@@ -276,19 +281,27 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             ctx.bind_scope(scope)?;
         }
         env.session.bind_context(ctx.clone());
-        let skills = resolve_skills(&rt, &config.skills).await?;
-        let sub_agents = self
-            .resolve_sub_agents(&ctx, &config.agent.name, &config.sub_agents)
-            .await?;
-        let workflows = resolve_workflows(&rt, &config.workflows).await?;
+        let (skills, sub_agents, workflows) = if explicit_plan {
+            (vec![], vec![], vec![])
+        } else {
+            (
+                resolve_skills(&rt, &config.skills).await?,
+                self.resolve_sub_agents(&ctx, &config.agent.name, &config.sub_agents)
+                    .await?,
+                resolve_workflows(&rt, &config.workflows).await?,
+            )
+        };
         let configured_tools = config
             .tools
             .iter()
             .filter(|tool_name| !matches!(tool_name.as_str(), AGENT_TOOL_NAME | WORKFLOW_TOOL_NAME))
             .cloned()
             .collect::<Vec<_>>();
-        let (mut tool_definitions, mut tool_routes) =
-            resolve_tools(&rt, &ctx, &configured_tools).await?;
+        let (mut tool_definitions, mut tool_routes) = if explicit_plan {
+            (vec![], HashMap::new())
+        } else {
+            resolve_tools(&rt, &ctx, &configured_tools).await?
+        };
         anyhow::ensure!(
             skills.is_empty()
                 || tool_routes.keys().any(|name| matches!(
@@ -306,8 +319,11 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
                 "single-agent todo mode requires the `todo` tool"
             );
         }
-        let (mcp_definitions, mcp_routes, mcp_tools) =
-            resolve_mcp_tools(&rt, &config.mcp_servers).await?;
+        let (mcp_definitions, mcp_routes, mcp_tools) = if explicit_plan {
+            (vec![], HashMap::new(), vec![])
+        } else {
+            resolve_mcp_tools(&rt, &config.mcp_servers).await?
+        };
         for (name, route) in mcp_routes {
             anyhow::ensure!(
                 tool_routes.insert(name.clone(), route).is_none(),
@@ -365,7 +381,11 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             &prompt_path,
         );
         runtime_context.bind_environment(ctx.scope()?.as_ref());
-        let hook = self.build_hook().await;
+        let hook = if explicit_plan {
+            Arc::new(CompositeSingleAgentHook::default())
+        } else {
+            self.build_hook().await
+        };
         let template = SingleAgentTemplate {
             agent: config.agent,
             prompt,
@@ -388,6 +408,7 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             turn_id,
             env.session,
             mode,
+            env.planning,
         ))
     }
 }

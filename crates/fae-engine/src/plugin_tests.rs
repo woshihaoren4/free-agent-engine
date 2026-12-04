@@ -79,6 +79,7 @@ fn root(engine: &Engine, manager: &PluginManager, user: &str) -> (Ctx, SessionPr
                 },
                 options: ExecutionOptions::default(),
                 channels: vec![],
+                plan_file_dir: None,
             },
             memory_view: MemoryView::default(),
             latest_execution_view: None,

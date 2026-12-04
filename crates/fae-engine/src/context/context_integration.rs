@@ -234,6 +234,7 @@ fn prepare_coordinated_agent(
                 },
                 options: ExecutionOptions::default(),
                 channels: vec![],
+                plan_file_dir: None,
             },
             memory_view: MemoryView::default(),
             latest_execution_view: None,

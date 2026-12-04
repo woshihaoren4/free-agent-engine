@@ -47,6 +47,20 @@ fn split_word(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, rest)| (word, rest.trim()))
 }
 
+pub(crate) fn mode_request(text: &str) -> Option<anyhow::Result<(AgentMode, &str)>> {
+    let (command, request) = split_word(text);
+    let mode = match command {
+        "/plan" => AgentMode::Plan,
+        "/todo" => AgentMode::Todo,
+        _ => return None,
+    };
+    Some(if request.is_empty() {
+        Err(anyhow::anyhow!("Usage: {command} <message>"))
+    } else {
+        Ok((mode, request))
+    })
+}
+
 impl Query {
     pub(crate) async fn run(
         self,
@@ -132,6 +146,7 @@ fn format_state(state: &SessionStateResult) -> String {
     };
     let mode = match config.options.mode {
         Some(AgentMode::Todo) => "Todo",
+        Some(AgentMode::Plan) => "Plan",
         None => "默认",
     };
     let mut text = format!(
@@ -159,6 +174,9 @@ fn format_state(state: &SessionStateResult) -> String {
             format_time(&config.updated_at)
         )
         .unwrap();
+    }
+    if let Some(directory) = &config.plan_file_dir {
+        write!(text, "\n方案目录：{directory}").unwrap();
     }
     for channel in &config.channels {
         match channel {

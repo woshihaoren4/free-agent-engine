@@ -253,6 +253,7 @@ fae server stop
 | `/help`、`/session -h`、`/session --help` | 显示帮助 |
 | `/status`、`/session` | 查看当前话题 session、模型和状态 |
 | `/session clean`、`/clean` | 清理当前话题历史和 todos，保留话题绑定及用户记忆 |
+| `/plan <message>` | 在空闲话题生成方案供审阅；忙时提示等待。无需配置 `plan` 工具 |
 | `/todo <message>` | 规划并执行任务，目标 Agent 必须配置 `todo` 工具 |
 | `/steer <message>` | 补充正在执行的轮次；空闲时失败 |
 | `/stop` | 停止当前话题正在执行的轮次；空闲时忽略 |
@@ -260,7 +261,7 @@ fae server stop
 | `/session id=<id>` | 提示在对应话题回复，不直接切换会话 |
 
 话题外的管理命令不会操作之前的会话；`/help` 可显示帮助，
-`/todo <message>` 可创建话题并启动任务。
+`/plan <message>` 可创建话题并开启规划轮，`/todo <message>` 可创建话题并启动执行。要修订方案或明确要求开工，请回复原话题。
 
 会话执行中，后续输入自动成为当前轮次的补充，包括 `/clean`、`/status` 等命令文本；
 `/stop` 会停止当前轮次，会话切换命令仍只返回话题操作提示。需要实际清理或查询时，等任务完成再发送命令。

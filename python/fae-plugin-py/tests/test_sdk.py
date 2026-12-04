@@ -89,6 +89,14 @@ class TypesTest(unittest.TestCase):
         encoded["session_config"]["options"] = {}
         encoded["latest_execution_view"]["effective"]["options"] = {}
         self.assertEqual(encoded, snapshot)
+        self.assertIsNone(value.session_config.plan_file_dir)
+        config = type(value.session_config).from_dict({
+            **snapshot["session_config"],
+            "options": {"mode": "plan"},
+            "plan_file_dir": "/tmp/.fae/plans",
+        })
+        self.assertEqual(config.options.mode, "plan")
+        self.assertEqual(encode(config)["plan_file_dir"], "/tmp/.fae/plans")
         self.assertFalse(hasattr(Context, "set_state"))
         self.assertFalse(hasattr(Context, "bind_scope"))
         with self.assertRaises(ValueError):

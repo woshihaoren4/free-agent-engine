@@ -62,6 +62,7 @@ pub(in crate::plan) struct SingleAgentPlan {
     id: String,
     ctx: Ctx,
     template: SingleAgentTemplate,
+    planning: Option<PlanningTurn>,
     input: String,
     query_prepared: bool,
     images: Vec<String>,
@@ -97,6 +98,7 @@ pub(super) fn build_single_agent_plan(
     turn_id: u64,
     session: CommonSession,
     mode: Option<SingleAgentMode>,
+    planning: Option<PlanningContext>,
 ) -> Box<dyn Plan> {
     match mode {
         Some(SingleAgentMode::Todo) if images.is_empty() => Box::new(SingleAgentTodoPlan::new(
@@ -105,12 +107,16 @@ pub(super) fn build_single_agent_plan(
         Some(SingleAgentMode::Todo) => Box::new(SingleAgentTodoPlan::new_with_images(
             ctx, template, input, images, turn_id, session,
         )),
-        None if images.is_empty() => {
-            Box::new(SingleAgentPlan::new(ctx, template, input, turn_id, session))
+        None | Some(SingleAgentMode::Plan) => {
+            let mut agent = if images.is_empty() {
+                SingleAgentPlan::new(ctx, template, input, turn_id, session)
+            } else {
+                SingleAgentPlan::new_with_images(ctx, template, input, images, turn_id, session)
+            };
+            agent.planning =
+                planning.map(|ctx| PlanningTurn::new(mode == Some(SingleAgentMode::Plan), ctx));
+            Box::new(agent)
         }
-        None => Box::new(SingleAgentPlan::new_with_images(
-            ctx, template, input, images, turn_id, session,
-        )),
     }
 }
 
@@ -243,6 +249,7 @@ impl SingleAgentPlan {
             id: format!("single_agent-{}", wd_tools::uuid::v4()),
             ctx,
             template,
+            planning: None,
             input,
             // Ephemeral plans contain orchestrator prompts, not a new user input.
             query_prepared: !persist_session,
@@ -406,18 +413,25 @@ impl SingleAgentPlan {
         )
     }
 
-    fn model_request(&self) -> CreateChatCompletionRequest {
-        CreateChatCompletionRequest {
+    fn model_request(&self) -> anyhow::Result<CreateChatCompletionRequest> {
+        let mut messages = self.messages.clone();
+        let mut tools = self.template.tool_definitions.clone();
+        if let Some(planning) = &self.planning {
+            append_planning_prompt(&mut messages, planning)?;
+            if planning.can_create_document() {
+                tools.push(PlanningTurn::definition());
+            }
+        }
+        Ok(CreateChatCompletionRequest {
             model: self.template.model.model.clone(),
-            messages: self.messages.clone(),
+            messages,
             stream: Some(true),
             max_completion_tokens: self.template.model.max_completion_tokens,
             temperature: self.template.model.temperature,
-            tools: (!self.template.tool_definitions.is_empty())
-                .then(|| self.template.tool_definitions.clone()),
+            tools: (!tools.is_empty()).then_some(tools),
             safety_identifier: Some(self.template.agent.user_id.clone()),
             ..Default::default()
-        }
+        })
     }
 
     async fn next_model_task(&mut self) -> anyhow::Result<TaskRequest> {
@@ -427,9 +441,14 @@ impl SingleAgentPlan {
             "input context finished"
         );
 
-        let request = self.model_request();
+        let request = self.model_request()?;
         let estimated_tokens = estimated_tokens(&request);
-        if estimated_tokens > self.template.model.trigger_compression_size {
+        if estimated_tokens > self.template.model.trigger_compression_size
+            && !self
+                .planning
+                .as_ref()
+                .is_some_and(|planning| planning.explicit)
+        {
             let request = self
                 .template
                 .hook
@@ -498,7 +517,7 @@ impl SingleAgentPlan {
         self.messages.push(summary_chat_message(&content));
         self.unsaved_messages.push(SessionMessage::summary(content));
 
-        let request = self.model_request();
+        let request = self.model_request()?;
         anyhow::ensure!(
             estimated_tokens(&request) <= self.template.model.trigger_compression_size,
             "compressed model request still exceeds trigger_compression_size ({})",

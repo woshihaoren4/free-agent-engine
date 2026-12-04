@@ -2269,7 +2269,7 @@ user-defined rules, and other long-term facts."
             plan.unsaved_messages[0],
             SessionMessage::user_with_images("image question", images.clone())
         );
-        let request = serde_json::to_value(plan.model_request()).unwrap();
+        let request = serde_json::to_value(plan.model_request().unwrap()).unwrap();
         assert_eq!(
             request["messages"][1]["content"][0]["text"],
             "image question"

@@ -22,6 +22,8 @@ pub struct SessionConfig {
     pub workspace: WorkspaceBinding,
     pub options: ExecutionOptions,
     pub channels: Vec<ChannelBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_file_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,25 @@ impl PlanTarget {
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
     Todo,
+    Plan,
+}
+
+impl AgentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub(crate) fn parse(mode: Option<&str>) -> anyhow::Result<Option<Self>> {
+        match mode.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some("todo") => Ok(Some(Self::Todo)),
+            Some("plan") => Ok(Some(Self::Plan)),
+            Some(mode) => anyhow::bail!("unsupported single-agent mode `{mode}`"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

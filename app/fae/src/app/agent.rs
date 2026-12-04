@@ -9,18 +9,13 @@ use crate::{
     session_command,
     tui::{Mode, PromptAction, TerminalUi, UiAction},
 };
-use fae_agent::{AgentMode, ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
+use fae_agent::{ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
 use std::path::{Path, PathBuf};
 
 fn prompt(text: String, images: Vec<String>) -> anyhow::Result<(Content, ExecutionOptions)> {
-    let (text, mode) = if let Some(text) = text.strip_prefix("/todo ") {
-        anyhow::ensure!(
-            !text.trim().is_empty(),
-            "Todo requirement cannot be empty. Use /todo <message>."
-        );
-        (text.trim().to_owned(), Some(AgentMode::Todo))
-    } else {
-        (text, None)
+    let (text, mode) = match session_command::mode_request(&text).transpose()? {
+        Some((mode, request)) => (request.to_owned(), Some(mode)),
+        None => (text, None),
     };
     let mut content = text_content(text);
     for image in images {
@@ -205,7 +200,7 @@ pub async fn run(
             }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
             "/help" | "/session -h" | "/session --help" => ui.push_help(
-                "/status  show session state\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
+                "/status  show session state\n/plan <message>  write a plan for review\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),
             },
@@ -245,7 +240,7 @@ pub async fn run(
                     Err(error) => ui.push_error(error.to_string()),
                 }
             }
-            value if value.starts_with('/') && !value.starts_with("/todo ") => ui.push_error("Unknown command. Use /help."),
+            value if value.starts_with('/') && session_command::mode_request(value).is_none() => ui.push_error("Unknown command. Use /help."),
             _ => {
                 let result = async { let (input, options) = prompt(text.clone(), images)?; start(&mut client, input, options).await }.await;
                 match result { Ok(()) => ui.push_user(text), Err(error) => ui.push_error(format!("{error:#}")) }
@@ -320,6 +315,16 @@ pub async fn run_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fae_agent::AgentMode;
+
+    #[test]
+    fn parses_plan_prompt_and_keeps_ordinary_input_ordinary() {
+        let (input, options) = prompt("/plan\treview retries".into(), vec![]).unwrap();
+        assert_eq!(input, text_content("review retries"));
+        assert_eq!(options.mode, Some(AgentMode::Plan));
+        assert!(prompt("/plan".into(), vec![]).is_err());
+        assert_eq!(prompt("开始工作".into(), vec![]).unwrap().1.mode, None);
+    }
     #[test]
     fn parses_todo_prompt_and_rejects_empty_requirement() {
         let (input, options) = prompt("/todo   implement retries  ".into(), vec![]).unwrap();

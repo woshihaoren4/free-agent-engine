@@ -368,6 +368,7 @@ fn legacy_entry(
                 },
                 options: Default::default(),
                 channels: vec![],
+                plan_file_dir: None,
             },
             context: ContextSummary {
                 memory: MemorySummary {

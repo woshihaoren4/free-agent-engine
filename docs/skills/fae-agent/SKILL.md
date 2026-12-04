@@ -1,6 +1,6 @@
 ---
 name: fae-agent
-description: Configures and runs FAE agents and the Feishu gateway. Use for fae init, models, prompts, tools, timers, skills, MCP, sessions, or fae lark setup and troubleshooting.
+description: Configures and runs FAE agents and Feishu. Use for fae init, Plan Mode and /plan, models, prompts, tools, timers, skills, MCP, sessions, or gateway setup and troubleshooting.
 ---
 
 # FAE Agent
@@ -16,6 +16,8 @@ description: Configures and runs FAE agents and the Feishu gateway. Use for fae 
   `<FAE_HOST>/session/<agent-id>/<user-id>/todo/<plan-id>.json`，按外层 todo 编排计划隔离。
 - 使用 `<agent-id>_prompt.txt` 管理 Agent 的角色、行为和输出要求。
 - Agent 本地运行和验证使用 `fae agent`；飞书接入配置与操作使用 `fae lark`。
+- 需要先审阅方案时，在 TUI 或飞书发 `/plan <需求>`；需要规划后立即执行时用 `/todo <需求>`。
+  不要把 `plan` 写入 Agent 配置的 `tools`，它由规划轮自动挂载。
 - 不传 `--session-id` 时，Agent TUI 打开或创建 `default` 会话，带 prompt 的非交互模式则创建新会话。
   用已有 ID 选择其他会话；config 中的 `agent.session_id` 不选择 CLI 会话。
 - 每次 Execution 固定定义、工作区和插件快照；修改 config 或 prompt 后，

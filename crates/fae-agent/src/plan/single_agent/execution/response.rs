@@ -224,6 +224,13 @@ impl SingleAgentPlan {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
+        if self
+            .planning
+            .as_ref()
+            .is_some_and(PlanningTurn::can_create_document)
+        {
+            available_tools.push(PLAN_TOOL_NAME.into());
+        }
         available_tools.sort();
         for call in tool_calls {
             let ChatCompletionMessageToolCalls::Function(call) = call else {
@@ -251,6 +258,35 @@ impl SingleAgentPlan {
                 },
             )
             .await?;
+            if let Some(planning) = self
+                .planning
+                .as_mut()
+                .filter(|planning| tool_name == PLAN_TOOL_NAME && planning.can_create_document())
+            {
+                let output = match planning.create_document(&arguments).await {
+                    Ok(value) => value,
+                    Err(error) => serde_json::json!({
+                        "error": {"type": "planning_tool_failed", "message": format!("{error:#}")}
+                    }),
+                }
+                .to_string();
+                self.emit(
+                    tool_name,
+                    SessionEventData::ToolOutput {
+                        call_id: call_id.clone(),
+                        output: output.clone(),
+                        completed: true,
+                    },
+                )
+                .await?;
+                self.messages.push(ChatCompletionRequestMessage::Tool(
+                    ChatCompletionRequestToolMessage {
+                        content: ChatCompletionRequestToolMessageContent::Text(output),
+                        tool_call_id: call_id,
+                    },
+                ));
+                continue;
+            }
             let Some(route) = self.template.tool_routes.get(&tool_name).cloned() else {
                 let output = serde_json::json!({
                     "error": {

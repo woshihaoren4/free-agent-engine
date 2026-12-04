@@ -25,9 +25,15 @@ struct Service {
 }
 impl Service {
     async fn start(model_base: Option<&str>) -> Self {
+        Self::start_with_home(model_base, None).await
+    }
+
+    async fn start_with_home(model_base: Option<&str>, existing: Option<&std::path::Path>) -> Self {
         for attempt in 0..5 {
-            let home =
-                std::env::temp_dir().join(format!("fae-service-test-{}", wd_tools::uuid::v4()));
+            let home = existing.map_or_else(
+                || std::env::temp_dir().join(format!("fae-service-test-{}", wd_tools::uuid::v4())),
+                std::path::Path::to_path_buf,
+            );
             std::fs::create_dir_all(&home).unwrap();
             let home = home.canonicalize().unwrap();
             // Releasing an OS-selected ephemeral port lets another test's outgoing
@@ -123,6 +129,9 @@ impl Service {
                 attempt < 4 && diagnostic.contains("address_in_use"),
                 "service exited before readiness: {diagnostic}"
             );
+            if existing.is_some() {
+                service.home = PathBuf::new();
+            }
         }
         unreachable!()
     }
@@ -233,7 +242,9 @@ async fn model() -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>
                         }
                         if text.contains("slow") { tokio::time::sleep(Duration::from_secs(30)).await; }
                         let tool_result = messages.last().is_some_and(|m| m["role"] == "tool");
-                        let (delta, reason) = if text.starts_with("timer:create:") && !tool_result {
+                        let (delta, reason) = if matches!(text.as_str(), "Retry timeout handling" | "plan:continue") {
+                            plan_model_response(&body, &messages, &text)
+                        } else if text.starts_with("timer:create:") && !tool_result {
                             use chrono::{Datelike, Timelike};
                             let at = chrono::Utc::now() + chrono::Duration::seconds(4);
                             let schedule = if text.ends_with("repeat") {
@@ -274,22 +285,137 @@ async fn model() -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>
     (base, rx, task)
 }
 
+fn plan_model_response(body: &Value, messages: &[Value], text: &str) -> (Value, &'static str) {
+    let answer = |content: &str| (json!({"role":"assistant","content":content}), "stop");
+    let call = |id: &str, name: &str, args: Value| {
+        (
+            json!({"role":"assistant","tool_calls":[{"index":0,"id":id,"type":"function",
+            "function":{"name":name,"arguments":args.to_string()}}]}),
+            "tool_calls",
+        )
+    };
+    let tools: Vec<_> = body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    let prompt = messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if prompt.matches("<plan priority=\"100\">").count() != 1
+        || prompt.matches("</plan>").count() != 1
+    {
+        return answer("missing or duplicated plan prompt section");
+    }
+    let results: Vec<Value> = messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| serde_json::from_str(m["content"].as_str()?).ok())
+        .collect();
+    if text == "plan:continue" {
+        let file = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("Plan document: "));
+        if tools.contains(&"plan") || !tools.contains(&"write_file") || file.is_none() {
+            return answer("missing or incorrect continuation context");
+        }
+        return match results.as_slice() {
+            [] => call(
+                "plan-progress",
+                "write_file",
+                json!({
+                    "path": file.unwrap(), "content": "\nVerified retry behavior.\n", "append": true
+                }),
+            ),
+            [result] if result["bytes_written"].is_number() => answer("progress appended"),
+            _ => answer("progress write failed"),
+        };
+    }
+    if results.len() < 2 && (tools.as_slice() != ["plan"] || !prompt.contains("Call the plan tool"))
+    {
+        return answer("incorrect initial planning tools");
+    }
+    match results.as_slice() {
+        [] => {
+            let Some(suffix) = prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Plan filename suffix: "))
+            else {
+                return answer("missing plan filename suffix");
+            };
+            call(
+                "plan-invalid-path",
+                "plan",
+                json!({"path":format!("../outside{suffix}")}),
+            )
+        }
+        [invalid] if invalid["error"]["type"] == "planning_tool_failed" => {
+            let Some(suffix) = prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Plan filename suffix: "))
+            else {
+                return answer("missing plan filename suffix");
+            };
+            call(
+                "plan-create",
+                "plan",
+                json!({"path":format!(".fae/plans/retry-budget{suffix}")}),
+            )
+        }
+        [_, created, ..]
+            if created["file"]
+                .as_str()
+                .is_some_and(|file| prompt.contains(file) && tools.is_empty()) =>
+        {
+            match results.len() {
+                2 => call(
+                    "plan-denied-write",
+                    "write_file",
+                    json!({"path":created["file"],"content":"bad"}),
+                ),
+                3 if results[2]["error"]["type"] == "unavailable_tool" => {
+                    answer("plan ready for review")
+                }
+                _ => answer("unexpected planning writes"),
+            }
+        }
+        _ => answer("incorrect planning document or prompt"),
+    }
+}
+
 fn responses_events(delta: &Value) -> (String, String) {
-    let (event, output) = if let Some(call) = delta["tool_calls"].as_array().and_then(|calls| calls.first()) {
+    let (event, output) = if let Some(call) = delta["tool_calls"]
+        .as_array()
+        .and_then(|calls| calls.first())
+    {
         let item = json!({"type":"function_call", "id":call["id"], "call_id":call["id"],
             "name":call["function"]["name"], "arguments":call["function"]["arguments"], "status":"completed"});
-        (json!({"type":"response.output_item.added", "sequence_number":1,
-            "output_index":0, "item":item}), json!([item]))
+        (
+            json!({"type":"response.output_item.added", "sequence_number":1,
+            "output_index":0, "item":item}),
+            json!([item]),
+        )
     } else {
         let text = delta["content"].as_str().unwrap_or_default();
-        (json!({"type":"response.output_text.delta", "sequence_number":1,
+        (
+            json!({"type":"response.output_text.delta", "sequence_number":1,
             "item_id":"msg", "output_index":0, "content_index":0, "delta":text}),
-         json!([{"type":"message", "id":"msg", "role":"assistant", "status":"completed",
-            "content":[{"type":"output_text", "text":text, "annotations":[]}]}]))
+            json!([{"type":"message", "id":"msg", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text", "text":text, "annotations":[]}]}]),
+        )
     };
     let complete = json!({"type":"response.completed", "sequence_number":2,
         "response":{"id":"mock", "object":"response", "created_at":1, "model":"mock",
             "status":"completed", "output":output}});
-    (format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()),
-     format!("event: response.completed\ndata: {complete}\n\n"))
+    (
+        format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        ),
+        format!("event: response.completed\ndata: {complete}\n\n"),
+    )
 }

@@ -4,6 +4,7 @@ pub mod control;
 pub mod engine;
 pub mod init;
 pub mod lifecycle;
+mod planning;
 pub mod registry;
 pub mod replay;
 pub mod runtime;

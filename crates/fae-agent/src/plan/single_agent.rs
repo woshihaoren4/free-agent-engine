@@ -25,7 +25,8 @@ use tokio::sync::Notify;
 use tokio_stream::StreamExt;
 use wd_tools::Base64StdEncode;
 
-use super::single_agent_todo::{SingleAgentMode, SingleAgentTodoPlan};
+use super::single_agent_todo::SingleAgentTodoPlan;
+use crate::AgentMode as SingleAgentMode;
 use crate::{
     CompositeSingleAgentHook, Ctx, McpQuery, McpRequest, McpResponse, McpToolInfo, ModelResponse,
     Plan, PlanBuilderWithEnv, PlanNext, RT, SessionEvent, SessionEventData, SessionIo,
@@ -210,8 +211,9 @@ pub struct SingleAgentEnv {
     pub input: String,
     pub images: Vec<String>,
     pub user_id: String,
-    /// `None` or an empty string uses the standard flow; `"todo"` enables todo orchestration.
+    /// `None` or an empty string uses the standard flow.
     pub mode: Option<String>,
+    planning: Option<PlanningContext>,
     session_id: Option<String>,
     ancestor_agents: Vec<String>,
     session: CommonSession,
@@ -266,6 +268,7 @@ impl SingleAgentEnv {
                 images: Vec::new(),
                 user_id,
                 mode: None,
+                planning: None,
                 session_id: None,
                 ancestor_agents: Vec::new(),
                 session: session.clone(),
@@ -288,6 +291,11 @@ impl SingleAgentEnv {
 
     pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
         self.mode = Some(mode.into());
+        self
+    }
+
+    pub fn with_planning_context(mut self, context: PlanningContext) -> Self {
+        self.planning = Some(context);
         self
     }
 
@@ -321,6 +329,7 @@ impl SingleAgentEnv {
                 images: Vec::new(),
                 user_id,
                 mode: None,
+                planning: None,
                 session_id: None,
                 ancestor_agents: Vec::new(),
                 session: session.clone(),
@@ -344,6 +353,7 @@ impl SingleAgentEnv {
                 images: Vec::new(),
                 user_id,
                 mode: None,
+                planning: None,
                 session_id: None,
                 ancestor_agents: Vec::new(),
                 session: session.clone(),
@@ -356,19 +366,26 @@ impl SingleAgentEnv {
 mod builder;
 mod execution;
 mod message;
+mod planning;
 mod session;
 
 pub(in crate::plan) use builder::CallableRoute;
 pub use builder::SingleAgentPlanBuilder;
 pub(in crate::plan) use execution::{SingleAgentPlan, SingleAgentTemplate};
+pub use planning::{
+    PlanDocument, PlanningContext, PlanningHost, create_plan_document, find_plan_document,
+    plan_filename_suffix,
+};
 pub use session::CommonSession;
 
 use builder::*;
 use execution::*;
 use message::*;
+use planning::{PLAN_TOOL_NAME, PlanningTurn};
 
 /// Priorities are assigned by source, never by user-supplied section names.
 pub mod prompt_priority {
+    pub const PLANNING: u8 = 100;
     pub const SETTING: u8 = 100;
     pub const CONFIG: u8 = 90;
     pub const SKILLS: u8 = 80;

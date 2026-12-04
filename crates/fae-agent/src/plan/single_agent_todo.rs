@@ -11,22 +11,6 @@ use crate::{
 const TODO_TOOL_NAME: &str = "todo";
 const MAX_UNCHANGED_ATTEMPTS: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum SingleAgentMode {
-    Todo,
-}
-
-impl SingleAgentMode {
-    pub(super) fn parse(mode: Option<&str>) -> anyhow::Result<Option<Self>> {
-        match mode.map(str::trim) {
-            None | Some("") => Ok(None),
-            Some("todo") => Ok(Some(Self::Todo)),
-            Some(mode) => anyhow::bail!("unsupported single-agent mode `{mode}`"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TodoPhase {
     Planning,
@@ -767,6 +751,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::AgentMode as SingleAgentMode;
     use crate::{
         ModelResponse, SessionIo, SessionResponse, SingleAgentHook, SingleAgentInfo,
         SingleAgentModelConfig, UserMemoryRequest, UserMemoryResponse,

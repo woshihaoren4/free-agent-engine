@@ -123,7 +123,13 @@ def encode(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if is_dataclass(value):
-        return {f.name: encode(getattr(value, f.name)) for f in fields(value) if not f.name.startswith("_")}
+        return {
+            f.name: encode(item)
+            for f in fields(value)
+            if not f.name.startswith("_")
+            for item in (getattr(value, f.name),)
+            if item is not None or not f.metadata.get("omit_none", False)
+        }
     if isinstance(value, (list, tuple)):
         return [encode(v) for v in value]
     if isinstance(value, dict):
