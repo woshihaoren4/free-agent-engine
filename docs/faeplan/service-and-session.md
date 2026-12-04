@@ -72,7 +72,9 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 | 前缀 | 操作 |
 | --- | --- |
 | `/request/engine/` | `hello`、`status`、`initialize`、`shutdown`、`plugin/show`、`plugin/install`、`plugin/uninstall` |
-| `/request/session/` | `create`、`get`、`list`、`state`、`config/update`、`conversation/list`、`conversation/clear`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
+| `/request/session/` | `create`、`get`、`list`、`state`、`config/update`、`conversation/list`、`conversation/clear`、`clean`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
+
+`/clean` 和 `/session clean` 调用 `session/clean`。会话空闲时，该接口删除配置快照、历史文件和可按会话定位的 Todo 文件，关闭旧会话并清除执行回放和请求缓存。工作区中的 Plan 文件及其内容会保留。`conversation/clear` 仍只清除当前对话分区的历史。
 | `/request/plan/` | `call` |
 | `/request/runtime/` | `exec`、`select` |
 | `/request/stream/` | `next`、`close` |

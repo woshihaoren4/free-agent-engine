@@ -244,6 +244,7 @@ pub struct Store {
     dir: PathBuf,
     records: Mutex<HashMap<String, Record>>,
     admissions: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    pub(super) delivery: tokio::sync::Mutex<()>,
 }
 impl Store {
     pub fn open(home: &Path, retention: u64) -> anyhow::Result<Self> {
@@ -288,6 +289,7 @@ impl Store {
             dir,
             records: Mutex::new(records),
             admissions: tokio::sync::Mutex::new(HashMap::new()),
+            delivery: tokio::sync::Mutex::new(()),
         })
     }
     pub fn insert(&self, mut record: Record) -> anyhow::Result<bool> {
@@ -332,6 +334,40 @@ impl Store {
     }
     pub fn get(&self, id: &str) -> Record {
         self.records.lock().unwrap()[id].clone()
+    }
+    pub async fn forget_session_history(&self, command: &Record) -> anyhow::Result<()> {
+        let _delivery = self.delivery.lock().await;
+        let mut records = self.records.lock().unwrap();
+        for record in records.values_mut().filter(|record| {
+            record.session_id == command.session_id
+                && record.binding == command.binding
+                && (record.id == command.id
+                    || record.outcome.is_some()
+                    || record.state == State::AcceptanceUnknown)
+        }) {
+            // Keep routing and deduplication facts so Feishu retries cannot replay old turns.
+            let mut scrubbed = record.clone();
+            scrubbed.text.clear();
+            scrubbed.images.clear();
+            scrubbed.message_metadata = Default::default();
+            scrubbed.responses.clear();
+            scrubbed.plugin_messages.clear();
+            scrubbed.service_instance = None;
+            scrubbed.stream_id = None;
+            scrubbed.round_id = None;
+            scrubbed.completion_receipt = None;
+            scrubbed.notice = None;
+            scrubbed.last_error = None;
+            scrubbed.rejection = None;
+            scrubbed.seq = 0;
+            if scrubbed.state == State::AcceptanceUnknown {
+                scrubbed.outcome = Some("cancelled".into());
+                scrubbed.state = State::Delivering;
+            }
+            self.write(&scrubbed)?;
+            *record = scrubbed;
+        }
+        Ok(())
     }
     pub async fn admission(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.admissions

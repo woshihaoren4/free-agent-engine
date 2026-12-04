@@ -128,7 +128,7 @@ pub struct TerminalUi {
     composer: Composer,
     attachments: Vec<String>,
     file_browser: Option<FileBrowser>,
-    input_history: Vec<String>,
+    input_history: HashMap<String, Vec<String>>,
     history_index: Option<usize>,
     history_draft: String,
     scroll_from_bottom: u16,
@@ -251,7 +251,7 @@ impl TerminalUi {
             composer: Composer::default(),
             attachments: Vec::new(),
             file_browser: None,
-            input_history: Vec::new(),
+            input_history: HashMap::new(),
             history_index: None,
             history_draft: String::new(),
             scroll_from_bottom: 0,
@@ -379,8 +379,19 @@ impl TerminalUi {
         self.scroll_from_bottom = 0;
     }
 
+    pub fn clear_session_display(&mut self) {
+        self.clear_transcript();
+        self.output_receipts.clear();
+        self.invocation_agents.clear();
+        self.input_history.remove(&self.subject);
+        self.history_index = None;
+        self.history_draft.clear();
+    }
+
     pub fn set_subject(&mut self, subject: impl Into<String>) {
         self.subject = subject.into();
+        self.history_index = None;
+        self.history_draft.clear();
     }
 
     pub fn set_execution_model(&mut self, model: &fae_agent::ModelRef) {
@@ -801,8 +812,11 @@ impl TerminalUi {
             (KeyCode::Enter, _) => {
                 let text = self.composer.take().unwrap_or_default();
                 if !text.is_empty() || !self.attachments.is_empty() {
-                    if !text.is_empty() && self.input_history.last() != Some(&text) {
-                        self.input_history.push(text.clone());
+                    if !text.is_empty() {
+                        let history = self.input_history.entry(self.subject.clone()).or_default();
+                        if history.last() != Some(&text) {
+                            history.push(text.clone());
+                        }
                     }
                     self.history_index = None;
                     self.history_draft.clear();
@@ -908,21 +922,25 @@ impl TerminalUi {
     }
 
     fn navigate_history(&mut self, older: bool) {
-        if self.input_history.is_empty() {
+        let Some(history) = self
+            .input_history
+            .get(&self.subject)
+            .filter(|items| !items.is_empty())
+        else {
             return;
-        }
+        };
         let next = if older {
             match self.history_index {
                 Some(0) => 0,
                 Some(index) => index - 1,
                 None => {
                     self.history_draft = self.composer.text.clone();
-                    self.input_history.len() - 1
+                    history.len() - 1
                 }
             }
         } else {
             match self.history_index {
-                Some(index) if index + 1 < self.input_history.len() => index + 1,
+                Some(index) if index + 1 < history.len() => index + 1,
                 Some(_) => {
                     self.history_index = None;
                     self.composer.text = std::mem::take(&mut self.history_draft);
@@ -934,7 +952,7 @@ impl TerminalUi {
             }
         };
         self.history_index = Some(next);
-        self.composer.text = self.input_history[next].clone();
+        self.composer.text = history[next].clone();
         self.composer.cursor = self.composer.text.len();
         self.composer.follow_cursor();
     }

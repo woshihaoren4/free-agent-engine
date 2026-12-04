@@ -82,6 +82,7 @@ requests! {
     SessionConfigUpdate => "session/config/update", ConfigUpdateRequest, SessionConfig;
     SessionConversationList => "session/conversation/list", ConversationListRequest, ConversationPage;
     SessionConversationClear => "session/conversation/clear", Empty, ConversationClearResult;
+    SessionClean => "session/clean", Empty, ConversationClearResult;
     SessionExecutionStart => "session/execution/start", ExecutionStartRequest, ExecutionAccepted;
     SessionExecutionSteer => "session/execution/steer", ExecutionSteerRequest, InputAccepted;
     SessionExecutionStop => "session/execution/stop", ExecutionStopRequest, ExecutionStopResult;

@@ -172,6 +172,7 @@ impl Writer {
         })
     }
     pub async fn flush(&self, id: &str) -> anyhow::Result<()> {
+        let _delivery = self.store.delivery.lock().await;
         let record = self.store.get(id);
         for index in 0..record.plugin_messages.len() {
             let message = self.store.get(id).plugin_messages[index].clone();

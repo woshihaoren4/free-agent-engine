@@ -32,7 +32,7 @@ pub struct Gateway {
     pub tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 fn thread_help() -> &'static str {
-    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/session list [N]  查看自己最近使用的会话（默认 10 个）\n/session state <名称或 ID>  查看会话状态和配置\n/plan <message>  编写方案供审阅\n/todo <message>  规划并执行\n/session clean, /clean  清理当前话题历史和 todos\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中的普通输入自动作为 /steer"
+    "话题外发送普通消息开始新会话；话题内发送消息继续当前会话。\n群聊话题内外均需 @智能体。\n/status, /session  查看当前话题状态\n/session list [N]  查看自己最近使用的会话（默认 10 个）\n/session state <名称或 ID>  查看会话状态和配置\n/plan <message>  编写方案供审阅\n/todo <message>  规划并执行\n/session clean, /clean  清理当前会话的配置、历史和缓存\n/steer <message>  补充当前话题执行\n/stop  停止当前话题执行，空闲时忽略\n执行中的普通输入自动作为 /steer"
 }
 impl Gateway {
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
@@ -339,6 +339,9 @@ impl Gateway {
         if busy && requested_mode.is_some_and(|(mode, _)| mode == AgentMode::Plan) {
             return self.notice(id, "当前执行尚未结束，请在会话空闲后发送 /plan。".into());
         }
+        if busy && matches!(command, "/clean" | "/session clean") {
+            return self.notice(id, "当前执行尚未结束，请在会话空闲后清理。".into());
+        }
         if command == "/stop" {
             // Never replay a cancellation after a crash: a newer round may be running.
             let stopped = if !recovering {
@@ -381,11 +384,12 @@ impl Gateway {
                         r.state = State::Submitting;
                         r.session_id = selected.clone();
                     })?;
-                    request(client, RequestPayload::SessionConversationClear(Empty {})).await?;
+                    request(client, RequestPayload::SessionClean(Empty {})).await?;
                     live.client = None;
+                    self.store.forget_session_history(&record).await?;
                     return self.notice(
                         id,
-                        format!("已清理当前 session 的历史和 todos\nsession: {selected}"),
+                        format!("已清理当前会话的配置、历史和缓存\nsession: {selected}"),
                     );
                 }
                 value
@@ -1140,6 +1144,15 @@ mod tests {
                 .contains(&original)
         );
         assert!(submit("clean", "/clean".into()).await.contains(&original));
+        let previous = identity::receipt_id("test", "tenant", "help");
+        assert!(gateway.store.get(&previous).text.is_empty());
+        assert!(gateway.store.get(&previous).notice.is_none());
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(format!("lark/records/{previous}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["text"], "");
+        assert!(stored["notice"].is_null());
         // Clean terminates the actor; the following status must open a fresh connection.
         assert!(
             submit("after-clean", "/status".into())

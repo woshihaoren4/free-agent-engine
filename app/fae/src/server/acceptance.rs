@@ -106,3 +106,29 @@ pub async fn lock(home: &Path, id: &str) -> Result<super::lifecycle::FileLock, P
         .await
         .map_err(|e| ProtocolError::new("acceptance_store", e))
 }
+
+pub fn forget_session(home: &Path, key: &Key) -> anyhow::Result<()> {
+    use std::{fs, io::ErrorKind};
+
+    let entries = match fs::read_dir(home.join("requests")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let identity = identity(key);
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if serde_json::from_slice::<Receipt>(&bytes).is_ok_and(|receipt| receipt.key == identity) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}

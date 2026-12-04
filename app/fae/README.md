@@ -118,8 +118,10 @@ Chats that cannot return a real thread ID do not execute the Agent.
 
 Idle thread sessions accept `/help`, `/status`, `/session`, `/session clean`
 (or `/clean`), `/plan <message>`, and `/todo <message>`. `/plan <message>` also
-works outside a thread and starts a new one. If the thread is busy, wait for
-the current turn to finish before sending `/plan`. Cleanup keeps the thread binding.
+works outside a thread and starts a new one. Wait for a running turn to finish before
+sending `/plan` or `/clean`. Cleanup removes the local session data, including the
+gateway's copies of messages. The next turn in the same Feishu thread starts with
+a fresh session. Messages already posted in Feishu stay visible there.
 `/session new` asks users to send a message outside the thread; `/session id=<id>`
 asks them to reply in the corresponding thread. `/session list [N]` and
 `/session state <name or ID>` can run inside or outside a thread without opening
@@ -128,7 +130,7 @@ retention and actor eviction. Old chat histories and selection files are retaine
 but are not used for newly received messages.
 
 While the current session runs, every incoming message is immediately treated
-as steering input, including slash-command text except `/stop` and session switching.
+as steering input, except for commands handled separately, such as `/stop` and `/clean`.
 `/stop` cancels the current round and is silently ignored when idle. `/steer <message>` explicitly
 supplements that round and fails when the session is idle. There is no ingress
 or per-session pending-round queue: at the concurrency limit, new rounds are
@@ -426,7 +428,7 @@ loads user memory without copying the creating conversation. Config user
 and default session changes do not override timer ownership. A missing
 source, renamed agent or invalid workspace fails that occurrence.
 
-Closing the client or cleaning session history/todos leaves timers active.
+Closing the client or cleaning the current session leaves timers active.
 The service must remain running: stopping it, sleeping or shutting down the
 machine prevents on-time execution. On recovery, `coalesce` (default) merges
 missed times into one; `skip` ignores them. Executions of the same timer do
@@ -533,6 +535,8 @@ turns can update the same document if the Agent has file tools configured.
 Use `/todo <message>` to run that message in single-agent todo mode. Available
 session commands also include `/help`, `/status`, `/clear`, `/exit`,
 `/session new`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).
+`/clean` deletes the current session's saved configuration, history and caches,
+then opens a fresh session. `/clear` only clears the display.
 Use `/session list 10` to list the current Agent's 10 most recently used sessions,
 or `/session state <name or ID>` to inspect a session without switching to it.
 TUI and Feishu both store session configuration in

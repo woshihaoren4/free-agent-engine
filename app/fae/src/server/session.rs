@@ -20,7 +20,12 @@ use fae_engine::{
     EngineAdapters, SessionCoordinator, SessionRuntime, StoredSessionConfig, TodoTool,
     name_from_query,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::ErrorKind,
+    path::Path,
+    sync::Arc,
+};
 use tokio::sync::{mpsc, oneshot};
 
 pub enum Command {
@@ -59,6 +64,7 @@ pub struct Actor {
     info: SessionFacts,
     initial_config: Option<SessionConfig>,
     name_pending: bool,
+    history_targets: BTreeSet<String>,
     handle: Option<SessionHandle>,
     builder: SingleAgentPlanBuilder,
     lark_hook: Option<crate::lark::hook::LarkHook>,
@@ -117,6 +123,7 @@ impl Actor {
         Self {
             registry,
             commands: tx.downgrade(),
+            history_targets: BTreeSet::from([key.target.clone()]),
             key,
             stream,
             target,
@@ -154,6 +161,9 @@ impl Actor {
             Some(StoredSessionConfig::Snapshot(entry)) => {
                 self.name_pending = entry.name_pending.unwrap_or(false);
                 let saved = entry.summary.session_config;
+                self.history_targets.extend(entry.history_targets);
+                self.history_targets
+                    .insert(saved.target.definition_id().into());
                 config.name = saved.name;
                 if saved.target == config.target {
                     if saved.workspace.root == config.workspace.root {
@@ -196,11 +206,75 @@ impl Actor {
         name_pending: bool,
     ) -> Result<(), ProtocolError> {
         SessionRuntime::with_host_dir(&self.registry.home)
-            .save_session(&self.key.target, &self.key.user, summary, name_pending)
+            .save_session(
+                &self.key.target,
+                &self.key.user,
+                summary,
+                name_pending,
+                self.history_targets.iter().cloned().collect(),
+            )
             .map_err(|error| ProtocolError::new("storage_failed", error))
     }
     fn active(&self) -> Option<ExecutionId> {
         self.summary().active_execution
+    }
+    async fn clean(&self) -> anyhow::Result<()> {
+        let runtime = SessionRuntime::with_host_dir(&self.registry.home);
+        let config = self.summary().session_config;
+        let target = config.target.definition_id();
+        let mut targets = self.history_targets.clone();
+        targets.insert(target.into());
+        // Older snapshots did not record execution target overrides. Generated
+        // IDs are unique; the shared literal `default` requires explicit ownership.
+        if self.key.session != "default" {
+            match tokio::fs::read_dir(self.registry.home.join("session")).await {
+                Ok(mut entries) => {
+                    while let Some(entry) = entries.next_entry().await? {
+                        if entry.file_type().await?.is_dir()
+                            && let Ok(target) = entry.file_name().into_string()
+                            && runtime
+                                .session_path(&target, &self.key.user, &self.key.session)?
+                                .try_exists()?
+                        {
+                            targets.insert(target);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let todos = TodoTool::with_host_dir(&self.registry.home);
+        for target in targets {
+            if self.key.session == "default"
+                && target != self.key.target
+                && tokio::fs::try_exists(runtime.session_config_path(
+                    &target,
+                    &self.key.user,
+                    &self.key.session,
+                )?)
+                .await?
+            {
+                // A different Agent can also own a persisted `default` session.
+                continue;
+            }
+            todos
+                .delete_session_state(&target, &self.key.user, &self.key.session)
+                .await?;
+            runtime
+                .delete(&target, &self.key.user, &self.key.session)
+                .await?;
+        }
+        if self.lark_hook.is_some() {
+            super::acceptance::forget_session(&self.registry.home, &self.key)?;
+            remove_session_file(&self.registry.lark_binding_path(&self.key)).await?;
+        }
+        remove_session_file(&runtime.session_config_path(
+            &self.key.target,
+            &self.key.user,
+            &self.key.session,
+        )?)
+        .await
     }
     async fn create_plan_document(
         &self,
@@ -449,6 +523,8 @@ impl Actor {
         {
             self.name_pending = false;
         }
+        self.history_targets
+            .insert(settings.target.definition_id().into());
         self.record_session_use();
         let id = execution.execution_id.to_string();
         let engine = self.engine.as_ref().unwrap().engine.clone();
@@ -860,6 +936,17 @@ impl Actor {
                     ConversationClearResult { cleared: true },
                 ))
             }
+            RequestPayload::SessionClean(_) => {
+                let _reservation =
+                    SessionReservation::new(self.handle().clone(), SessionOperation::Clear)
+                        .map_err(control_error)?;
+                self.clean()
+                    .await
+                    .map_err(|error| ProtocolError::new("storage_failed", error))?;
+                Ok(ResponsePayload::SessionClean(ConversationClearResult {
+                    cleared: true,
+                }))
+            }
             RequestPayload::SessionConfigUpdate(args) => {
                 let reservation =
                     SessionReservation::new(self.handle().clone(), SessionOperation::Configure)
@@ -1143,6 +1230,7 @@ impl Actor {
         self.coordinator = Some(coordinator);
         self.snapshot = Some(snapshot);
         self.engine = Some(engine);
+        let mut clean_reply = None;
         loop {
             // Drain coordinator facts before accepting operations that depend on idle state.
             let command = tokio::select! {
@@ -1184,6 +1272,7 @@ impl Actor {
                     let _ = reply.send(response);
                 }
                 Command::Request { request, out } => {
+                    let session_id = self.handle().key().session_id;
                     let cache = self.registry.requests_for(&self.key.user);
                     let mut requests = cache.lock().await;
                     let content = serde_json::to_string(&request).unwrap();
@@ -1196,6 +1285,7 @@ impl Actor {
                         Err(error) => Err(error),
                         Ok(None) => self.request(&request, &out).await,
                     };
+                    let cleaned = matches!(&result, Ok(ResponsePayload::SessionClean(_)));
                     if matches!(
                         &result,
                         Ok(ResponsePayload::SessionExecutionSteer(_)
@@ -1212,7 +1302,7 @@ impl Actor {
                     let response = match result {
                         Ok(data) => ResponseMessage::success(
                             &request,
-                            Some(self.handle().key().session_id),
+                            Some(session_id.clone()),
                             "OK",
                             Some(data),
                         )
@@ -1224,7 +1314,14 @@ impl Actor {
                         )
                         .unwrap(),
                     };
-                    requests.push(rid, content, response.clone());
+                    if cleaned {
+                        self.registry.mark_closing(&self.key);
+                        requests.forget_session(&session_id);
+                        clean_reply = Some((out, response));
+                        rx.close();
+                        break;
+                    }
+                    requests.push_for_session(rid, content, response.clone(), Some(session_id));
                     // Subscribe queues its own response before replay.
                     if request.event != MessageEvent::Request(RequestEvent::SessionSubscribe)
                         || response.code != ResponseCode::Success
@@ -1280,6 +1377,24 @@ impl Actor {
                 break;
             }
         }
+        if clean_reply.is_some() {
+            while let Some(command) = rx.recv().await {
+                if let Command::Request { request, out } = command {
+                    out.send(ServerFrame::Response(
+                        ResponseMessage::error(
+                            &request,
+                            ResponseCode::NotFound,
+                            "Session was cleaned",
+                        )
+                        .unwrap(),
+                    ));
+                }
+            }
+            self.replay = Replay::new();
+            self.subscribers.clear();
+            self.handle = None;
+            self.coordinator = None;
+        }
         let result = if let Some(engine) = self.engine {
             engine.engine.exit().await.map_err(anyhow::Error::from)
         } else {
@@ -1296,6 +1411,17 @@ impl Actor {
             let _ = reply.send(result);
         }
         self.registry.remove(&self.key, &self.stream);
+        if let Some((out, response)) = clean_reply {
+            out.send(ServerFrame::Response(response));
+        }
+    }
+}
+
+async fn remove_session_file(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow::Error::from(error).context(format!("remove {}", path.display()))),
     }
 }
 pub fn response_code(error: &ProtocolError) -> ResponseCode {

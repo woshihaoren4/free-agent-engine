@@ -25,6 +25,8 @@ pub struct SessionCatalogEntry {
     pub legacy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_targets: Vec<String>,
 }
 
 impl SessionCatalogEntry {
@@ -142,6 +144,7 @@ impl SessionRuntime {
         user: &str,
         mut summary: SessionSummary,
         name_pending: bool,
+        history_targets: Vec<String>,
     ) -> anyhow::Result<()> {
         let id = summary.session_config.session_id.as_str();
         anyhow::ensure!(
@@ -156,6 +159,7 @@ impl SessionRuntime {
             summary,
             legacy: false,
             name_pending: Some(name_pending),
+            history_targets,
         };
         write_snapshot(&path, &entry)
     }
@@ -345,6 +349,7 @@ fn legacy_entry(
     Ok(SessionCatalogEntry {
         legacy: true,
         name_pending: None,
+        history_targets: vec![],
         last_used_at: time.clone(),
         summary: SessionSummary {
             user_info: UserInfo {

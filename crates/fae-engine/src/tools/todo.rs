@@ -31,6 +31,8 @@ struct TodoState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     user_input: Option<String>,
     next_id: u64,
     todos: BTreeMap<u64, Todo>,
@@ -40,6 +42,7 @@ impl Default for TodoState {
     fn default() -> Self {
         Self {
             plan_id: None,
+            session_id: None,
             user_input: None,
             next_id: 1,
             todos: BTreeMap::new(),
@@ -180,6 +183,16 @@ impl Tools for TodoTool {
         let user_id = &scope.user.user_id;
         let user_dir = self.user_dir(agent_id, user_id)?;
         let todo = scope.todo.clone();
+        let session_id = scope
+            .execution
+            .as_ref()
+            .map(|binding| binding.session.key().session_id.to_string())
+            .or_else(|| {
+                scope
+                    .session
+                    .as_ref()
+                    .map(|session| session.session_id.clone())
+            });
         if let Some(todo) = &todo {
             anyhow::ensure!(
                 todo.agent_id == *agent_id && todo.user_id == *user_id,
@@ -215,7 +228,7 @@ impl Tools for TodoTool {
                 ));
             }
             match todo {
-                Some(todo) => Self::exec_plan(&user_dir, &todo, args),
+                Some(todo) => Self::exec_plan(&user_dir, &todo, session_id, args),
                 None => Self::query_plans(&user_dir),
             }
         })
@@ -227,6 +240,7 @@ impl TodoTool {
     fn exec_plan(
         user_dir: &Path,
         scope: &TodoPlanScope,
+        session_id: Option<String>,
         args: TodoArgs,
     ) -> anyhow::Result<ToolResponse> {
         let plan_id = scope.plan_id.clone();
@@ -244,6 +258,14 @@ impl TodoTool {
             user_input: (!scope.user_input.trim().is_empty()).then(|| scope.user_input.clone()),
             ..Default::default()
         });
+        if state.session_id.is_none() {
+            state.session_id = session_id;
+        } else {
+            anyhow::ensure!(
+                state.session_id == session_id,
+                "todo session owner mismatch"
+            );
+        }
 
         match args {
             TodoArgs::Query => ok_json(TodoList {
@@ -416,6 +438,40 @@ impl TodoTool {
             .await?
             .delete_state()
             .await
+    }
+
+    pub async fn delete_session_state(
+        &self,
+        agent_id: &str,
+        user_id: &str,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        let user_dir = self.user_dir(agent_id, user_id)?;
+        let session_id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let directory = user_dir.join("todo");
+            if !directory.try_exists()? {
+                return Ok(());
+            }
+            let _maintenance = lock_maintenance(&user_dir, false)?;
+            let _guard = lock_user(&user_dir)?;
+            let entries = match fs::read_dir(directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && Self::load_state(&path)?
+                        .is_some_and(|state| state.session_id.as_deref() == Some(&session_id))
+                {
+                    fs::remove_file(path)?;
+                }
+            }
+            Ok(())
+        })
+        .await?
     }
 
     fn user_dir(&self, agent_id: &str, user_id: &str) -> anyhow::Result<PathBuf> {

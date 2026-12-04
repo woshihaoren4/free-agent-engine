@@ -202,14 +202,8 @@ impl Registry {
                 crate::lark::identity::owns_session(binding, &key.session),
                 "Thread/session mismatch"
             );
-            let dir = self.home.join("lark/service-bindings");
-            std::fs::create_dir_all(&dir)?;
-            let id = crate::lark::identity::hash(&[
-                "fae-lark-service-binding-v2",
-                &key.user,
-                &key.session,
-            ]);
-            let path = dir.join(format!("{id}.json"));
+            let path = self.lark_binding_path(key);
+            std::fs::create_dir_all(path.parent().unwrap())?;
             let mut proposed = open.clone();
             proposed.resume = None;
             proposed.session_id = Some(key.session.clone());
@@ -238,6 +232,13 @@ impl Registry {
             Ok(())
         };
         check().map_err(|e| ProtocolError::new("session_binding_conflict", e))
+    }
+    pub fn lark_binding_path(&self, key: &Key) -> PathBuf {
+        let id =
+            crate::lark::identity::hash(&["fae-lark-service-binding-v2", &key.user, &key.session]);
+        self.home
+            .join("lark/service-bindings")
+            .join(format!("{id}.json"))
     }
     pub fn counts(&self) -> (usize, usize) {
         let state = self.state.lock().unwrap();
@@ -299,6 +300,11 @@ impl Registry {
             .is_some_and(|entry| entry.stream == stream)
         {
             state.entries.remove(&key.logical());
+        }
+    }
+    pub fn mark_closing(&self, key: &Key) {
+        if let Some(entry) = self.state.lock().unwrap().entries.get_mut(&key.logical()) {
+            entry.closing = true;
         }
     }
     pub fn subscribed(&self, key: &Key, lease: &str) {

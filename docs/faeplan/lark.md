@@ -16,7 +16,7 @@
 
 | 场景 | 行为 |
 | --- | --- |
-| 空闲话题 | 普通输入开始执行；`/plan <message>` 编写方案供审阅；`/todo <message>` 规划并执行；`/status`、`/session` 查询当前话题；`/clean` 或 `/session clean` 清理历史和 Todo，保留绑定 |
+| 空闲话题 | 普通输入开始执行；`/plan <message>` 编写方案供审阅；`/todo <message>` 规划并执行；`/status`、`/session` 查询当前话题；`/clean` 或 `/session clean` 删除本地会话配置、历史和缓存，之后仍可在同一话题开始新会话 |
 | 忙碌话题 | 普通输入和大部分命令文本立即作为 `steer`；`/plan <message>` 提示等待空闲；`/steer <message>` 显式补充；`/stop` 取消当前执行，空闲时忽略 |
 | 会话查询 | `/session list [N]` 按最近使用时间倒序列出会话（默认 10 个）；`/session state <名称或 ID>` 查看状态和配置。按 Agent 和发送者的 `open_id` 查询会话，话题内外及执行中均可使用 |
 | 会话切换 | `/session new` 提示在话题外发新消息；`/session id=<id>` 提示去对应话题回复；查询命令不会切换会话或创建新话题 |

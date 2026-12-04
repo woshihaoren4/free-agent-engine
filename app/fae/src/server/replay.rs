@@ -52,14 +52,21 @@ impl Replay {
             .collect())
     }
 }
-pub struct Requests(VecDeque<(String, String, ResponseMessage)>);
+struct CachedRequest {
+    id: String,
+    body: String,
+    response: ResponseMessage,
+    session_id: Option<fae_agent::SessionId>,
+}
+
+pub struct Requests(VecDeque<CachedRequest>);
 impl Requests {
     pub fn new() -> Self {
         Self(VecDeque::new())
     }
     pub fn get(&self, id: &str, body: &str) -> Result<Option<ResponseMessage>, ProtocolError> {
-        match self.0.iter().find(|(cached, _, _)| cached == id) {
-            Some((_, original, response)) if original == body => Ok(Some(response.clone())),
+        match self.0.iter().find(|cached| cached.id == id) {
+            Some(cached) if cached.body == body => Ok(Some(cached.response.clone())),
             Some(_) => Err(ProtocolError::new(
                 "request_id_conflict",
                 "Request ID already used with different content",
@@ -68,10 +75,29 @@ impl Requests {
         }
     }
     pub fn push(&mut self, id: String, body: String, response: ResponseMessage) {
-        self.0.push_back((id, body, response));
+        let session_id = response.session.as_ref().map(|s| s.session_id.clone());
+        self.push_for_session(id, body, response, session_id);
+    }
+    pub fn push_for_session(
+        &mut self,
+        id: String,
+        body: String,
+        response: ResponseMessage,
+        session_id: Option<fae_agent::SessionId>,
+    ) {
+        self.0.push_back(CachedRequest {
+            id,
+            body,
+            response,
+            session_id,
+        });
         if self.0.len() > 256 {
             self.0.pop_front();
         }
+    }
+    pub fn forget_session(&mut self, session_id: &fae_agent::SessionId) {
+        self.0
+            .retain(|cached| cached.session_id.as_ref() != Some(session_id));
     }
 }
 

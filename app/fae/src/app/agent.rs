@@ -200,12 +200,22 @@ pub async fn run(
             }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
             "/help" | "/session -h" | "/session --help" => ui.push_help(
-                "/status  show session state\n/plan <message>  write a plan for review\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  clear history and todos\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
+                "/status  show session state\n/plan <message>  write a plan for review\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  delete current session data and start fresh\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),
             },
-            "/clean" | "/session clean" => match client.request(RequestPayload::SessionConversationClear(Empty {})).await {
-                Ok(_) => { ui.clear_transcript(); history = HistoryCursor::at_start(); ui.push_notice(format!("session: {}", client.sid())); }
+            "/clean" | "/session clean" => match client.request(RequestPayload::SessionClean(Empty {})).await {
+                Ok(_) => {
+                    ui.clear_session_display();
+                    history = HistoryCursor::at_start();
+                    client = if client.sid() == "default" {
+                        Client::open_tui_default(home, config, create.clone()).await
+                    } else {
+                        Client::open(home, config, create.clone(), None, None, None).await
+                    }.map_err(|error| anyhow::anyhow!("Session was cleaned, but could not open a fresh session: {error:#}"))?;
+                    ui.set_subject(client.sid());
+                    ui.push_notice(format!("Session cleaned. Current session: {}", client.sid()));
+                }
                 Err(error) => ui.push_error(format!("{error:#}")),
             },
             "/session new" => {

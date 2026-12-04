@@ -362,9 +362,133 @@ async fn plan_mode_creates_and_reuses_a_session_document() {
         std::fs::read_to_string(&plan).unwrap(),
         "\nVerified retry behavior.\n"
     );
+    session
+        .request(RequestPayload::SessionClean(Empty {}))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&plan).unwrap(),
+        "\nVerified retry behavior.\n"
+    );
+    assert!(
+        !runtime
+            .session_config_path("fae", summary.user_info.user_id.as_str(), &sid)
+            .unwrap()
+            .exists()
+    );
+    let fresh = open_default(&service).await;
+    assert_eq!(fresh.sid(), sid);
+    assert!(fresh.info.session_config.plan_file_dir.is_none());
+    assert!(fresh.info.context.latest_execution.is_none());
+    assert_eq!(
+        std::fs::read_to_string(service.home.join("protected.txt")).unwrap(),
+        "unchanged"
+    );
     service.stop().await;
     model_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_clean_evicts_history_config_and_cached_requests_for_only_one_session() {
+    let (base, _requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    service.init("other").await;
+    let mut removed = agent(&service).await;
+    let mut kept = agent(&service).await;
+    let removed_id = removed.sid().to_owned();
+    let kept_id = kept.sid().to_owned();
+    let user = removed.info.user_info.user_id.to_string();
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    start_agent(&mut removed, "original history").await;
+    finish(&mut removed).await;
+    removed
+        .request(RequestPayload::SessionExecutionStart(
+            ExecutionStartRequest {
+                input: client::text_content("alternate target history"),
+                target: Some(PlanTarget::Agent {
+                    agent_id: "other".into(),
+                }),
+                workspace: None,
+                options: None,
+            },
+        ))
+        .await
+        .unwrap();
+    finish(&mut removed).await;
+    start_agent(&mut kept, "history to keep").await;
+    finish(&mut kept).await;
+    let todo = service.home.join(format!("session/fae/{user}/todo"));
+    std::fs::create_dir_all(&todo).unwrap();
+    for (plan, sid) in [("remove", &removed_id), ("keep", &kept_id)] {
+        std::fs::write(
+            todo.join(format!("{plan}.json")),
+            json!({
+                "plan_id": plan, "session_id": sid, "next_id": 1, "todos": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let old_request = RequestId::new("session-clean-reused-request").unwrap();
+    removed
+        .request_with_id(RequestPayload::SessionGet(Empty {}), old_request.clone())
+        .await
+        .unwrap();
+    let removed_paths = [
+        runtime
+            .session_config_path("fae", &user, &removed_id)
+            .unwrap(),
+        runtime.session_path("fae", &user, &removed_id).unwrap(),
+        runtime.session_path("other", &user, &removed_id).unwrap(),
+        todo.join("remove.json"),
+    ];
+    assert!(removed_paths.iter().all(|path| path.exists()));
+    removed
+        .request(RequestPayload::SessionClean(Empty {}))
+        .await
+        .unwrap();
+    assert!(removed_paths.iter().all(|path| !path.exists()));
+    let replay = removed
+        .request(RequestPayload::SessionSubscribe(SubscribeRequest {
+            stream_id: Some(removed.stream.clone()),
+            after_seq: Some(0),
+        }))
+        .await
+        .unwrap_err();
+    assert!(replay.to_string().contains("session_not_found"));
+    kept.request_with_id(RequestPayload::SessionGet(Empty {}), old_request)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .session_config_path("fae", &user, &kept_id)
+            .unwrap()
+            .exists()
+    );
+    assert!(todo.join("keep.json").exists());
+    let ResponsePayload::SessionConversationList(history) = kept
+        .request(RequestPayload::SessionConversationList(
+            ConversationListRequest {
+                offset: 0,
+                limit: 100,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected history from the other session");
+    };
+    assert!(
+        history
+            .messages
+            .iter()
+            .any(|message| message.content == "history to keep")
+    );
+    service.stop().await;
+    model_task.abort();
+}
+
 async fn exchange(
     socket: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -826,6 +950,14 @@ async fn agents_use_public_content_multiple_starts_stop_and_existing_history_par
             .to_string()
             .contains("session_busy")
     );
+    assert!(
+        client
+            .request(RequestPayload::SessionClean(Empty {}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("session_busy")
+    );
     client
         .request(RequestPayload::SessionExecutionSteer(
             ExecutionSteerRequest {
@@ -1137,10 +1269,9 @@ async fn timer_keeps_persisted_ownership_after_public_session_clean_and_disconne
         "timer creation output: {tool_outputs:?}"
     );
     client
-        .request(RequestPayload::SessionConversationClear(Empty {}))
+        .request(RequestPayload::SessionClean(Empty {}))
         .await
         .unwrap();
-    client.close().await.unwrap();
     drop(client);
     config["agent"]["user_id"] = json!("bob");
     config["agent"]["session_id"] = json!("changed-default");
