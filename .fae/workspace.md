@@ -47,7 +47,7 @@ free-agent-engine/
 
 ## 发布说明
 
-发布 FAE CLI（`app/fae`）、Python SDK（`fae-plugin-py`）或 Rust crates 时，请参照 [FAE 发布操作手册](.fea/release.md)。
+发布 FAE app,cli,lark（`app/fae`）、Python SDK（`fae-plugin-py`）或 Rust crates 时，请参照 [FAE 发布操作手册](.fea/release.md)。
 
 ## 注意事项
 
