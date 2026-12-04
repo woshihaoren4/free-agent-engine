@@ -49,6 +49,12 @@ free-agent-engine/
 
 发布 FAE app,cli,lark（`app/fae`）、Python SDK（`fae-plugin-py`）或 Rust crates 时，请参照 [FAE 发布操作手册](.fea/release.md)。
 
+<br />
+
+## 开发说明
+v2是当前项目的主分支，所以开发任务都必须基于v2分支，对于新的代码开发任务，都必须checkout一个新分支进行，如果不在v2分支则不需要checkout。
+注意：修改文档，修改配置，发布版本，写脚本等操作，不需要开新分支。
+
 ## 注意事项
 
 - 项目使用 Rust 2024 edition，需要较新版本的 Rust 工具链
