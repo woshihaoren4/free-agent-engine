@@ -15,16 +15,44 @@ use fae_agent::protocol::{
 };
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Some(Command::Agent(args)) = &cli.command {
+        if let Some(server) = &args.server {
+            anyhow::ensure!(
+                args.agent_config.is_none()
+                    && args.agent_prompt.is_none()
+                    && args.prompt.is_empty(),
+                "--server is only available for the interactive TUI with a remote --agent-id"
+            );
+            let token = crate::token::TokenSource::tui(args.token.clone(), || {
+                paths::absolute(cli.fae_home.unwrap_or_else(fae_engine::default_fae_host))
+            })?;
+            let connection = client::Connection::remote(server, token)?;
+            let workspace = cli
+                .workspace
+                .map(|path| {
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("Remote --workspace must be a Unicode path"))
+                })
+                .transpose()?;
+            return agent::run_tui(
+                args.clone(),
+                None,
+                connection,
+                workspace,
+                cli.color,
+                cli.no_alt_screen,
+            )
+            .await;
+        }
+    }
     let home = paths::home(cli.fae_home)?;
     match cli.command {
         Some(Command::Plugin(args)) => plugin::run(&home, args).await,
         Some(Command::Restart) => restart::run(&home).await,
         Some(Command::Lark(args)) => {
             use args::LarkCommand;
-            let explicit_workspace = std::env::args_os().any(|arg| {
-                arg == "--workspace" || arg.to_string_lossy().starts_with("--workspace=")
-            });
-            if explicit_workspace
+            if let Some(workspace) = &cli.workspace
                 && !matches!(
                     args.command,
                     LarkCommand::Init { .. }
@@ -35,7 +63,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             {
                 let config = crate::lark::config::Config::load(&home)?;
                 anyhow::ensure!(
-                    paths::workspace(cli.workspace.clone())? == config.workspace,
+                    paths::workspace(workspace.clone())? == config.workspace,
                     "--workspace conflicts with lark.config workspace"
                 );
             }
@@ -43,11 +71,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 LarkCommand::Init { force } => {
                     crate::lark::config::Config::init(
                         &home,
-                        paths::workspace(if explicit_workspace {
+                        paths::workspace(
                             cli.workspace
-                        } else {
-                            crate::lark::config::default_workspace()
-                        })?,
+                                .unwrap_or_else(crate::lark::config::default_workspace),
+                        )?,
                         force,
                     )?;
                     println!(
@@ -215,16 +242,28 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Some(Command::Agent(args)) => {
+            anyhow::ensure!(
+                args.prompt.is_empty() || args.token.is_none(),
+                "--token is only available for the interactive TUI"
+            );
             let config = daemon::ensure(&home).await?;
-            agent::run(
-                args,
-                &home,
-                &config,
-                paths::workspace(cli.workspace)?,
-                cli.color,
-                cli.no_alt_screen,
-            )
-            .await
+            let workspace = paths::workspace(cli.workspace.unwrap_or_else(|| ".".into()))?;
+            if args.prompt.is_empty() {
+                let token =
+                    crate::token::TokenSource::tui(args.token.clone(), || Ok(home.clone()))?;
+                let connection = client::Connection::local_tui(&home, &config, token);
+                agent::run_tui(
+                    args,
+                    Some(&home),
+                    connection,
+                    Some(workspace.to_string_lossy().into_owned()),
+                    cli.color,
+                    cli.no_alt_screen,
+                )
+                .await
+            } else {
+                agent::run_once(args, &home, &config, workspace).await
+            }
         }
         Some(Command::Workflow(args)) => {
             let config = daemon::ensure(&home).await?;
@@ -232,7 +271,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 args,
                 &home,
                 &config,
-                paths::workspace(cli.workspace)?,
+                paths::workspace(cli.workspace.unwrap_or_else(|| ".".into()))?,
                 cli.color,
                 cli.no_alt_screen,
             )

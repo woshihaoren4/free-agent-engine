@@ -69,16 +69,23 @@ impl Query {
         principal: Option<&LarkPrincipal>,
         agent_id: &str,
     ) -> anyhow::Result<String> {
+        Self::format(client::query_sessions(home, server, principal, self.request(agent_id)).await?)
+    }
+
+    pub(crate) fn request(self, agent_id: &str) -> RequestPayload {
         let agent_id = agent_id.to_owned();
-        let body = match self {
+        match self {
             Self::List(limit) => {
                 RequestPayload::SessionList(SessionListRequest { agent_id, limit })
             }
             Self::State(name) => {
                 RequestPayload::SessionState(SessionStateRequest { agent_id, name })
             }
-        };
-        match client::query_sessions(home, server, principal, body).await? {
+        }
+    }
+
+    pub(crate) fn format(response: ResponsePayload) -> anyhow::Result<String> {
+        match response {
             ResponsePayload::SessionList(sessions) => Ok(format_list(&sessions)),
             ResponsePayload::SessionState(state) => Ok(format_state(&state)),
             _ => anyhow::bail!("无效的会话查询响应"),

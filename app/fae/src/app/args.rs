@@ -13,8 +13,8 @@ pub struct Cli {
     pub fae_home: Option<PathBuf>,
 
     /// Session workspace override (defaults to the current directory)
-    #[arg(long, global = true, default_value = ".")]
-    pub workspace: PathBuf,
+    #[arg(long, global = true)]
+    pub workspace: Option<PathBuf>,
 
     #[arg(long, global = true, default_value = "auto")]
     pub color: ColorChoice,
@@ -169,6 +169,14 @@ pub struct AgentArgs {
     /// Agent ID loaded from FAE_HOME/agents
     #[arg(long, default_value = "fae")]
     pub agent_id: String,
+
+    /// Remote TUI server, as ws(s)://host:port
+    #[arg(long)]
+    pub server: Option<String>,
+
+    /// TUI token override (otherwise use FAE_TUI_TOKEN or the token file)
+    #[arg(long, value_name = "TOKEN")]
+    pub(crate) token: Option<crate::token::TokenArgument>,
 
     /// Select an existing session. Omit to open or create `default` in the TUI,
     /// or create a new session when passing a prompt.
@@ -412,7 +420,7 @@ mod tests {
         };
         assert_eq!(agent.prompt, ["review", "this"]);
         assert_eq!(agent.agent_id, "fae");
-        assert_eq!(cli.workspace, PathBuf::from("."));
+        assert_eq!(cli.workspace, None);
     }
 
     #[test]
@@ -425,7 +433,7 @@ mod tests {
         let Some(Command::Agent(agent)) = cli.command else {
             panic!("expected agent command");
         };
-        assert_eq!(cli.workspace, PathBuf::from("~/project"));
+        assert_eq!(cli.workspace, Some(PathBuf::from("~/project")));
         assert_eq!(agent.prompt, ["review"]);
     }
 

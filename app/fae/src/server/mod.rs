@@ -14,6 +14,7 @@ pub mod timer;
 pub mod workspace;
 
 use crate::protocol::*;
+use crate::token::{SERVER_TOKEN_ENV, Token};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -23,6 +24,10 @@ use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
 pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()> {
     anyhow::ensure!(port > 0, "port 0 is not permitted");
+    let token = match std::env::var_os(SERVER_TOKEN_ENV) {
+        Some(value) => Token::parse(value, SERVER_TOKEN_ENV)?.as_str().to_owned(),
+        None => format!("{}{}", wd_tools::uuid::v4(), wd_tools::uuid::v4()),
+    };
     lifecycle::check_home_owner(&home)?;
     let _lock = lifecycle::FileLock::try_acquire(&home.join("server/server.lock"))?
         .ok_or_else(|| anyhow::anyhow!("service already holds server/server.lock"))?;
@@ -54,7 +59,6 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
         started_at: chrono::Utc::now().to_rfc3339(),
         executable: std::env::current_exe()?,
     };
-    let token = format!("{}{}", wd_tools::uuid::v4(), wd_tools::uuid::v4());
     let lark_token = format!("{}{}", wd_tools::uuid::v4(), wd_tools::uuid::v4());
     let timer = fae_engine::TimerRuntime::with_home_dir(home.clone()).await?;
     let registry =

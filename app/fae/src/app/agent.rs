@@ -1,7 +1,7 @@
 use super::{
-    agent_history::{DEFAULT_LIMIT, HistoryCursor},
+    agent_history::{DEFAULT_LIMIT, History},
     args::{AgentArgs, ColorChoice},
-    client::{Client, ResponseError, outcome_result, text_content},
+    client::{Client, Connection, ResponseError, outcome_result, text_content},
     paths,
 };
 use crate::{
@@ -12,13 +12,24 @@ use crate::{
 use fae_agent::{ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
 use std::path::{Path, PathBuf};
 
-fn prompt(text: String, images: Vec<String>) -> anyhow::Result<(Content, ExecutionOptions)> {
+fn prompt(
+    text: String,
+    images: Vec<String>,
+    remote: bool,
+) -> anyhow::Result<(Content, ExecutionOptions)> {
     let (text, mode) = match session_command::mode_request(&text).transpose()? {
         Some((mode, request)) => (request.to_owned(), Some(mode)),
         None => (text, None),
     };
     let mut content = text_content(text);
     for image in images {
+        anyhow::ensure!(
+            !remote
+                || ["https://", "http://", "data:"]
+                    .iter()
+                    .any(|prefix| image.starts_with(prefix)),
+            "Remote TUI cannot attach local files; use an image URL or data URI"
+        );
         let uri = paths::attachment(&image)?;
         content.push(ContentBlock::Resource {
             resource: ResourceRef {
@@ -97,13 +108,14 @@ fn history_path(home: &Path, client: &Client) -> anyhow::Result<PathBuf> {
 
 async fn load_history(
     ui: &mut TerminalUi,
-    client: &Client,
-    home: &Path,
-    cursor: &mut HistoryCursor,
+    client: &mut Client,
+    home: Option<&Path>,
+    cursor: &mut History,
     limit: usize,
     reveal: bool,
 ) -> anyhow::Result<bool> {
-    let messages = cursor.load(history_path(home, client)?, limit).await?;
+    let path = home.map(|home| history_path(home, client)).transpose()?;
+    let messages = cursor.load(client, path, limit).await?;
     if messages.is_empty() {
         return Ok(false);
     }
@@ -123,58 +135,83 @@ fn history_limit(argument: &str) -> anyhow::Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("Usage: /session history [positive number]"))
 }
 
-pub async fn run(
+pub(super) async fn run_once(
     args: AgentArgs,
     home: &Path,
     config: &ServerConfig,
     workspace: PathBuf,
+) -> anyhow::Result<()> {
+    let id = definition(home, &args).await?;
+    let create = create_session(id, Some(workspace.to_string_lossy().into_owned()));
+    let mut client = Client::open(home, config, create, args.session_id, None, None).await?;
+    let (input, options) = prompt(args.prompt.join(" "), vec![], false)?;
+    start(&mut client, input, options).await?;
+    super::output::stream(&mut client, false).await
+}
+
+fn create_session(id: String, workspace: Option<String>) -> SessionCreateRequest {
+    SessionCreateRequest {
+        name: String::new(),
+        target: PlanTarget::Agent { agent_id: id },
+        workspace,
+        options: Default::default(),
+        channels: vec![],
+    }
+}
+
+pub(super) async fn run_tui(
+    args: AgentArgs,
+    home: Option<&Path>,
+    connection: Connection,
+    workspace: Option<String>,
     color: ColorChoice,
     no_alt_screen: bool,
 ) -> anyhow::Result<()> {
-    let id = definition(home, &args).await?;
-    let create = SessionCreateRequest {
-        name: String::new(),
-        target: PlanTarget::Agent {
-            agent_id: id.clone(),
-        },
-        workspace: Some(workspace.to_string_lossy().into()),
-        options: Default::default(),
-        channels: vec![],
-    };
-    if !args.prompt.is_empty() {
-        let mut client = Client::open(home, config, create, args.session_id, None, None).await?;
-        let (input, options) = prompt(args.prompt.join(" "), vec![])?;
-        start(&mut client, input, options).await?;
-        return super::output::stream(&mut client, false).await;
-    }
-    let (agent_config, _) = fae_agent::SingleAgentPlanBuilder::with_home_dir(home)
-        .load_config(&fae_agent::SingleAgentSource::AgentId(id.clone()))
-        .await?;
-    let mut client = if let Some(session_id) = args.session_id {
-        Client::open(home, config, create.clone(), Some(session_id), None, None).await?
+    let remote = connection.remote_origin().is_some();
+    let (id, model_label) = if let Some(home) = home {
+        let id = definition(home, &args).await?;
+        let (config, _) = fae_agent::SingleAgentPlanBuilder::with_home_dir(home)
+            .load_config(&fae_agent::SingleAgentSource::AgentId(id.clone()))
+            .await?;
+        (id, config.model.model)
     } else {
-        Client::open_tui_default(home, config, create.clone()).await?
+        (
+            args.agent_id.clone(),
+            connection.remote_origin().unwrap_or_default().to_owned(),
+        )
     };
+    let create = create_session(id.clone(), workspace);
+    let tui_default = args.session_id.is_none();
+    let mut client =
+        Client::open_tui(&connection, create.clone(), args.session_id, tui_default).await?;
     let mut ui = TerminalUi::new(
         Mode::Agent,
         &id,
         Some(client.info.user_info.user_id.to_string()),
-        agent_config.model.model,
+        model_label,
         client.sid(),
         color.enabled(),
         no_alt_screen,
     )?;
-    let mut history = HistoryCursor::default();
-    if let Err(error) =
-        load_history(&mut ui, &client, home, &mut history, DEFAULT_LIMIT, false).await
+    let mut history = History::new(remote);
+    if let Err(error) = load_history(
+        &mut ui,
+        &mut client,
+        home,
+        &mut history,
+        DEFAULT_LIMIT,
+        false,
+    )
+    .await
     {
         ui.push_error(format!("Could not load conversation history: {error:#}"));
     }
     loop {
         if client.active().is_some() {
-            match run_round(&mut ui, &mut client, Some((home, config, &id))).await {
+            match run_round(&mut ui, &mut client, Some((&connection, &id))).await {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
+                Err(error) if remote && session_expired(&error) => return Err(error),
                 Err(error) => ui.push_error(format!("{error:#}")),
             }
         }
@@ -183,18 +220,28 @@ pub async fn run(
             return Ok(());
         };
         if let Some(query) = session_command::parse(&text) {
-            show_session_query(&mut ui, query, home, config, &id).await;
+            show_session_query(&mut ui, query, &connection, &id).await;
             continue;
+        }
+        if !matches!(text.as_str(), "/exit" | "/quit") {
+            if let Err(error) = client.ready_for_tui_request().await {
+                if session_expired(&error) {
+                    return Err(error);
+                }
+                ui.push_error(format!("{error:#}"));
+                continue;
+            }
         }
         match text.as_str() {
             "/exit" | "/quit" => { let _ = client.close().await; return Ok(()); }
             "/clear" => {
                 ui.clear_transcript();
-                let reset = async { Ok::<_, anyhow::Error>(
-                    HistoryCursor::at_end(&history_path(home, &client)?).await?
-                ) }.await;
+                let reset = async {
+                    let path = home.map(|home| history_path(home, &client)).transpose()?;
+                    history.clear(&mut client, path).await
+                }.await;
                 match reset {
-                    Ok(cursor) => history = cursor,
+                    Ok(()) => {}
                     Err(error) => ui.push_error(format!("Could not reset conversation history position: {error:#}")),
                 }
             }
@@ -207,33 +254,30 @@ pub async fn run(
             "/clean" | "/session clean" => match client.request(RequestPayload::SessionClean(Empty {})).await {
                 Ok(_) => {
                     ui.clear_session_display();
-                    history = HistoryCursor::at_start();
-                    client = if client.sid() == "default" {
-                        Client::open_tui_default(home, config, create.clone()).await
-                    } else {
-                        Client::open(home, config, create.clone(), None, None, None).await
-                    }.map_err(|error| anyhow::anyhow!("Session was cleaned, but could not open a fresh session: {error:#}"))?;
+                    history.reset_empty();
+                    client = Client::open_tui(&connection, create.clone(), None, client.sid() == "default").await
+                        .map_err(|error| anyhow::anyhow!("Session was cleaned, but could not open a fresh session: {error:#}"))?;
                     ui.set_subject(client.sid());
                     ui.push_notice(format!("Session cleaned. Current session: {}", client.sid()));
                 }
                 Err(error) => ui.push_error(format!("{error:#}")),
             },
             "/session new" => {
-                match Client::open(home, config, create.clone(), None, None, None).await {
-                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); history = HistoryCursor::at_start(); ui.set_subject(client.sid()); }
+                match Client::open_tui(&connection, create.clone(), None, false).await {
+                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); history.reset_empty(); ui.set_subject(client.sid()); }
                     Err(error) => ui.push_error(format!("{error:#}")),
                 }
             }
             value if value.starts_with("/session id=") => {
                 let id = value.trim_start_matches("/session id=");
-                match Client::open(home, config, create.clone(), Some(id.into()), None, None).await {
+                match Client::open_tui(&connection, create.clone(), Some(id.into()), false).await {
                     Ok(new) => {
                         let _ = client.close().await;
                         client = new;
                         ui.clear_transcript();
                         ui.set_subject(client.sid());
-                        history = HistoryCursor::default();
-                        if let Err(error) = load_history(&mut ui, &client, home, &mut history, DEFAULT_LIMIT, false).await {
+                        history = History::new(remote);
+                        if let Err(error) = load_history(&mut ui, &mut client, home, &mut history, DEFAULT_LIMIT, false).await {
                             ui.push_error(format!("Could not load conversation history: {error:#}"));
                         }
                     }
@@ -242,7 +286,7 @@ pub async fn run(
             }
             value if value.strip_prefix("/session history").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) => {
                 match history_limit(&value["/session history".len()..]) {
-                    Ok(limit) => match load_history(&mut ui, &client, home, &mut history, limit, true).await {
+                    Ok(limit) => match load_history(&mut ui, &mut client, home, &mut history, limit, true).await {
                         Ok(true) => {}
                         Ok(false) => ui.push_notice("No older conversation messages"),
                         Err(error) => ui.push_error(format!("Could not load conversation history: {error:#}")),
@@ -252,7 +296,7 @@ pub async fn run(
             }
             value if value.starts_with('/') && session_command::mode_request(value).is_none() => ui.push_error("Unknown command. Use /help."),
             _ => {
-                let result = async { let (input, options) = prompt(text.clone(), images)?; start(&mut client, input, options).await }.await;
+                let result = async { let (input, options) = prompt(text.clone(), images, remote)?; start(&mut client, input, options).await }.await;
                 match result { Ok(()) => ui.push_user(text), Err(error) => ui.push_error(format!("{error:#}")) }
             }
         }
@@ -261,28 +305,34 @@ pub async fn run(
 async fn show_session_query(
     ui: &mut TerminalUi,
     query: anyhow::Result<session_command::Query>,
-    home: &Path,
-    config: &ServerConfig,
+    connection: &Connection,
     agent_id: &str,
 ) {
-    let result = async { query?.run(home, config, None, agent_id).await }.await;
+    let result =
+        async { session_command::Query::format(connection.query(query?.request(agent_id)).await?) }
+            .await;
     match result {
         Ok(text) => ui.push_query_result(&text),
         Err(error) => ui.push_error(format!("{error:#}")),
     }
 }
 
-pub async fn run_round(
+pub(super) async fn run_round(
     ui: &mut TerminalUi,
     client: &mut Client,
-    agent: Option<(&Path, &ServerConfig, &str)>,
+    agent: Option<(&Connection, &str)>,
 ) -> anyhow::Result<bool> {
     let can_steer = agent.is_some();
+    let remote = agent.is_some_and(|(conn, _)| conn.remote_origin().is_some());
     let Some(execution) = client.active() else {
         return Ok(true);
     };
     let mut stopping = false;
     loop {
+        if remote && client.active().as_deref() != Some(execution.as_str()) && !client.replaying() {
+            recover_finished(ui, client, &execution).await?;
+            return Ok(true);
+        }
         tokio::select! {
             action = ui.running_action(can_steer) => match action? {
                 UiAction::Exit => return Ok(false),
@@ -294,8 +344,8 @@ pub async fn run_round(
                     }
                 }
                 UiAction::SessionQuery(text) => {
-                    if let Some(((home, config, id), query)) = agent.zip(session_command::parse(&text)) {
-                        show_session_query(ui, query, home, config, id).await;
+                    if let Some(((connection, id), query)) = agent.zip(session_command::parse(&text)) {
+                        show_session_query(ui, query, connection, id).await;
                     }
                 }
                 UiAction::Steer(text) => {
@@ -311,10 +361,15 @@ pub async fn run_round(
                     Ok(event) => event,
                     Err(_) => {
                         match client.reattach().await {
+                            Ok(()) if remote => {
+                                if client.take_replay_gap() {
+                                    ui.push_notice("Some output was missed while disconnected");
+                                }
+                                continue;
+                            }
                             Ok(()) if client.active().as_deref() == Some(execution.as_str()) => continue,
                             Ok(()) => {}
-                            Err(error) if error.downcast_ref::<ResponseError>()
-                                .is_some_and(|error| error.code == ResponseCode::NotFound) => {
+                            Err(error) if session_expired(&error) && !remote => {
                                     ui.finish_execution();
                                     return Ok(false);
                                 }
@@ -351,6 +406,37 @@ pub async fn run_round(
         }
     }
 }
+
+fn session_expired(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ResponseError>()
+        .is_some_and(|error| error.code == ResponseCode::NotFound)
+}
+
+async fn recover_finished(
+    ui: &mut TerminalUi,
+    client: &mut Client,
+    execution: &str,
+) -> anyhow::Result<()> {
+    let ResponsePayload::SessionExecutionGet(result) = client
+        .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(ExecutionId::new(execution)?),
+            input_request_id: None,
+        }))
+        .await?
+    else {
+        anyhow::bail!("Expected execution result");
+    };
+    if let Some(outcome) = result.execution.and_then(|execution| execution.outcome) {
+        match outcome_result(outcome) {
+            Ok(serde_json::Value::String(text)) => ui.recover_agent_result(text),
+            Ok(value) => ui.recover_agent_result(value.to_string()),
+            Err(error) => ui.push_error(format!("{error:#}")),
+        }
+    }
+    ui.finish_execution();
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,20 +444,23 @@ mod tests {
 
     #[test]
     fn parses_plan_prompt_and_keeps_ordinary_input_ordinary() {
-        let (input, options) = prompt("/plan\treview retries".into(), vec![]).unwrap();
+        let (input, options) = prompt("/plan\treview retries".into(), vec![], false).unwrap();
         assert_eq!(input, text_content("review retries"));
         assert_eq!(options.mode, Some(AgentMode::Plan));
-        assert!(prompt("/plan".into(), vec![]).is_err());
-        assert_eq!(prompt("开始工作".into(), vec![]).unwrap().1.mode, None);
+        assert!(prompt("/plan".into(), vec![], false).is_err());
+        assert_eq!(
+            prompt("开始工作".into(), vec![], false).unwrap().1.mode,
+            None
+        );
     }
     #[test]
     fn parses_todo_prompt_and_rejects_empty_requirement() {
-        let (input, options) = prompt("/todo   implement retries  ".into(), vec![]).unwrap();
+        let (input, options) = prompt("/todo   implement retries  ".into(), vec![], false).unwrap();
         assert_eq!(input, text_content("implement retries"));
         assert_eq!(options.mode, Some(AgentMode::Todo));
-        assert!(prompt("/todo  ".into(), vec![]).is_err());
+        assert!(prompt("/todo  ".into(), vec![], false).is_err());
         assert!(
-            prompt("explain retries".into(), vec![])
+            prompt("explain retries".into(), vec![], false)
                 .unwrap()
                 .1
                 .mode

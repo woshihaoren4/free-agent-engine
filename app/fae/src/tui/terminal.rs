@@ -406,6 +406,12 @@ impl TerminalUi {
         self.state = RunState::Completed;
     }
 
+    pub(crate) fn recover_agent_result(&mut self, content: String) {
+        let title = agent_title(&self.agent_name, "Assistant");
+        finalize_assistant_message(&mut self.messages, &title, content);
+        self.scroll_from_bottom = 0;
+    }
+
     pub fn apply_invocation_changed(&mut self, changed: &fae_agent::protocol::InvocationChanged) {
         if let Some(model) = &changed.invocation.model {
             self.set_execution_model(model);

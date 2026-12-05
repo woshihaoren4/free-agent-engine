@@ -1,5 +1,8 @@
 use anyhow::Context;
-use fae_agent::{SessionMessage, SessionMessageRole};
+use fae_agent::{
+    SessionMessage, SessionMessageRole,
+    protocol::{ConversationListRequest, RequestPayload, ResponsePayload},
+};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -8,6 +11,118 @@ use std::{
 
 pub(super) const DEFAULT_LIMIT: usize = 10;
 const READ_SIZE: usize = 8192;
+const MAX_REMOTE_PAGE: usize = 100;
+
+use super::client::Client;
+
+pub(super) enum History {
+    Local(HistoryCursor),
+    Remote { before: Option<usize> },
+}
+
+impl History {
+    pub(super) fn new(remote: bool) -> Self {
+        if remote {
+            Self::Remote { before: None }
+        } else {
+            Self::Local(HistoryCursor::default())
+        }
+    }
+
+    pub(super) fn reset_empty(&mut self) {
+        match self {
+            Self::Local(cursor) => *cursor = HistoryCursor::at_start(),
+            Self::Remote { before } => *before = Some(0),
+        }
+    }
+
+    pub(super) async fn clear(
+        &mut self,
+        client: &mut Client,
+        path: Option<PathBuf>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Local(cursor) => {
+                *cursor =
+                    HistoryCursor::at_end(&path.context("Missing local history path")?).await?;
+            }
+            Self::Remote { before } => *before = Some(remote_end(client).await?),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn load(
+        &mut self,
+        client: &mut Client,
+        path: Option<PathBuf>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<SessionMessage>> {
+        match self {
+            Self::Local(cursor) => {
+                cursor
+                    .load(path.context("Missing local history path")?, limit)
+                    .await
+            }
+            Self::Remote { before } => {
+                let mut position = match *before {
+                    Some(position) => position,
+                    None => remote_end(client).await?,
+                };
+                let mut messages = Vec::new();
+                while position > 0 && messages.len() < limit {
+                    let size = position.min(MAX_REMOTE_PAGE).min(limit - messages.len());
+                    let page = remote_page(client, position - size, size).await?;
+                    position -= size;
+                    messages.extend(
+                        page.into_iter()
+                            .rev()
+                            .filter(|m| m.role != SessionMessageRole::Summary),
+                    );
+                }
+                *before = Some(position);
+                messages.reverse();
+                Ok(messages)
+            }
+        }
+    }
+}
+
+async fn remote_page(
+    client: &mut Client,
+    offset: usize,
+    limit: usize,
+) -> anyhow::Result<Vec<SessionMessage>> {
+    let ResponsePayload::SessionConversationList(page) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.request(RequestPayload::SessionConversationList(
+            ConversationListRequest { offset, limit },
+        )),
+    )
+    .await??
+    else {
+        anyhow::bail!("Expected a conversation page");
+    };
+    Ok(page.messages)
+}
+
+// The API pages from the oldest message. Probe an empty offset, then find the
+// first empty offset without transferring the full conversation.
+async fn remote_end(client: &mut Client) -> anyhow::Result<usize> {
+    let (mut low, mut high) = (0usize, 0usize);
+    while !remote_page(client, high, 1).await?.is_empty() {
+        low = high + 1;
+        high = low.checked_mul(2).context("Remote history is too long")?;
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if remote_page(client, mid, 1).await?.is_empty() {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    Ok(low)
+}
 
 #[derive(Default)]
 pub(super) struct HistoryCursor {

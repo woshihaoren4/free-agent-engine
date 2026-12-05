@@ -9,3 +9,4 @@
 | [Agent Prompt 与模型请求](prompt.md) | System 各段来源、历史窗口、工具声明、压缩与工作区 |
 | [飞书网关](lark.md) | 配置、消息和话题映射、控制命令、结果投递与恢复 |
 | [定时器](timer.md) | Cron、工具契约、持久化与触发后的新会话 |
+| [本地 TUI 连接远端 FAE](remote-tui.md) | 连接参数、token 来源、工作区、历史与重连 |

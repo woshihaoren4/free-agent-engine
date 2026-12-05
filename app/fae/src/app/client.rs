@@ -1,19 +1,138 @@
 use crate::{
     protocol::{MAX_FRAME, ServerConfig},
     session_host::LarkPrincipal,
+    token::TokenSource,
 };
 use fae_agent::{ExecutionId, RequestId, SessionId, protocol::*};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message as WsMessage, client::IntoClientRequest},
+    Connector, MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message as WsMessage, client::IntoClientRequest, http::Uri},
 };
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+const SESSION_ROUTE: &str = "/api/0.1.0/session";
+const LARK_ROUTE: &str = "/api/0.1.0/lark/session";
+
+#[derive(Clone)]
+enum Target {
+    Local { home: PathBuf, config: ServerConfig },
+    Remote { origin: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct Connection {
+    target: Target,
+    token: TokenSource,
+    principal: Option<LarkPrincipal>,
+}
+
+impl Connection {
+    fn local(home: &Path, config: &ServerConfig, principal: Option<LarkPrincipal>) -> Self {
+        let token = if principal.is_some() {
+            TokenSource::File(home.join("lark/lark.token"))
+        } else {
+            TokenSource::server_file(home)
+        };
+        Self {
+            target: Target::Local {
+                home: home.into(),
+                config: config.clone(),
+            },
+            token,
+            principal,
+        }
+    }
+
+    pub(crate) fn local_tui(home: &Path, config: &ServerConfig, token: TokenSource) -> Self {
+        Self {
+            token,
+            ..Self::local(home, config, None)
+        }
+    }
+
+    pub(crate) fn remote(server: &str, token: TokenSource) -> anyhow::Result<Self> {
+        let uri = server
+            .parse::<Uri>()
+            .ok()
+            .filter(|uri| matches!(uri.scheme_str(), Some("ws" | "wss")))
+            .filter(|uri| uri.path() == "/" && uri.query().is_none() && !server.contains('#'))
+            .filter(|uri| {
+                uri.authority().is_some_and(|a| {
+                    !a.as_str().contains('@')
+                        && !a.host().is_empty()
+                        && a.port_u16().is_some_and(|p| p > 0)
+                })
+            })
+            .ok_or_else(|| anyhow::anyhow!("--server must be ws://host:port or wss://host:port"))?;
+        let origin = format!(
+            "{}://{}",
+            uri.scheme_str().unwrap(),
+            uri.authority().unwrap()
+        );
+        Ok(Self {
+            target: Target::Remote { origin },
+            token,
+            principal: None,
+        })
+    }
+
+    pub(crate) fn remote_origin(&self) -> Option<&str> {
+        match &self.target {
+            Target::Remote { origin } => Some(origin),
+            Target::Local { .. } => None,
+        }
+    }
+
+    fn session_route(&self) -> &'static str {
+        if self.principal.is_some() {
+            LARK_ROUTE
+        } else {
+            SESSION_ROUTE
+        }
+    }
+
+    fn refresh(&mut self) -> anyhow::Result<()> {
+        if let Target::Local { home, config } = &mut self.target {
+            let current = super::daemon::read_config(home)?;
+            if current.instance_id != config.instance_id {
+                return Err(ResponseError {
+                    code: ResponseCode::NotFound,
+                    message: "resume_expired: service restarted; execution was not rerun".into(),
+                }
+                .into());
+            }
+            *config = current;
+        }
+        Ok(())
+    }
+
+    async fn connect(&self, route: &str) -> anyhow::Result<Socket> {
+        let endpoint = match &self.target {
+            Target::Local { config, .. } => config.endpoint(route),
+            Target::Remote { origin } => format!("{origin}{route}"),
+        };
+        let token = self.token.load().await?;
+        connect_socket(&endpoint, token.as_str(), self.principal.as_ref()).await
+    }
+
+    pub(crate) async fn query(&self, body: RequestPayload) -> anyhow::Result<ResponsePayload> {
+        let mut socket = Transport::new(self.connect(self.session_route()).await?);
+        let request = Message::request(RequestId::new(wd_tools::uuid::v4())?, None, body)?;
+        socket.send(&request).await?;
+        let ServerFrame::Response(response) =
+            tokio::time::timeout(Duration::from_secs(10), socket.receive()).await??
+        else {
+            anyhow::bail!("Expected session query response");
+        };
+        response_data(&request, response)
+    }
+}
 
 #[derive(Debug)]
 pub struct ResponseError {
@@ -110,35 +229,46 @@ impl Drop for Transport {
 }
 
 pub async fn connect(home: &Path, config: &ServerConfig, route: &str) -> anyhow::Result<Socket> {
-    connect_principal(home, config, route, None).await
+    let mut connection = Connection::local(home, config, None);
+    if route == LARK_ROUTE {
+        connection.token = TokenSource::File(home.join("lark/lark.token"));
+    }
+    connection.connect(route).await
 }
-async fn connect_principal(
-    home: &Path,
-    config: &ServerConfig,
-    route: &str,
+async fn connect_socket(
+    endpoint: &str,
+    token: &str,
     principal: Option<&LarkPrincipal>,
 ) -> anyhow::Result<Socket> {
-    let path = home.join(if route == "/api/0.1.0/lark/session" {
-        "lark/lark.token"
-    } else {
-        "server/server.token"
-    });
-    let token = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|error| crate::server::lifecycle::runtime_file_error(&path, error))?;
-    let mut request = config.endpoint(route).into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {}", token.trim()).parse()?);
+    let mut request = endpoint.into_client_request()?;
+    let mut authorization: tokio_tungstenite::tungstenite::http::HeaderValue =
+        format!("Bearer {token}").parse()?;
+    authorization.set_sensitive(true);
+    request.headers_mut().insert("authorization", authorization);
     if let Some(principal) = principal {
         request.headers_mut().insert(
             "x-fae-lark-principal",
             serde_json::to_string(principal)?.parse()?,
         );
     }
+    // Other dependencies may enable a second Rustls provider. Select one for
+    // this connection without changing the process-wide TLS defaults.
+    let connector = if request.uri().scheme_str() == Some("wss") {
+        let config = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+        .with_no_client_auth();
+        Some(Connector::Rustls(Arc::new(config)))
+    } else {
+        None
+    };
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio_tungstenite::connect_async_with_config(
+        tokio_tungstenite::connect_async_tls_with_config(
             request,
             Some(
                 tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -146,6 +276,7 @@ async fn connect_principal(
                     .max_frame_size(Some(MAX_FRAME)),
             ),
             false,
+            connector,
         ),
     )
     .await??;
@@ -173,20 +304,9 @@ pub(crate) async fn query_sessions(
     principal: Option<&LarkPrincipal>,
     body: RequestPayload,
 ) -> anyhow::Result<ResponsePayload> {
-    let route = if principal.is_some() {
-        "/api/0.1.0/lark/session"
-    } else {
-        "/api/0.1.0/session"
-    };
-    let mut socket = Transport::new(connect_principal(home, config, route, principal).await?);
-    let request = Message::request(RequestId::new(wd_tools::uuid::v4())?, None, body)?;
-    socket.send(&request).await?;
-    let ServerFrame::Response(response) =
-        tokio::time::timeout(Duration::from_secs(10), socket.receive()).await??
-    else {
-        anyhow::bail!("Expected session query response");
-    };
-    response_data(&request, response)
+    Connection::local(home, config, principal.cloned())
+        .query(body)
+        .await
 }
 pub async fn hello(home: &Path, config: &ServerConfig) -> anyhow::Result<HelloResult> {
     anyhow::ensure!(
@@ -238,15 +358,14 @@ fn validate_stream(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
 
 pub struct Client {
     socket: Transport,
-    home: PathBuf,
-    config: ServerConfig,
-    principal: Option<LarkPrincipal>,
+    connection: Connection,
     pub info: SessionSummary,
     pub stream: String,
     pub subscription: String,
     seq: u64,
     pending: VecDeque<Message>,
     replay_gap: bool,
+    replay_through: u64,
 }
 impl Client {
     pub async fn open(
@@ -257,38 +376,41 @@ impl Client {
         principal: Option<LarkPrincipal>,
         resume: Option<SubscribeRequest>,
     ) -> anyhow::Result<Self> {
-        Self::open_session(home, config, create, session_id, principal, resume, false).await
+        Self::open_session(
+            Connection::local(home, config, principal),
+            create,
+            session_id,
+            resume,
+            false,
+        )
+        .await
     }
 
     // The dedicated server route opens or creates the literal `default` Agent session.
-    pub(crate) async fn open_tui_default(
-        home: &Path,
-        config: &ServerConfig,
+    pub(crate) async fn open_tui(
+        connection: &Connection,
         create: SessionCreateRequest,
+        session_id: Option<String>,
+        tui_default: bool,
     ) -> anyhow::Result<Self> {
-        Self::open_session(home, config, create, None, None, None, true).await
+        Self::open_session(connection.clone(), create, session_id, None, tui_default).await
     }
 
     async fn open_session(
-        home: &Path,
-        config: &ServerConfig,
+        connection: Connection,
         create: SessionCreateRequest,
         session_id: Option<String>,
-        principal: Option<LarkPrincipal>,
         resume: Option<SubscribeRequest>,
         tui_default: bool,
     ) -> anyhow::Result<Self> {
+        let principal = connection.principal.as_ref();
         let route = if tui_default {
             crate::protocol::TUI_SESSION_ROUTE
-        } else if principal.is_some() {
-            "/api/0.1.0/lark/session"
         } else {
-            "/api/0.1.0/session"
+            connection.session_route()
         };
-        let mut socket =
-            Transport::new(connect_principal(home, config, route, principal.as_ref()).await?);
-        let candidate =
-            session_id.or_else(|| principal.as_ref().map(crate::lark::identity::session_id));
+        let mut socket = Transport::new(connection.connect(route).await?);
+        let candidate = session_id.or_else(|| principal.map(crate::lark::identity::session_id));
         let request = match &candidate {
             Some(id) => Message::request(
                 RequestId::new(wd_tools::uuid::v4())?,
@@ -329,9 +451,9 @@ impl Client {
             ResponsePayload::SessionGet(info) | ResponsePayload::SessionCreate(info) => info,
             _ => anyhow::bail!("Expected session summary"),
         };
-        let selected_local =
+        let selected_session =
             tui_default || (candidate.is_some() && principal.is_none() && resume.is_none());
-        if selected_local {
+        if selected_session {
             anyhow::ensure!(
                 info.session_config.target == create.target,
                 "session_conflict: Existing Session has a different target"
@@ -339,17 +461,16 @@ impl Client {
         }
         let mut client = Self {
             socket,
-            home: home.into(),
-            config: config.clone(),
-            principal,
+            connection,
             info,
             stream: String::new(),
             subscription: String::new(),
             seq: resume.as_ref().and_then(|r| r.after_seq).unwrap_or(0),
             pending: VecDeque::new(),
             replay_gap: false,
+            replay_through: 0,
         };
-        if selected_local && client.active().is_none() {
+        if selected_session && client.active().is_none() {
             if let Some(workspace) = &create.workspace {
                 if workspace != &client.info.session_config.workspace.root {
                     let ResponsePayload::SessionConfigUpdate(updated) = client
@@ -393,8 +514,17 @@ impl Client {
     pub fn active(&self) -> Option<String> {
         self.info.active_execution.as_ref().map(ToString::to_string)
     }
-    fn take_replay_gap(&mut self) -> bool {
+    pub(super) fn take_replay_gap(&mut self) -> bool {
         std::mem::take(&mut self.replay_gap)
+    }
+    pub(super) fn replaying(&self) -> bool {
+        self.seq < self.replay_through
+    }
+    pub(super) async fn ready_for_tui_request(&mut self) -> anyhow::Result<()> {
+        if self.connection.remote_origin().is_some() && self.socket.incoming.is_closed() {
+            self.reattach().await?;
+        }
+        Ok(())
     }
     pub async fn send(&mut self, body: RequestPayload) -> anyhow::Result<String> {
         let id = RequestId::new(wd_tools::uuid::v4())?;
@@ -536,28 +666,20 @@ impl Client {
     }
 
     pub(crate) async fn reattach(&mut self) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), self.resubscribe(None)).await?
+        let after_seq = self.connection.remote_origin().map(|_| self.seq);
+        tokio::time::timeout(Duration::from_secs(10), self.resubscribe(after_seq)).await?
     }
 
     async fn resubscribe(&mut self, after_seq: Option<u64>) -> anyhow::Result<()> {
-        let config = super::daemon::read_config(&self.home)?;
-        if config.instance_id != self.config.instance_id {
-            return Err(ResponseError {
-                code: ResponseCode::NotFound,
-                message: "resume_expired: service restarted; execution was not rerun".into(),
-            }
-            .into());
-        }
-        let route = if self.principal.is_some() {
-            "/api/0.1.0/lark/session"
-        } else {
-            "/api/0.1.0/session"
-        };
+        self.connection.refresh()?;
         self.socket = Transport::new(
-            connect_principal(&self.home, &config, route, self.principal.as_ref()).await?,
+            self.connection
+                .connect(self.connection.session_route())
+                .await?,
         );
         self.pending.clear();
         self.replay_gap = false;
+        self.replay_through = 0;
         let result = self
             .request(RequestPayload::SessionSubscribe(SubscribeRequest {
                 stream_id: after_seq.map(|_| self.stream.clone()),
@@ -584,6 +706,8 @@ impl Client {
         validate_stream(Some(&self.stream), &subscribed.stream_id)?;
         if after_seq.is_none() {
             self.seq = subscribed.snapshot_seq;
+        } else if !self.replay_gap {
+            self.replay_through = subscribed.snapshot_seq;
         }
         self.subscription = subscribed.subscription_id;
         self.info = subscribed.snapshot;
@@ -604,5 +728,33 @@ pub fn outcome_result(outcome: fae_agent::ExecutionOutcome) -> anyhow::Result<se
             anyhow::bail!("{}: {}", error.code, error.message)
         }
         fae_agent::ExecutionOutcome::Cancelled { reason } => anyhow::bail!("Cancelled: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[tokio::test]
+    async fn wss_sends_tls_client_hello_before_websocket_upgrade() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let connection = Connection::remote(
+            &format!("wss://{}", listener.local_addr()?),
+            TokenSource::Fixed(crate::token::Token::parse("test-key".into(), "test token")?),
+        )?;
+        let peer = async {
+            let (mut socket, _) = listener.accept().await?;
+            let mut prefix = [0; 3];
+            socket.read_exact(&mut prefix).await?;
+            Ok::<_, std::io::Error>(prefix)
+        };
+        let (prefix, result) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(peer, connection.connect(SESSION_ROUTE))
+        })
+        .await?;
+        assert_eq!(prefix?, [0x16, 0x03, 0x01]);
+        assert!(result.is_err(), "the test peer does not complete TLS");
+        Ok(())
     }
 }

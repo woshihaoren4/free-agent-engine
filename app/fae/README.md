@@ -53,6 +53,9 @@ installed, so automatic startup happens on the next business command after
 an OS restart. A stopped service's next implicit startup uses the default
 address and port.
 
+To use a fixed service token, set `FAE_SERVER_TOKEN` when starting or restarting
+the service. An unset variable uses a fresh random token.
+
 On Unix, start the service as the owner of the FAE home. A `sudo` launch in
 another user's home is rejected because it would create root-owned private
 credentials. The default port 6666 does not require privileged port access.
@@ -102,6 +105,19 @@ Idle configuration changes, conversation clearing and archiving use standard
 Session operations; archived sessions remain readable. Workspace paths use the
 existing JSON files, and history remains in the existing target/user/session
 partition.
+
+### Connect the TUI to a remote server
+
+```bash
+export FAE_TUI_TOKEN='<shared-token>'
+fae agent --server wss://fae.example.com:8443 --agent-id reviewer
+```
+
+The TUI selects its token in this order: `--token`, `FAE_TUI_TOKEN`, then
+`<FAE_HOME>/server/server.token`. With `--server`, it uses the specified
+endpoint without starting a local service. An explicit `--workspace` is a
+path on the remote host. See [remote TUI connections](../../docs/faeplan/remote-tui.md)
+for listener setup and session behavior.
 
 ## Feishu gateway
 

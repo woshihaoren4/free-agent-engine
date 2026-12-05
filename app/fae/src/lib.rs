@@ -4,4 +4,5 @@ pub mod protocol;
 pub mod server;
 mod session_command;
 pub mod session_host;
+mod token;
 pub mod tui;

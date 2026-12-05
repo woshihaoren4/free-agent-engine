@@ -155,7 +155,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> anyhow::Result<
 }
 
 pub fn publish(home: &Path, config: &ServerConfig, token: &str) -> anyhow::Result<()> {
-    atomic_write(&home.join("server/server.token"), token.as_bytes(), true)?;
+    atomic_write(
+        &home.join(crate::token::SERVER_TOKEN_FILE),
+        token.as_bytes(),
+        true,
+    )?;
     atomic_write(
         &home.join("server.config"),
         &serde_json::to_vec_pretty(config)?,
@@ -172,7 +176,7 @@ pub fn remove_owned(home: &Path, instance: &str) -> anyhow::Result<()> {
 pub fn clear_discovery(home: &Path) -> anyhow::Result<()> {
     for name in [
         "server.config",
-        "server/server.token",
+        crate::token::SERVER_TOKEN_FILE,
         "lark/lark.token",
         // Remove credentials left by versions that used the home root.
         "lark.token",

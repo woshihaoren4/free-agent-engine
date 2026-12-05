@@ -167,6 +167,115 @@ impl Drop for DetachedService {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_tui_uses_host_token_without_local_service_discovery() {
+    const SHARED_KEY: &str = "remote-test@example.invalid";
+    let mut service = Service::start(None).await;
+    let port = service.config.port;
+    service.init("reviewer").await;
+    service.stop().await;
+    let _cleanup = DetachedService(service.home.clone());
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fae"));
+        command.arg("--fae-home").arg(&service.home);
+        command
+    };
+    let output = command()
+        .args(["server", "start", "--port", &port.to_string()])
+        .env("FAE_SERVER_TOKEN", SHARED_KEY)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let config = fae::server::lifecycle::read_config(&service.home).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(service.home.join("server/server.token")).unwrap(),
+        SHARED_KEY
+    );
+    client::hello(&service.home, &config).await.unwrap();
+
+    let profile = service.home.join("client-profile");
+    let origin = format!("ws://127.0.0.1:{port}");
+    let tui = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fae"));
+        command
+            .arg("--fae-home")
+            .arg(&profile)
+            .args(["agent", "--server", &origin, "--agent-id", "reviewer"])
+            .env_remove("FAE_TUI_TOKEN")
+            .stdin(Stdio::null());
+        command
+    };
+    let has_error = |output: std::process::Output, expected: &str| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+    };
+    // Reaching the terminal check means the remote session opened successfully.
+    let terminal = "interactive mode requires a terminal";
+    has_error(
+        tui()
+            .env("FAE_TUI_TOKEN", "incorrect")
+            .args(["--token", SHARED_KEY])
+            .output()
+            .unwrap(),
+        terminal,
+    );
+    assert!(!profile.exists());
+    std::fs::create_dir_all(profile.join("server")).unwrap();
+    std::fs::write(
+        profile.join("server/server.token"),
+        format!("{SHARED_KEY}\n"),
+    )
+    .unwrap();
+    has_error(
+        tui().env("FAE_TUI_TOKEN", "incorrect").output().unwrap(),
+        "401",
+    );
+    has_error(tui().output().unwrap(), terminal);
+    assert!(!profile.join("server.config").exists());
+    assert!(!profile.join("server/server.lock").exists());
+    let stored = fae_engine::SessionRuntime::with_host_dir(&service.home)
+        .session_config_path("reviewer", "master", "default")
+        .unwrap();
+    assert!(
+        stored.is_file(),
+        "only the remote server should create the session"
+    );
+
+    let output = command()
+        .arg("restart")
+        .env("FAE_SERVER_TOKEN", "rotated-key")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    has_error(tui().output().unwrap(), "401");
+    has_error(
+        tui().env("FAE_TUI_TOKEN", "rotated-key").output().unwrap(),
+        terminal,
+    );
+    assert!(fae::app::daemon::stop(&service.home).await.unwrap());
+    let output = command()
+        .args(["server", "start", "--port", &port.to_string()])
+        .env("FAE_SERVER_TOKEN", "")
+        .output()
+        .unwrap();
+    has_error(
+        output,
+        "FAE_SERVER_TOKEN must contain a nonempty token of visible ASCII characters",
+    );
+    assert!(!service.home.join("server.config").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn client_resume_validates_target_and_commits_idle_workspace() {
     use fae_agent::{PlanTarget, protocol::*};
     let mut service = Service::start(None).await;
