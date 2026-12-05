@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 struct Owner {
     receipt: String,
     _permit: OwnedSemaphorePermit,
-    incomplete: bool,
+    terminal_only: bool,
 }
 #[derive(Default)]
 pub struct LiveSession {
@@ -47,7 +47,9 @@ impl Gateway {
         }
         let gateway = self.clone();
         self.spawn(async move {
-            if let Err(error) = gateway.process(&id).await {
+            if let Err(error) = gateway.process(&id).await
+                && !*gateway.stopping.borrow()
+            {
                 gateway.fail(&id, &format!("{error:#}"));
             }
         });
@@ -284,7 +286,7 @@ impl Gateway {
                             stream_id: Some(record.stream_id.clone().ok_or_else(|| {
                                 anyhow::anyhow!("接受状态不确定；本次不会自动重跑")
                             })?),
-                            after_seq: Some(record.seq),
+                            after_seq: None,
                         })
                     } else {
                         None
@@ -418,7 +420,8 @@ impl Gateway {
         } else {
             busy || command.starts_with("/steer ")
         };
-        let round = if recovering {
+        let mut terminal_only = recovering;
+        let (round, outcome) = if recovering {
             accepted_execution(client, id).await?
         } else {
             let text = if let Some(text) = command.strip_prefix("/steer ") {
@@ -481,20 +484,22 @@ impl Gateway {
             .await
             {
                 Ok(Ok(ResponsePayload::SessionExecutionStart(accepted))) => {
-                    accepted.execution_id.to_string()
+                    (accepted.execution_id.to_string(), None)
                 }
                 Ok(Ok(ResponsePayload::SessionExecutionSteer(accepted))) => {
-                    accepted.execution_id.to_string()
+                    (accepted.execution_id.to_string(), None)
                 }
                 _ => {
                     // Query only; no automatic resubmission after an ambiguous transport failure.
-                    if client.reconnect().await.is_err() {
+                    if client.reattach().await.is_err() {
                         self.store
                             .update(id, |r| r.state = State::AcceptanceUnknown)?;
                         anyhow::bail!("输入未确认；本次不会自动重跑");
                     }
-                    match accepted_execution(client, id).await {
-                        Ok(round) => round,
+                    terminal_only = true;
+                    self.resume_owners(&mut live).await?;
+                    match accepted_execution(live.client.as_mut().unwrap(), id).await {
+                        Ok(accepted) => accepted,
                         Err(error) => {
                             self.store
                                 .update(id, |r| r.state = State::AcceptanceUnknown)?;
@@ -507,6 +512,13 @@ impl Gateway {
         if steer {
             return self.supplement(id, &round, &live, recovering);
         }
+        self.store.update(id, |r| {
+            r.round_id = Some(round.clone());
+            r.state = State::Running;
+        })?;
+        if let Some(outcome) = outcome {
+            return self.save_terminal(id, &round, outcome);
+        }
         // A recovered steering receipt needs no execution slot. Reserve a slot
         // only after acceptance identifies a round whose output we must monitor.
         let permit = match permit {
@@ -518,16 +530,12 @@ impl Gateway {
                 .map_err(|_| anyhow::anyhow!("执行数已达上限，无法恢复本次输出"))?,
             None => anyhow::bail!("会话刚刚结束；请重新发送，本次不会排队"),
         };
-        self.store.update(id, |r| {
-            r.round_id = Some(round.clone());
-            r.state = State::Running;
-        })?;
         live.owners.insert(
             round,
             Owner {
                 receipt: id.into(),
                 _permit: permit,
-                incomplete: false,
+                terminal_only,
             },
         );
         // Thread creation already shows Typing; react only to inputs received inside a thread.
@@ -544,15 +552,7 @@ impl Gateway {
             tick.tick().await;
             let mut live = shared.lock().await;
             if *self.stopping.borrow() {
-                let rounds: Vec<_> = live.owners.keys().cloned().collect();
-                for round in rounds {
-                    if let Some(client) = &mut live.client {
-                        let _ = client.stop_round(Some(round)).await;
-                    }
-                }
-                for (_, owner) in live.owners.drain() {
-                    self.fail(&owner.receipt, "网关停止，本次执行已取消");
-                }
+                live.owners.clear();
                 live.client = None;
                 live.monitoring = false;
                 return;
@@ -583,12 +583,13 @@ impl Gateway {
                 Err(_) => continue,
                 Ok(Ok(message)) => message,
                 Ok(Err(error)) => {
-                    if tokio::time::timeout(Duration::from_secs(10), client.reconnect())
-                        .await
-                        .is_ok_and(|result| result.is_ok())
-                    {
-                        if client.take_replay_gap() {
-                            self.recover_gap(&mut live).await;
+                    let reattached = client.reattach().await;
+                    if *self.stopping.borrow() {
+                        continue;
+                    }
+                    if reattached.is_ok() {
+                        if let Err(error) = self.resume_owners(&mut live).await {
+                            eprintln!("Lark execution recovery: {error:#}");
                         }
                         continue;
                     }
@@ -601,6 +602,9 @@ impl Gateway {
                 }
             };
             if let Err(error) = self.ingest(&mut live, &message) {
+                if *self.stopping.borrow() {
+                    continue;
+                }
                 for (_, owner) in live.owners.drain() {
                     self.fail(&owner.receipt, &format!("无法保存执行输出：{error}"));
                 }
@@ -619,73 +623,59 @@ impl Gateway {
             _ => return Ok(()),
         };
         if let Some(owner) = live.owners.get(round) {
+            let finished = matches!(
+                message.payload,
+                MessagePayload::Event(EventPayload::ExecutionFinished(_))
+            );
+            if owner.terminal_only && !finished {
+                return Ok(());
+            }
             self.store.update(&owner.receipt, |r| {
-                if owner.incomplete {
-                    if let MessagePayload::Event(EventPayload::ExecutionFinished(finished)) =
-                        &message.payload
-                    {
-                        output::recover_terminal(r, round, finished.outcome.clone());
-                    }
-                } else {
-                    output::ingest(r, message);
-                }
+                output::ingest(r, message);
                 if let Some(text) = &r.notice {
                     r.notice = Some(self.sdk.sanitize(text));
                 }
             })?;
-            if matches!(
-                message.payload,
-                MessagePayload::Event(EventPayload::ExecutionFinished(_))
-            ) {
+            if finished {
                 live.owners.remove(round);
             }
         }
         Ok(())
     }
-    async fn recover_gap(&self, live: &mut LiveSession) {
-        let receipts: Vec<_> = live
-            .owners
-            .iter()
-            .map(|(round, owner)| (round.clone(), owner.receipt.clone()))
-            .collect();
-        for (round, receipt) in receipts {
-            live.owners.get_mut(&round).unwrap().incomplete = true;
-            let _ = self.store.update(&receipt, |r| {
-                r.last_error = Some("Service replay gap; output incomplete".into());
-                for card in &mut r.responses {
-                    card.ended = true;
-                }
-            });
-            if let Ok(ResponsePayload::SessionExecutionGet(ExecutionGetResult {
-                acceptance:
-                    Some(AcceptanceFact {
-                        outcome: Some(outcome),
-                        ..
-                    }),
-                ..
-            })) = request(
-                live.client.as_mut().unwrap(),
-                RequestPayload::SessionExecutionGet(ExecutionGetRequest {
-                    execution_id: None,
-                    input_request_id: RequestId::new(receipt.clone()).ok(),
-                }),
-            )
-            .await
-            {
-                if self
-                    .store
-                    .update(&receipt, |r| {
-                        output::recover_terminal(r, &round, outcome);
-                        if let Some(text) = &r.notice {
-                            r.notice = Some(self.sdk.sanitize(text));
-                        }
-                    })
-                    .is_ok()
-                {
-                    live.owners.remove(&round);
-                }
+    async fn resume_owners(&self, live: &mut LiveSession) -> anyhow::Result<()> {
+        let client = live.client.as_mut().unwrap();
+        let active = client.active();
+        let mut finished = Vec::new();
+        for (round, owner) in &mut live.owners {
+            owner.terminal_only = true;
+            if active.as_ref() != Some(round) {
+                finished.push((round.clone(), owner.receipt.clone()));
             }
         }
+        for (round, receipt) in finished {
+            let (accepted, outcome) = accepted_execution(client, &receipt).await?;
+            anyhow::ensure!(accepted == round, "恢复的执行 ID 不匹配");
+            if let Some(outcome) = outcome {
+                self.save_terminal(&receipt, &round, outcome)?;
+                live.owners.remove(&round);
+            }
+        }
+        Ok(())
+    }
+
+    fn save_terminal(
+        &self,
+        receipt: &str,
+        round: &str,
+        outcome: fae_agent::ExecutionOutcome,
+    ) -> anyhow::Result<()> {
+        self.store.update(receipt, |r| {
+            output::recover_terminal(r, round, outcome);
+            if let Some(text) = &r.notice {
+                r.notice = Some(self.sdk.sanitize(text));
+            }
+        })?;
+        Ok(())
     }
 }
 async fn request(client: &mut Client, message: RequestPayload) -> anyhow::Result<ResponsePayload> {
@@ -693,7 +683,10 @@ async fn request(client: &mut Client, message: RequestPayload) -> anyhow::Result
         .await
         .map_err(|_| anyhow::anyhow!("接受状态不确定：服务请求超时"))?
 }
-async fn accepted_execution(client: &mut Client, id: &str) -> anyhow::Result<String> {
+async fn accepted_execution(
+    client: &mut Client,
+    id: &str,
+) -> anyhow::Result<(String, Option<fae_agent::ExecutionOutcome>)> {
     let ResponsePayload::SessionExecutionGet(result) = request(
         client,
         RequestPayload::SessionExecutionGet(ExecutionGetRequest {
@@ -712,10 +705,12 @@ async fn accepted_execution(client: &mut Client, id: &str) -> anyhow::Result<Str
         fact.certainty == AcceptanceCertainty::Known,
         "输入未确认；本次不会自动重跑"
     );
-    Ok(fact
-        .execution_id
-        .ok_or_else(|| anyhow::anyhow!("缺少执行 ID"))?
-        .to_string())
+    Ok((
+        fact.execution_id
+            .ok_or_else(|| anyhow::anyhow!("缺少执行 ID"))?
+            .to_string(),
+        fact.outcome,
+    ))
 }
 
 #[cfg(test)]
@@ -794,6 +789,83 @@ mod tests {
             .unwrap();
         gateway.fail(&id, "again");
         assert_eq!(gateway.store.get(&id).responses.len(), 1);
+        std::fs::remove_dir_all(&gateway.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_running_receipt_and_recovered_owner_uses_terminal_result() {
+        let mut gateway = feedback_gateway("http://127.0.0.1:1".into());
+        let (shutdown, stopping) = watch::channel(false);
+        Arc::get_mut(&mut gateway).unwrap().stopping = stopping;
+        let mut record = feedback_record("om_recover");
+        let round = fae_agent::ExecutionId::new("running").unwrap();
+        record.round_id = Some(round.to_string());
+        record.state = State::Running;
+        let id = record.id.clone();
+        gateway.store.insert(record).unwrap();
+        let owner = |terminal_only| Owner {
+            receipt: id.clone(),
+            _permit: gateway.slots.clone().try_acquire_owned().unwrap(),
+            terminal_only,
+        };
+        let shared = Arc::new(Mutex::new(LiveSession {
+            owners: HashMap::from([(round.to_string(), owner(false))]),
+            monitoring: true,
+            ..Default::default()
+        }));
+        shutdown.send(true).unwrap();
+        gateway.clone().monitor(shared.clone()).await;
+        let mut live = shared.lock().await;
+        assert!(live.owners.is_empty());
+        let saved = gateway.store.get(&id);
+        assert!(saved.state == State::Running);
+        assert!(saved.outcome.is_none());
+
+        live.owners.insert(round.to_string(), owner(true));
+        let event = |seq, payload| {
+            Message::event(
+                fae_agent::SessionId::new("omt_feedback").unwrap(),
+                "stream".into(),
+                seq,
+                None,
+                payload,
+            )
+            .unwrap()
+        };
+        gateway
+            .ingest(
+                &mut live,
+                &event(
+                    1,
+                    EventPayload::OutputDelta(OutputDelta {
+                        execution_id: round.clone(),
+                        invocation_id: fae_agent::InvocationId::new("model").unwrap(),
+                        output_id: "output".into(),
+                        source: OutputSource::Model,
+                        content: crate::app::client::text_content("intermediate"),
+                    }),
+                ),
+            )
+            .unwrap();
+        assert!(gateway.store.get(&id).responses.is_empty());
+        gateway
+            .ingest(
+                &mut live,
+                &event(
+                    2,
+                    EventPayload::ExecutionFinished(ExecutionFinished {
+                        execution_id: round,
+                        outcome: fae_agent::ExecutionOutcome::Succeeded {
+                            result: crate::app::client::text_content("final answer"),
+                        },
+                    }),
+                ),
+            )
+            .unwrap();
+        let saved = gateway.store.get(&id);
+        assert!(saved.state == State::Delivering);
+        assert_eq!(saved.responses[0].text, "final answer");
+        assert!(live.owners.is_empty());
         std::fs::remove_dir_all(&gateway.home).unwrap();
     }
 

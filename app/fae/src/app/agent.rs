@@ -1,7 +1,7 @@
 use super::{
     agent_history::{DEFAULT_LIMIT, HistoryCursor},
     args::{AgentArgs, ColorChoice},
-    client::{Client, outcome_result, text_content},
+    client::{Client, ResponseError, outcome_result, text_content},
     paths,
 };
 use crate::{
@@ -278,16 +278,20 @@ pub async fn run_round(
     agent: Option<(&Path, &ServerConfig, &str)>,
 ) -> anyhow::Result<bool> {
     let can_steer = agent.is_some();
-    let mut exiting = false;
+    let Some(execution) = client.active() else {
+        return Ok(true);
+    };
     let mut stopping = false;
     loop {
         tokio::select! {
-            action = ui.running_action(can_steer), if !exiting && !stopping => match action? {
-                UiAction::Exit => { let _ = client.close().await; return Ok(false); }
-                UiAction::Cancel => { exiting = true; let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
+            action = ui.running_action(can_steer) => match action? {
+                UiAction::Exit => return Ok(false),
                 UiAction::Stop => {
                     let active = client.active();
-                    match client.stop_round(active).await { Ok(_) => stopping = true, Err(error) => ui.push_error(format!("{error:#}")) }
+                    match client.stop_round(active).await {
+                        Ok(accepted) => stopping |= accepted,
+                        Err(error) => ui.push_error(format!("{error:#}")),
+                    }
                 }
                 UiAction::SessionQuery(text) => {
                     if let Some(((home, config, id), query)) = agent.zip(session_command::parse(&text)) {
@@ -302,22 +306,47 @@ pub async fn run_round(
                     }
                 }
             },
-            event = client.next() => match event?.payload {
-                MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
-                    ui.apply_output_delta(&delta)?;
-                }
-                MessagePayload::Event(EventPayload::InvocationChanged(changed)) => {
-                    ui.apply_invocation_changed(&changed);
-                }
-                MessagePayload::Event(EventPayload::ExecutionFinished(finished)) => {
-                    ui.finish_execution();
-                    if stopping && matches!(finished.outcome, fae_agent::ExecutionOutcome::Cancelled { .. }) { ui.push_notice("Stopped"); return Ok(true); }
-                    match outcome_result(finished.outcome) {
-                        Ok(result) if !can_steer => ui.workflow_result(&result), Ok(_) => {}, Err(error) => ui.push_error(format!("{error:#}")),
+            event = client.next_connected() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(_) => {
+                        match client.reattach().await {
+                            Ok(()) if client.active().as_deref() == Some(execution.as_str()) => continue,
+                            Ok(()) => {}
+                            Err(error) if error.downcast_ref::<ResponseError>()
+                                .is_some_and(|error| error.code == ResponseCode::NotFound) => {
+                                    ui.finish_execution();
+                                    return Ok(false);
+                                }
+                            Err(error) => return Err(error),
+                        }
+                        ui.finish_execution();
+                        return Ok(true);
                     }
-                    return Ok(!exiting);
+                };
+                match event.payload {
+                    MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
+                        ui.apply_output_delta(&delta)?;
+                    }
+                    MessagePayload::Event(EventPayload::InvocationChanged(changed)) => {
+                        ui.apply_invocation_changed(&changed);
+                    }
+                    MessagePayload::Event(EventPayload::ExecutionFinished(finished))
+                        if finished.execution_id.as_str() == execution => {
+                        ui.finish_execution();
+                        if stopping && matches!(finished.outcome, fae_agent::ExecutionOutcome::Cancelled { .. }) {
+                            ui.push_notice("Stopped");
+                            return Ok(true);
+                        }
+                        match outcome_result(finished.outcome) {
+                            Ok(result) if !can_steer => ui.workflow_result(&result),
+                            Ok(_) => {}
+                            Err(error) => ui.push_error(format!("{error:#}")),
+                        }
+                        return Ok(true);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }

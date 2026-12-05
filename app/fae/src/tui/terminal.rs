@@ -80,7 +80,7 @@ pub enum PromptAction {
 #[derive(Debug, PartialEq, Eq)]
 enum RunningAction {
     None,
-    Interrupt,
+    Exit,
     Stop,
     Steer(String),
     SessionQuery(String),
@@ -88,7 +88,6 @@ enum RunningAction {
 }
 
 pub enum UiAction {
-    Cancel,
     Stop,
     Steer(String),
     SessionQuery(String),
@@ -521,11 +520,7 @@ impl TerminalUi {
                             }
                             match self.handle_running_key(key, can_steer) {
                                 RunningAction::None => {}
-                                RunningAction::Interrupt => {
-                                    self.push_system("Interrupted");
-                                    self.draw()?;
-                                    return Ok(UiAction::Cancel);
-                                }
+                                RunningAction::Exit => return Ok(UiAction::Exit),
                                 RunningAction::Stop => return Ok(UiAction::Stop),
                                 RunningAction::Steer(content) => {
                                     return Ok(UiAction::Steer(content));
@@ -541,7 +536,7 @@ impl TerminalUi {
                             }
                         }
                         TerminalEvent::Paste(content)
-                            if !self.copy_mode && can_steer =>
+                            if !self.copy_mode =>
                         {
                             self.composer.insert(&content);
                         }
@@ -959,9 +954,9 @@ impl TerminalUi {
 
     fn handle_running_key(&mut self, key: KeyEvent, can_steer: bool) -> RunningAction {
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => RunningAction::Interrupt,
+            (KeyCode::Esc, _) => RunningAction::Exit,
             (KeyCode::Char('c'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-                RunningAction::Interrupt
+                RunningAction::Exit
             }
             (KeyCode::PageUp, _) => {
                 self.scroll_up(PAGE_SCROLL_LINES);
@@ -971,7 +966,6 @@ impl TerminalUi {
                 self.scroll_down(PAGE_SCROLL_LINES);
                 RunningAction::None
             }
-            _ if !can_steer => RunningAction::None,
             (KeyCode::Char('j'), modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
                 self.composer.insert("\n");
                 RunningAction::None
@@ -982,10 +976,14 @@ impl TerminalUi {
                 self.composer.insert("\n");
                 RunningAction::None
             }
-            (KeyCode::Enter, _) => self
-                .composer
-                .take()
-                .map_or(RunningAction::None, |input| parse_running_command(&input)),
+            (KeyCode::Enter, _) => self.composer.take().map_or(RunningAction::None, |input| {
+                let action = parse_running_command(&input);
+                if can_steer || action == RunningAction::Stop {
+                    action
+                } else {
+                    RunningAction::None
+                }
+            }),
             (KeyCode::Char(character), modifiers)
                 if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
@@ -1402,10 +1400,10 @@ fn draw_composer(
                     )
                 })
             } else {
-                Some(format!(
-                    "{} Running... Esc to interrupt",
-                    SPINNER[view.spinner % SPINNER.len()]
-                ))
+                view.composer
+                    .text
+                    .is_empty()
+                    .then(|| format!("{} Running... /stop", SPINNER[view.spinner % SPINNER.len()]))
             },
         ),
         RunState::Completed => (
@@ -1456,10 +1454,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
         " COPY MODE  Drag to select  Use terminal copy shortcut  F2/Esc resume "
     } else {
         match view.state {
-            RunState::Running if view.mode == Mode::Agent => {
-                " Enter steer  Esc interrupt  F2 copy  Wheel/PgUp/PgDn scroll "
-            }
-            RunState::Running => " Esc interrupt  F2 copy  Wheel/PgUp/PgDn scroll ",
+            RunState::Running => " Enter send  Esc leave  F2 copy  Wheel/PgUp/PgDn scroll ",
             RunState::Completed => " Enter close  F2 copy  Wheel/PgUp/PgDn scroll ",
             _ => {
                 " Enter send  Shift+Enter newline  Ctrl+O attach  F2 copy  PgUp/PgDn scroll  Ctrl+C quit "

@@ -335,7 +335,15 @@ impl Actor {
         }
     }
     fn event(&mut self, payload: EventPayload, request_id: Option<RequestId>) {
+        let streaming = matches!(
+            payload,
+            EventPayload::OutputDelta(_) | EventPayload::InvocationChanged(_)
+        );
         let seq = self.replay.next_seq();
+        if streaming && self.subscribers.is_empty() {
+            self.replay.discard();
+            return;
+        }
         let event = Message::event(
             self.handle().key().session_id,
             self.stream.clone(),
@@ -344,7 +352,6 @@ impl Actor {
             payload,
         )
         .unwrap();
-        self.replay.push(event.clone());
         let failed: Vec<_> = self
             .subscribers
             .iter()
@@ -357,6 +364,11 @@ impl Actor {
                     self.registry.detach(&self.key, &self.stream, &out.id);
                 }
             }
+        }
+        if streaming && self.subscribers.is_empty() {
+            self.replay.discard();
+        } else {
+            self.replay.push(event);
         }
     }
     async fn cancel(&mut self, reason: &str) -> Result<(), ProtocolError> {

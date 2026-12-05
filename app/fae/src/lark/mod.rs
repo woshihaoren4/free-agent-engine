@@ -198,10 +198,8 @@ pub async fn run(home: PathBuf) -> anyhow::Result<()> {
     };
     for record in store.pending() {
         if record.outcome.is_none() {
-            gateway.fail(&record.id, "网关停止，本次执行已取消");
+            continue;
         }
-    }
-    for record in store.pending() {
         let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
         if tokio::time::Instant::now() >= deadline {
             break;

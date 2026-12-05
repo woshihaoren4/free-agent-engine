@@ -66,7 +66,10 @@ pub async fn stream(client: &mut Client, workflow: bool) -> anyhow::Result<()> {
     let mut output = AgentOutputStream::default();
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => { let active = client.active(); client.stop_round(active).await?; }
+            _ = tokio::signal::ctrl_c() => {
+                output.finish(&mut io::stdout().lock())?;
+                return Ok(());
+            }
             event = client.next() => match event?.payload {
                 MessagePayload::Event(EventPayload::OutputDelta(delta)) => output.write_delta(&mut io::stdout().lock(), &delta, workflow)?,
                 MessagePayload::Event(EventPayload::ExecutionFinished(finished)) => {

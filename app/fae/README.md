@@ -74,13 +74,14 @@ workspace overrides the saved session workspace. Omitting the protocol `workspac
 field reuses that saved directory, including after a service restart. New sessions
 without a saved directory fall back to the service's current directory.
 The TUI always supplies a directory: the current directory by default, or the
-value of `--workspace`. Changes apply to subsequent rounds; a running round
-retains its original workspace. Conversation history stays with the session.
+value of `--workspace`. Reopening an active session leaves its workspace
+unchanged. Conversation history stays with the session.
 Session configuration and the latest state snapshot are saved in `session/<agent>/<user>/<session>.json`,
 alongside the corresponding `<session>.jsonl` conversation history.
 An active session can be observed by multiple clients. Clients can resume
 within the same service instance using ordered event replay (up to 4096
-events or 16 MiB). A replay gap is reported explicitly. A service restart
+events or 16 MiB). Streaming events emitted without subscribers are discarded
+and cause a replay gap. A service restart
 does not rerun interrupted work, and unacknowledged writes are never
 automatically repeated. The service allows 32 retained sessions and 8 active
 rounds; disconnected idle sessions expire after 30 minutes.
@@ -238,12 +239,12 @@ their dependencies are resolved at runtime. This is not a filesystem sandbox.
 Completed receipts are kept for seven days by default. The server persists
 external request acceptance separately under `<home>/requests`; these records
 are retained conservatively to prevent accidental repeated execution.
-Reconnect uses the original service instance, stream and sequence.
-Resuming an active Execution keeps its fixed definitions. The next Execution
-reloads them and can fail if a source has disappeared. Available replay is consumed
-through the Execution's finished event before the outcome is recorded.
+Reconnect uses the original service instance and stream, starting at the current
+sequence. Recovered executions ignore intermediate output. The gateway waits for
+the finished event or reads the recorded outcome if the execution already ended.
+An active execution keeps its fixed definitions; the next execution reloads them.
 An uncertain submission or a restarted service is reported without blindly
-rerunning tools. Replay gaps use the final result to replace the buffered answer.
+rerunning tools.
 There is no transaction guarantee for external tool side effects.
 Shutdown confirms the router and outbox have exited before final delivery.
 Its delivery budget is shared across all records within a 25-second shutdown
@@ -544,7 +545,11 @@ TUI and Feishu both store session configuration in
 The TUI restores the 10 most recent messages when opening a session.
 Use `/session history` to load 10 older messages, or `/session history 100` to load 100.
 `/stop` cancels the active round and returns to the prompt without leaving the session;
-it is ignored when idle.
+it is ignored when idle. Closing the TUI or stopping the Feishu gateway leaves the
+round running on the server. Streaming output with no subscribers is discarded.
+When the TUI reopens the same session, it receives new output if the round is still
+running. The Feishu gateway resubscribes after restart and delivers only the final
+result for recovered rounds.
 Cleaning removes this session's history and the agent/user's shared todos;
 it is rejected while any related session has an active round.
 
@@ -556,9 +561,8 @@ Keyboard controls:
 - `Up` / `Down`: browse input history
 - `PageUp` / `PageDown`: scroll the transcript
 - `F2`: enter copy mode; drag to select output, then press `F2` or `Esc` to resume
-- `Esc`: interrupt the active run
-- `Ctrl+C`: exit while idle; cancel the current round, wait for cleanup and
-  exit the client while running
+- `Esc`: leave the TUI during an active round
+- `Ctrl+C`: exit the TUI; an active round continues on the server
 
 On Linux, the in-app file browser uses `Up`/`Down` to navigate, `Enter` to
 open a directory, `Space` to select images, `Backspace` to move to the parent

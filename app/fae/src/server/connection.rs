@@ -57,6 +57,9 @@ impl Outbound {
         envelope: fae_agent::protocol::ServerFrame,
         written: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> bool {
+        if *self.close.borrow() {
+            return false;
+        }
         let Ok(text) = serde_json::to_string(&envelope) else {
             return false;
         };

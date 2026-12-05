@@ -579,41 +579,121 @@ async fn workflow_create_subscribe_and_get_never_launch_execution() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unsubscribe_keeps_execution_running_and_replays_public_events() {
-    let mut service = Service::start(None).await;
-    service.write_workflow(
-        "replay",
-        "import time\ntime.sleep(0.3)\nopen('replayed', 'w').write('once')\nresult = 42",
-    );
-    let mut original = workflow(&service, "replay").await;
+async fn disconnect_keeps_execution_running_and_fresh_subscription_receives_live_output() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, mut requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let mut original = agent(&service).await;
     let sid = original.sid().to_string();
     let stream = original.stream.clone();
-    let execution = start_workflow(&mut original).await;
-    original.close().await.unwrap();
+    let execution = start_agent(&mut original, "reconnect while running").await;
     drop(original);
-    let mut resumed = Client::open(
-        &service.home,
-        &service.config,
-        create(
-            &service,
-            PlanTarget::Workflow {
-                workflow_id: "replay".into(),
-            },
-        ),
-        Some(sid),
-        None,
-        Some(SubscribeRequest {
-            stream_id: Some(stream),
-            after_seq: Some(0),
-        }),
-    )
+    let open = |after_seq| {
+        Client::open(
+            &service.home,
+            &service.config,
+            create(
+                &service,
+                PlanTarget::Agent {
+                    agent_id: "fae".into(),
+                },
+            ),
+            Some(sid.clone()),
+            None,
+            Some(SubscribeRequest {
+                stream_id: Some(stream.clone()),
+                after_seq,
+            }),
+        )
+    };
+    let mut resumed = open(None).await.unwrap();
+    assert_eq!(resumed.info.active_execution.as_ref(), Some(&execution));
+    let mut model_request = async || {
+        tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        model_request().await.as_deref(),
+        Some("reconnect while running")
+    );
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match resumed.next().await.unwrap().payload {
+                MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
+                    assert_eq!(delta.execution_id, execution);
+                    break;
+                }
+                MessagePayload::Event(EventPayload::ExecutionFinished(_)) => {
+                    panic!("expected live output before completion");
+                }
+                _ => {}
+            }
+        }
+    })
     .await
     .unwrap();
+    assert_eq!(finish(&mut resumed).await.0, execution);
+
+    let offline = start_agent(&mut resumed, "finish while offline").await;
+    assert_eq!(
+        model_request().await.as_deref(),
+        Some("finish while offline")
+    );
+    resumed.close().await.unwrap();
+    drop(resumed);
+    gate.add_permits(1);
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let request = ProtocolMessage::request(
+                RequestId::new(wd_tools::uuid::v4()).unwrap(),
+                Some(SessionId::new(sid.clone()).unwrap()),
+                RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+                    execution_id: Some(offline.clone()),
+                    input_request_id: None,
+                }),
+            )
+            .unwrap();
+            let Some(ResponsePayload::SessionExecutionGet(status)) =
+                exchange(&mut socket, &request)
+                    .await
+                    .decode_for(&request)
+                    .unwrap()
+            else {
+                panic!("expected execution status");
+            };
+            match status.execution.unwrap().outcome {
+                Some(ExecutionOutcome::Succeeded { .. }) => break,
+                Some(other) => panic!("unexpected outcome: {other:?}"),
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let replay_err = open(Some(0)).await.err().unwrap();
+    assert!(replay_err.to_string().contains("resume_gap"));
+    let mut finished = open(None).await.unwrap();
+    assert!(finished.active().is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), finished.next())
+            .await
+            .is_err()
+    );
+    let stopped = start_agent(&mut finished, "explicitly stop after reconnect").await;
+    drop(finished);
+    let mut resumed = open(None).await.unwrap();
+    assert!(resumed.stop_round(Some(stopped.to_string())).await.unwrap());
     let (id, outcome) = finish(&mut resumed).await;
-    assert_eq!(id, execution);
-    assert!(matches!(outcome, ExecutionOutcome::Succeeded { .. }));
-    assert!(service.home.join("replayed").exists());
+    assert_eq!(id, stopped);
+    assert!(matches!(outcome, ExecutionOutcome::Cancelled { .. }));
     service.stop().await;
+    model_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1193,6 +1273,22 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
     assert_eq!(requests.recv().await.as_deref(), Some("hello"));
     finish(&mut alice).await;
     assert_eq!(alice.info.session_config.name, "hello");
+    let stream = alice.stream.clone();
+    drop(alice);
+    let mut alice = Client::open(
+        &service.home,
+        &service.config,
+        create.clone(),
+        Some("omt_public".into()),
+        Some(principal.clone()),
+        Some(SubscribeRequest {
+            stream_id: Some(stream),
+            after_seq: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(alice.active().is_none());
     let ResponsePayload::SessionExecutionGet(result) = alice
         .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
             execution_id: None,

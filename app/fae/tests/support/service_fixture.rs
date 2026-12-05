@@ -187,6 +187,12 @@ impl Drop for Service {
 }
 
 async fn model() -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>) {
+    model_with_gate(None).await
+}
+
+async fn model_with_gate(
+    gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel(32);
@@ -198,6 +204,7 @@ async fn model() -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>
                 accepted = listener.accept() => {
                     let (mut socket, _) = accepted.unwrap();
                     let tx = tx.clone();
+                    let gate = gate.clone();
                     requests.spawn(async move {
                         let mut bytes = Vec::new();
                         let body = loop {
@@ -228,6 +235,9 @@ async fn model() -> (String, mpsc::Receiver<String>, tokio::task::JoinHandle<()>
                         let text = messages.iter().rev()
                             .find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
                         tx.send(text.clone()).await.unwrap();
+                        if let Some(gate) = gate {
+                            gate.acquire().await.unwrap().forget();
+                        }
                         if matches!(text.as_str(), "stream then wait" | "stream before save") {
                             let (data, end) = responses_events(&json!({"content":"mock answer"}));
                             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{data}\r\n", data.len());

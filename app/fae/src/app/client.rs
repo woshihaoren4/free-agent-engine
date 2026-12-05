@@ -224,6 +224,18 @@ fn response_data(request: &Message, response: ResponseMessage) -> anyhow::Result
         .decode_for(request)?
         .ok_or_else(|| anyhow::anyhow!("Missing response data"))
 }
+
+fn validate_stream(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
+    if expected.is_some_and(|stream| stream != actual) {
+        return Err(ResponseError {
+            code: ResponseCode::NotFound,
+            message: "resume_expired: stream no longer exists; execution was not rerun".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub struct Client {
     socket: Transport,
     home: PathBuf,
@@ -337,7 +349,7 @@ impl Client {
             pending: VecDeque::new(),
             replay_gap: false,
         };
-        if selected_local {
+        if selected_local && client.active().is_none() {
             if let Some(workspace) = &create.workspace {
                 if workspace != &client.info.session_config.workspace.root {
                     let ResponsePayload::SessionConfigUpdate(updated) = client
@@ -353,17 +365,24 @@ impl Client {
                 }
             }
         }
-        let resumed = resume.is_some();
+        let mut cursor = resume.unwrap_or_default();
+        let cursor_is_live = cursor.after_seq.is_none();
+        let expected_stream = cursor.stream_id.clone();
+        // The wire cursor accepts both fields together, or neither for live output.
+        if cursor_is_live {
+            cursor.stream_id = None;
+        }
         let ResponsePayload::SessionSubscribe(subscribed) = client
-            .request(RequestPayload::SessionSubscribe(resume.unwrap_or_default()))
+            .request(RequestPayload::SessionSubscribe(cursor))
             .await?
         else {
             anyhow::bail!("Expected subscription");
         };
+        validate_stream(expected_stream.as_deref(), &subscribed.stream_id)?;
         client.stream = subscribed.stream_id;
         client.subscription = subscribed.subscription_id;
         client.info = subscribed.snapshot;
-        if !resumed {
+        if cursor_is_live {
             client.seq = subscribed.snapshot_seq;
         }
         Ok(client)
@@ -374,7 +393,7 @@ impl Client {
     pub fn active(&self) -> Option<String> {
         self.info.active_execution.as_ref().map(ToString::to_string)
     }
-    pub(crate) fn take_replay_gap(&mut self) -> bool {
+    fn take_replay_gap(&mut self) -> bool {
         std::mem::take(&mut self.replay_gap)
     }
     pub async fn send(&mut self, body: RequestPayload) -> anyhow::Result<String> {
@@ -512,12 +531,23 @@ impl Client {
             return Ok(event);
         }
     }
-    pub(crate) async fn reconnect(&mut self) -> anyhow::Result<()> {
+    async fn reconnect(&mut self) -> anyhow::Result<()> {
+        self.resubscribe(Some(self.seq)).await
+    }
+
+    pub(crate) async fn reattach(&mut self) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), self.resubscribe(None)).await?
+    }
+
+    async fn resubscribe(&mut self, after_seq: Option<u64>) -> anyhow::Result<()> {
         let config = super::daemon::read_config(&self.home)?;
-        anyhow::ensure!(
-            config.instance_id == self.config.instance_id,
-            "resume_expired: service restarted; execution was not rerun"
-        );
+        if config.instance_id != self.config.instance_id {
+            return Err(ResponseError {
+                code: ResponseCode::NotFound,
+                message: "resume_expired: service restarted; execution was not rerun".into(),
+            }
+            .into());
+        }
         let route = if self.principal.is_some() {
             "/api/0.1.0/lark/session"
         } else {
@@ -526,10 +556,12 @@ impl Client {
         self.socket = Transport::new(
             connect_principal(&self.home, &config, route, self.principal.as_ref()).await?,
         );
+        self.pending.clear();
+        self.replay_gap = false;
         let result = self
             .request(RequestPayload::SessionSubscribe(SubscribeRequest {
-                stream_id: Some(self.stream.clone()),
-                after_seq: Some(self.seq),
+                stream_id: after_seq.map(|_| self.stream.clone()),
+                after_seq,
             }))
             .await;
         let data = match result {
@@ -549,6 +581,10 @@ impl Client {
         let ResponsePayload::SessionSubscribe(subscribed) = data else {
             anyhow::bail!("Expected subscription");
         };
+        validate_stream(Some(&self.stream), &subscribed.stream_id)?;
+        if after_seq.is_none() {
+            self.seq = subscribed.snapshot_seq;
+        }
         self.subscription = subscribed.subscription_id;
         self.info = subscribed.snapshot;
         Ok(())

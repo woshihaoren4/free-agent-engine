@@ -19,6 +19,11 @@ impl Replay {
         self.seq += 1;
         self.seq
     }
+    // A skipped streaming event makes every cursor before it incomplete.
+    pub fn discard(&mut self) {
+        self.items.clear();
+        self.bytes = 0;
+    }
     pub fn push(&mut self, event: Message) {
         let bytes = serde_json::to_vec(&event).map_or(0, |v| v.len());
         self.items.push_back((event, bytes));
