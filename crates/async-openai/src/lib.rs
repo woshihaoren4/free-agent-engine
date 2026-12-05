@@ -120,24 +120,24 @@
 //!
 //! Use `path()`, `.query()`, `.header()`, `.headers()` on the API group. Path overrides the default path but all other methods are additive - adds to existing query or headers.
 //!
-//! For demonstration:
-//! ```
-//! # tokio_test::block_on(async {
-//! # use async_openai::Client;
-//! # use async_openai::traits::RequestOptionsBuilder;
-//! # let client = Client::new();
-//! client
-//!   .chat()
-//!   // override default path
-//!   .path("/v1/messages")
-//!   // query can be a struct or a map too - additive
-//!   .query(&[("limit", "10")])?
-//!   // header for unique id for this API request - additive
-//!   .header("x-request-id", "id123")?
-//!   .list()
-//!   .await?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! # });
+//! For demonstration (requires the `model` feature):
+//! ```no_run
+//! # #[cfg(feature = "model")]
+//! async fn list_models() -> Result<(), async_openai::error::OpenAIError> {
+//!     use async_openai::{Client, traits::RequestOptionsBuilder};
+//!
+//!     let client = Client::new();
+//!     client
+//!         .models()
+//!         // Set the path relative to the API base, which already includes /v1 by default.
+//!         .path("/models")?
+//!         // Illustrative query parameter for a compatible provider that supports it.
+//!         .query(&[("limit", "10")])?
+//!         .header("x-request-id", "id123")?
+//!         .list()
+//!         .await?;
+//!     Ok(())
+//! }
 //! ```
 //!
 //! **Modifying all Requests**

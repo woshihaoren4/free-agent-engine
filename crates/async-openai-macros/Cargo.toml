@@ -1,6 +1,6 @@
 [package]
 name = "fae-async-openai-macros"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Himanshu Neema"]
 keywords = ["openai", "macros", "ai"]
 description = "Macros for fae-async-openai, forked from async-openai-macros"
