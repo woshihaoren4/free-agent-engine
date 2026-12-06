@@ -485,13 +485,18 @@ for section priorities. Add custom sections with lowercase English tags through 
       "text": "Repository-specific constraints."
     }
   ],
-  "sub_agents": ["reviewer", "researcher"],
+  "sub_agents": [{"type":"local","id":"reviewer"}, {"type":"local","id":"researcher"}],
   "workflows": ["release-review", "deploy"]
 }
 ```
 
 Configured sub-agents are exposed through the `agent` model tool. The
-parent prompt receives only each sub-agent's ID and non-empty `agent.desc`.
+parent prompt receives only each sub-agent's ID and description. Local Agent
+entries use `agent.desc`; `cloud` entries declare `addr`, `desc`, and an optional
+`token`. An empty token uses `FAE_TUI_TOKEN` from the process running the parent.
+An optional `workspace` overrides the remote execution directory for each call.
+See [remote sub-agents](../../docs/faeplan/remote-sub-agent.md) for configuration
+and session behavior.
 Configured workflows are exposed through the `workflow` model tool, and
 each workflow's ID and non-empty `desc` are added to the parent prompt. Both
 special tools are mounted automatically and should not be listed in `tools`.

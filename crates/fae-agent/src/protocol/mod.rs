@@ -19,6 +19,29 @@ pub use worker::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProtocolApiVersion;
 pub const API_VERSION: ProtocolApiVersion = ProtocolApiVersion;
+pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+pub const SESSION_ROUTE: &str = "/api/0.1.0/session";
+
+pub fn websocket_origin(addr: &str) -> anyhow::Result<String> {
+    let uri = addr
+        .parse::<http::Uri>()
+        .ok()
+        .filter(|uri| matches!(uri.scheme_str(), Some("ws" | "wss")))
+        .filter(|uri| uri.path() == "/" && uri.query().is_none() && !addr.contains('#'))
+        .filter(|uri| {
+            uri.authority().is_some_and(|a| {
+                !a.as_str().contains('@')
+                    && !a.host().is_empty()
+                    && a.port_u16().is_some_and(|port| port > 0)
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("address must be ws://host:port or wss://host:port"))?;
+    Ok(format!(
+        "{}://{}",
+        uri.scheme_str().unwrap(),
+        uri.authority().unwrap()
+    ))
+}
 impl std::fmt::Display for ProtocolApiVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("0.1.0")

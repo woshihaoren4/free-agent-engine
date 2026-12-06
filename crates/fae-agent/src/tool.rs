@@ -35,6 +35,9 @@ impl ToolRequest {
     pub fn get_tool_name(&self) -> &str {
         &self.tool_name
     }
+    pub fn invocation(&self) -> Option<&ToolInvocation> {
+        self.invocation.as_ref()
+    }
     pub fn take_invocation(&mut self) -> Option<ToolInvocation> {
         self.invocation.take()
     }

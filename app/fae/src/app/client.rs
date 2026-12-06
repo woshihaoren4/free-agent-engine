@@ -1,22 +1,12 @@
-use crate::{
-    protocol::{MAX_FRAME, ServerConfig},
-    session_host::LarkPrincipal,
-    token::TokenSource,
-};
+use crate::{protocol::ServerConfig, session_host::LarkPrincipal, token::TokenSource};
 use fae_agent::{ExecutionId, RequestId, SessionId, protocol::*};
-use futures_util::{SinkExt, StreamExt};
+pub use fae_engine::session::transport::{ResponseError, outcome_result};
+use fae_engine::session::transport::{Socket, Transport, connect_socket, response_data};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream,
-    tungstenite::{Message as WsMessage, client::IntoClientRequest, http::Uri},
-};
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-const SESSION_ROUTE: &str = "/api/0.1.0/session";
 const LARK_ROUTE: &str = "/api/0.1.0/lark/session";
 
 #[derive(Clone)]
@@ -57,24 +47,8 @@ impl Connection {
     }
 
     pub(crate) fn remote(server: &str, token: TokenSource) -> anyhow::Result<Self> {
-        let uri = server
-            .parse::<Uri>()
-            .ok()
-            .filter(|uri| matches!(uri.scheme_str(), Some("ws" | "wss")))
-            .filter(|uri| uri.path() == "/" && uri.query().is_none() && !server.contains('#'))
-            .filter(|uri| {
-                uri.authority().is_some_and(|a| {
-                    !a.as_str().contains('@')
-                        && !a.host().is_empty()
-                        && a.port_u16().is_some_and(|p| p > 0)
-                })
-            })
-            .ok_or_else(|| anyhow::anyhow!("--server must be ws://host:port or wss://host:port"))?;
-        let origin = format!(
-            "{}://{}",
-            uri.scheme_str().unwrap(),
-            uri.authority().unwrap()
-        );
+        let origin = websocket_origin(server)
+            .map_err(|_| anyhow::anyhow!("--server must be ws://host:port or wss://host:port"))?;
         Ok(Self {
             target: Target::Remote { origin },
             token,
@@ -118,7 +92,12 @@ impl Connection {
             Target::Remote { origin } => format!("{origin}{route}"),
         };
         let token = self.token.load().await?;
-        connect_socket(&endpoint, token.as_str(), self.principal.as_ref()).await
+        let principal = self
+            .principal
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        connect_socket(&endpoint, token.as_str(), principal.as_deref()).await
     }
 
     pub(crate) async fn query(&self, body: RequestPayload) -> anyhow::Result<ResponsePayload> {
@@ -134,153 +113,12 @@ impl Connection {
     }
 }
 
-#[derive(Debug)]
-pub struct ResponseError {
-    pub code: ResponseCode,
-    pub message: String,
-}
-impl std::fmt::Display for ResponseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code as u16, self.message)
-    }
-}
-impl std::error::Error for ResponseError {}
-
-struct Transport {
-    outgoing:
-        tokio::sync::mpsc::Sender<(WsMessage, tokio::sync::oneshot::Sender<anyhow::Result<()>>)>,
-    incoming: tokio::sync::mpsc::Receiver<anyhow::Result<ServerFrame>>,
-    reader: tokio::task::JoinHandle<()>,
-    writer: tokio::task::JoinHandle<()>,
-}
-impl Transport {
-    fn new(socket: Socket) -> Self {
-        let (mut sink, mut source) = socket.split();
-        let (tx, incoming) = tokio::sync::mpsc::channel(256);
-        let (pong_tx, mut pongs) = tokio::sync::mpsc::channel(8);
-        let (outgoing, mut writes) = tokio::sync::mpsc::channel::<(
-            WsMessage,
-            tokio::sync::oneshot::Sender<anyhow::Result<()>>,
-        )>(16);
-        let writer = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    data = pongs.recv() => {
-                        let Some(data) = data else { break };
-                        if sink.send(WsMessage::Pong(data)).await.is_err() { break; }
-                    }
-                    write = writes.recv() => {
-                        let Some((message, reply)) = write else { break };
-                        let result = tokio::time::timeout(Duration::from_secs(10), sink.send(message))
-                            .await.map_err(anyhow::Error::from).and_then(|r| r.map_err(Into::into));
-                        let failed = result.is_err(); let _ = reply.send(result); if failed { break; }
-                    }
-                }
-            }
-        });
-        let reader = tokio::spawn(async move {
-            while let Some(message) = source.next().await {
-                let response = match message {
-                    Ok(WsMessage::Text(text)) => serde_json::from_str(&text).map_err(Into::into),
-                    Ok(WsMessage::Ping(data)) => {
-                        if pong_tx.send(data).await.is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    Ok(WsMessage::Pong(_)) => continue,
-                    Ok(_) => Err(anyhow::anyhow!("Service connection closed")),
-                    Err(error) => Err(error.into()),
-                };
-                let failed = response.is_err();
-                if tx.send(response).await.is_err() || failed {
-                    break;
-                }
-            }
-        });
-        Self {
-            outgoing,
-            incoming,
-            reader,
-            writer,
-        }
-    }
-    async fn send(&self, request: &Message) -> anyhow::Result<()> {
-        let text = serde_json::to_string(request)?;
-        anyhow::ensure!(text.len() <= MAX_FRAME, "Input exceeds 8 MiB");
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.outgoing
-            .send((WsMessage::Text(text.into()), tx))
-            .await?;
-        rx.await?
-    }
-    async fn receive(&mut self) -> anyhow::Result<ServerFrame> {
-        self.incoming
-            .recv()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Service connection closed"))?
-    }
-}
-impl Drop for Transport {
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
-    }
-}
-
 pub async fn connect(home: &Path, config: &ServerConfig, route: &str) -> anyhow::Result<Socket> {
     let mut connection = Connection::local(home, config, None);
     if route == LARK_ROUTE {
         connection.token = TokenSource::File(home.join("lark/lark.token"));
     }
     connection.connect(route).await
-}
-async fn connect_socket(
-    endpoint: &str,
-    token: &str,
-    principal: Option<&LarkPrincipal>,
-) -> anyhow::Result<Socket> {
-    let mut request = endpoint.into_client_request()?;
-    let mut authorization: tokio_tungstenite::tungstenite::http::HeaderValue =
-        format!("Bearer {token}").parse()?;
-    authorization.set_sensitive(true);
-    request.headers_mut().insert("authorization", authorization);
-    if let Some(principal) = principal {
-        request.headers_mut().insert(
-            "x-fae-lark-principal",
-            serde_json::to_string(principal)?.parse()?,
-        );
-    }
-    // Other dependencies may enable a second Rustls provider. Select one for
-    // this connection without changing the process-wide TLS defaults.
-    let connector = if request.uri().scheme_str() == Some("wss") {
-        let config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        })
-        .with_no_client_auth();
-        Some(Connector::Rustls(Arc::new(config)))
-    } else {
-        None
-    };
-    let (socket, _) = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            Some(
-                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                    .max_message_size(Some(MAX_FRAME))
-                    .max_frame_size(Some(MAX_FRAME)),
-            ),
-            false,
-            connector,
-        ),
-    )
-    .await??;
-    Ok(socket)
 }
 pub async fn control(
     home: &Path,
@@ -331,20 +169,6 @@ fn validate_response(request: &Message, response: &ResponseMessage) -> anyhow::R
     response.validate_for(request)?;
     Ok(())
 }
-fn response_data(request: &Message, response: ResponseMessage) -> anyhow::Result<ResponsePayload> {
-    response.validate_for(request)?;
-    if response.code != ResponseCode::Success {
-        return Err(ResponseError {
-            code: response.code,
-            message: response.msg,
-        }
-        .into());
-    }
-    response
-        .decode_for(request)?
-        .ok_or_else(|| anyhow::anyhow!("Missing response data"))
-}
-
 fn validate_stream(expected: Option<&str>, actual: &str) -> anyhow::Result<()> {
     if expected.is_some_and(|stream| stream != actual) {
         return Err(ResponseError {
@@ -521,7 +345,7 @@ impl Client {
         self.seq < self.replay_through
     }
     pub(super) async fn ready_for_tui_request(&mut self) -> anyhow::Result<()> {
-        if self.connection.remote_origin().is_some() && self.socket.incoming.is_closed() {
+        if self.connection.remote_origin().is_some() && self.socket.is_closed() {
             self.reattach().await?;
         }
         Ok(())
@@ -717,20 +541,6 @@ impl Client {
 pub fn text_content(text: impl Into<String>) -> Content {
     vec![ContentBlock::Text { text: text.into() }]
 }
-pub fn outcome_result(outcome: fae_agent::ExecutionOutcome) -> anyhow::Result<serde_json::Value> {
-    match outcome {
-        fae_agent::ExecutionOutcome::Succeeded { result } => match result.as_slice() {
-            [ContentBlock::Json { value }] => Ok(value.clone()),
-            [ContentBlock::Text { text }] => Ok(text.clone().into()),
-            _ => Ok(serde_json::to_value(result)?),
-        },
-        fae_agent::ExecutionOutcome::Failed { error } => {
-            anyhow::bail!("{}: {}", error.code, error.message)
-        }
-        fae_agent::ExecutionOutcome::Cancelled { reason } => anyhow::bail!("Cancelled: {reason}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

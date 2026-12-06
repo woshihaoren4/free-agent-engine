@@ -162,7 +162,9 @@ impl Config {
         Ok(config)
     }
     pub async fn check_agent(&self, home: &Path) -> anyhow::Result<()> {
-        use fae_agent::{SingleAgentSource, WorkflowAction, WorkflowMetadata, WorkflowNode};
+        use fae_agent::{
+            SingleAgentSource, SubAgentConfig, WorkflowAction, WorkflowMetadata, WorkflowNode,
+        };
         enum Dependency {
             Agent(SingleAgentSource),
             Workflow(String),
@@ -184,7 +186,12 @@ impl Config {
                         config
                             .sub_agents
                             .into_iter()
-                            .map(|id| Dependency::Agent(SingleAgentSource::AgentId(id))),
+                            .filter_map(|entry| match entry {
+                                SubAgentConfig::Local { id } => {
+                                    Some(Dependency::Agent(SingleAgentSource::AgentId(id)))
+                                }
+                                SubAgentConfig::Cloud { .. } => None,
+                            }),
                     );
                     pending.extend(config.workflows.into_iter().map(Dependency::Workflow));
                 }

@@ -12,6 +12,7 @@ use fae_agent::{
 
 fn create(service: &Service, target: PlanTarget) -> SessionCreateRequest {
     SessionCreateRequest {
+        session_id: None,
         name: "test session".into(),
         target,
         workspace: Some(service.home.to_string_lossy().into()),
@@ -246,6 +247,293 @@ async fn finish(client: &mut Client) -> (ExecutionId, ExecutionOutcome) {
     })
     .await
     .unwrap()
+}
+
+// Forward real protocol traffic, but disconnect after the first accepted start
+// so the caller has to recover via the request ID.
+async fn lose_first_cloud_start_reply(
+    service: &Service,
+) -> (String, mpsc::Receiver<()>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = format!("ws://{}", listener.local_addr().unwrap());
+    let home = service.home.clone();
+    let config = service.config.clone();
+    let (starts, observed) = mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        let mut drop_reply = true;
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut upstream = client::connect(&home, &config, "/api/0.1.0/session")
+                .await
+                .unwrap();
+            while let Some(Ok(Message::Text(text))) = peer.next().await {
+                let request = serde_json::from_str::<fae_agent::protocol::RequestMessage>(&text)
+                    .unwrap()
+                    .into_message()
+                    .unwrap();
+                let response = exchange(&mut upstream, &request).await;
+                if matches!(
+                    request.as_request().unwrap(),
+                    RequestPayload::SessionExecutionStart(_)
+                ) {
+                    starts.send(()).await.unwrap();
+                    if drop_reply {
+                        assert_eq!(response.code, ResponseCode::Success);
+                        drop_reply = false;
+                        break;
+                    }
+                }
+                if peer
+                    .send(Message::Text(
+                        serde_json::to_string(&response).unwrap().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    (addr, observed, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sub_agent_preserves_session_workspace_result_and_cancellation() {
+    let (parent_base, _parent_requests, parent_model) = model().await;
+    let (remote_base, mut remote_requests, remote_model) = model().await;
+    let mut remote = Service::start(Some(&remote_base)).await;
+    remote.init("worker").await;
+    remote.init("other").await;
+    let (addr, mut forwarded_starts, proxy) = lose_first_cloud_start_reply(&remote).await;
+    let mut parent = Service::start(Some(&parent_base)).await;
+    parent.init("fae").await;
+    let path = parent.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let token = std::fs::read_to_string(remote.home.join("server/server.token")).unwrap();
+    config["sub_agents"] = json!([{
+        "type":"cloud", "id":"worker", "addr":addr,
+        "token":token.trim(), "desc":"Remote test worker",
+    }]);
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let mut caller = agent(&parent).await;
+    let sid = SessionId::new(caller.sid()).unwrap();
+    start_agent(&mut caller, "cloud:delegate:child input").await;
+    let (_, outcome) = finish(&mut caller).await;
+    assert_eq!(client::outcome_result(outcome).unwrap(), "mock answer");
+    assert_eq!(remote_requests.try_recv().unwrap(), "child input");
+    assert!(forwarded_starts.try_recv().is_ok());
+    assert!(
+        forwarded_starts.try_recv().is_err(),
+        "start must not be replayed"
+    );
+
+    let open_worker = |agent_id: &str| {
+        ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionCreate(SessionCreateRequest {
+                session_id: Some(sid.clone()),
+                target: PlanTarget::Agent {
+                    agent_id: agent_id.into(),
+                },
+                workspace: None,
+                ..create(
+                    &remote,
+                    PlanTarget::Agent {
+                        agent_id: agent_id.into(),
+                    },
+                )
+            }),
+        )
+        .unwrap()
+    };
+    let mut socket = client::connect(&remote.home, &remote.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let open = open_worker("worker");
+    let Some(ResponsePayload::SessionCreate(summary)) = exchange(&mut socket, &open)
+        .await
+        .decode_for(&open)
+        .unwrap()
+    else {
+        panic!("expected remote session");
+    };
+    assert_eq!(summary.session_config.session_id, sid);
+    assert_eq!(
+        std::path::Path::new(&summary.session_config.workspace.root),
+        std::env::current_dir().unwrap().canonicalize().unwrap()
+    );
+    assert_ne!(
+        std::path::Path::new(&summary.session_config.workspace.root),
+        parent.home
+    );
+    assert_eq!(
+        exchange(&mut socket, &open_worker("other")).await.code,
+        ResponseCode::Conflict
+    );
+
+    let remote_rpc = |body| {
+        ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            Some(sid.clone()),
+            body,
+        )
+        .unwrap()
+    };
+    let chosen = remote.home.join("chosen workspace");
+    std::fs::create_dir(&chosen).unwrap();
+    let chosen = chosen.canonicalize().unwrap();
+    for (workspace, expected) in [
+        (json!(chosen), chosen.as_path()),
+        (
+            json!(""),
+            std::path::Path::new(&summary.session_config.workspace.root),
+        ),
+    ] {
+        config["sub_agents"][0]["workspace"] = workspace;
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        start_agent(&mut caller, "cloud:delegate:workspace check").await;
+        assert_eq!(
+            client::outcome_result(finish(&mut caller).await.1).unwrap(),
+            "mock answer"
+        );
+        assert_eq!(remote_requests.try_recv().unwrap(), "workspace check");
+        let get = remote_rpc(RequestPayload::SessionExecutionGet(
+            ExecutionGetRequest::default(),
+        ));
+        let Some(ResponsePayload::SessionExecutionGet(view)) =
+            exchange(&mut socket, &get).await.decode_for(&get).unwrap()
+        else {
+            panic!("expected remote execution");
+        };
+        assert_eq!(
+            std::path::Path::new(&view.execution.unwrap().effective.workspace),
+            expected
+        );
+    }
+    let running = remote_rpc(start_payload(client::text_content("stream then wait")));
+    let Some(ResponsePayload::SessionExecutionStart(busy)) = exchange(&mut socket, &running)
+        .await
+        .decode_for(&running)
+        .unwrap()
+    else {
+        panic!("expected active remote execution");
+    };
+    assert_eq!(
+        remote_requests.recv().await.as_deref(),
+        Some("stream then wait")
+    );
+    start_agent(&mut caller, "cloud:delegate:while busy").await;
+    let (_, outcome) = finish(&mut caller).await;
+    let error = client::outcome_result(outcome).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(error.as_str().unwrap()).unwrap()["code"],
+        409
+    );
+    let stop = |execution_id| {
+        RequestPayload::SessionExecutionStop(ExecutionStopRequest {
+            execution_id,
+            reason: None,
+        })
+    };
+    assert_eq!(
+        exchange(&mut socket, &remote_rpc(stop(busy.execution_id.clone())))
+            .await
+            .code,
+        ResponseCode::Success
+    );
+    async fn await_cancelled(
+        socket: &mut fae_engine::session::transport::Socket,
+        mut request: ProtocolMessage,
+    ) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                request.request_id = Some(RequestId::new(wd_tools::uuid::v4()).unwrap());
+                let Some(ResponsePayload::SessionExecutionGet(view)) = exchange(socket, &request)
+                    .await
+                    .decode_for(&request)
+                    .unwrap()
+                else {
+                    panic!("expected remote execution");
+                };
+                let execution = view.execution.unwrap();
+                if execution.status.is_terminal() {
+                    assert_eq!(execution.status, ExecutionStatus::Cancelled);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    await_cancelled(
+        &mut socket,
+        remote_rpc(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(busy.execution_id),
+            input_request_id: None,
+        })),
+    )
+    .await;
+
+    let parent_run = start_agent(&mut caller, "cloud:delegate:stream then wait").await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), remote_requests.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("stream then wait")
+    );
+    let get = remote_rpc(RequestPayload::SessionExecutionGet(
+        ExecutionGetRequest::default(),
+    ));
+    let Some(ResponsePayload::SessionExecutionGet(view)) =
+        exchange(&mut socket, &get).await.decode_for(&get).unwrap()
+    else {
+        panic!("expected remote execution");
+    };
+    let remote_run = view.execution.unwrap().execution_id;
+    caller.request(stop(parent_run)).await.unwrap();
+    assert!(matches!(
+        finish(&mut caller).await.1,
+        ExecutionOutcome::Cancelled { .. }
+    ));
+    await_cancelled(
+        &mut socket,
+        remote_rpc(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(remote_run),
+            input_request_id: None,
+        })),
+    )
+    .await;
+
+    drop(socket);
+    proxy.abort();
+    let remote_home = remote.home.clone();
+    remote.stop().await;
+    let mut restarted = Service::start_with_home(Some(&remote_base), Some(&remote_home)).await;
+    remote.home = PathBuf::new();
+    let mut socket = client::connect(&restarted.home, &restarted.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let Some(ResponsePayload::SessionCreate(restored)) = exchange(&mut socket, &open)
+        .await
+        .decode_for(&open)
+        .unwrap()
+    else {
+        panic!("expected restored remote session");
+    };
+    assert_eq!(restored.session_config.session_id, sid);
+    assert_eq!(
+        restored.session_config.workspace,
+        summary.session_config.workspace
+    );
+    restarted.stop().await;
+    parent.stop().await;
+    parent_model.abort();
+    remote_model.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

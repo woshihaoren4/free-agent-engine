@@ -28,6 +28,7 @@ pub async fn run(
     no_alt_screen: bool,
 ) -> anyhow::Result<()> {
     let create = SessionCreateRequest {
+        session_id: None,
         name: args.id.clone(),
         target: PlanTarget::Workflow {
             workflow_id: args.id.clone(),

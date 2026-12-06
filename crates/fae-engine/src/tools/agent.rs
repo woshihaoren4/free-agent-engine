@@ -10,6 +10,10 @@ use super::{
     unsupported_tool,
 };
 
+mod remote;
+
+pub(crate) use remote::STOP_TIMEOUT as REMOTE_AGENT_STOP_TIMEOUT;
+
 #[derive(Debug, Default)]
 pub struct AgentTool;
 
@@ -78,7 +82,48 @@ impl Tools for AgentTool {
             ));
         }
 
-        let (mut env, session) = match req.take_invocation() {
+        let invocation = req.take_invocation();
+        if let Some(ToolInvocation::Agent(invocation)) = &invocation
+            && let Some(target) = invocation.cloud_target(&args.agent_id)?
+        {
+            let scope = ctx.scope()?;
+            let session_id = scope
+                .execution
+                .as_ref()
+                .map(|binding| binding.session.key().session_id)
+                .or_else(|| {
+                    scope.session.as_ref().and_then(|session| {
+                        fae_agent::SessionId::new(session.session_id.clone()).ok()
+                    })
+                });
+            let Some(session_id) = session_id else {
+                return Ok(ToolResponse::with_error(
+                    400,
+                    "cloud sub-agent requires a caller session ID".into(),
+                ));
+            };
+            if args
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id != session_id.as_str())
+            {
+                return Ok(ToolResponse::with_error(
+                    400,
+                    "cloud sub-agent cannot override its execution session".into(),
+                ));
+            }
+            return match remote::call(ctx, target, session_id, &args.agent_id, args.input).await {
+                Ok(output) => result(output),
+                Err(error) => Ok(ToolResponse::with_error(
+                    error
+                        .downcast_ref::<crate::session::transport::ResponseError>()
+                        .map_or(500, |e| e.code as u16 as i32),
+                    format!("cloud sub-agent `{}`: {error:#}", args.agent_id),
+                )),
+            };
+        }
+
+        let (mut env, session) = match invocation {
             Some(ToolInvocation::Agent(invocation)) => {
                 invocation.into_env(ctx, &args.agent_id, args.input)?
             }
@@ -133,11 +178,14 @@ impl Tools for AgentTool {
             })
             .await?;
 
-        let output = session.result().await?;
-        let output = match output {
-            Value::String(output) => output,
-            output => serde_json::to_string(&output)?,
-        };
-        Ok(ToolResponse::with_result(output))
+        result(session.result().await?)
     }
+}
+
+fn result(output: Value) -> anyhow::Result<ToolResponse> {
+    let output = match output {
+        Value::String(output) => output,
+        output => serde_json::to_string(&output)?,
+    };
+    Ok(ToolResponse::with_result(output))
 }

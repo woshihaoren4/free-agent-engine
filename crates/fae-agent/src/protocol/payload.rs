@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ChannelBinding, ExecutionId, ExecutionOptions, ExecutionOutcome, ExecutionStatus,
     ExecutionView, InputRecord, InvocationId, InvocationView, PlanTarget, RequestId, SessionConfig,
-    SessionMessage, Timestamp, UserInfo,
+    SessionId, SessionMessage, Timestamp, UserInfo,
     plugin::{PluginDeclaration, PluginMount},
 };
 
@@ -184,6 +184,8 @@ pub struct PluginShowResult {
 pub struct SessionCreateRequest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
     pub target: PlanTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,

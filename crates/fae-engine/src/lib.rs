@@ -4,7 +4,7 @@ mod engine;
 mod engine_rt;
 #[cfg(all(test, feature = "python"))]
 mod plugin_tests;
-mod session;
+pub mod session;
 mod timer;
 mod tools;
 
@@ -12,7 +12,7 @@ pub use adapters::*;
 pub use context::*;
 pub use engine::*;
 pub use engine_rt::*;
-pub use session::*;
+pub use session::{SessionCoordinator, SessionFileSource, execute_session, execute_session_plan};
 pub use tools::*;
 
 impl Engine {

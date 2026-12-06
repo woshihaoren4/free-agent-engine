@@ -21,7 +21,7 @@
 
 新 Agent 会话未指定名称时保持为空，直到第一条非空文本查询被受理后再命名，最多相当于 30 个中文字符（英文字母按半个计算）。已确定的名称会保存，后续输入不会覆盖。旧快照若未明确保存命名状态且仍使用 Agent ID 占位，会从第一条历史查询恢复名称。
 
-执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和子 Agent 在同一次 Execution 中派生 Invocation；Timer 则为每次触发创建新 Session。
+执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和本地子 Agent 在同一次 Execution 中派生 Invocation；[远程子 Agent](remote-sub-agent.md) 在远端启动独立 Execution；Timer 为每次触发创建新 Session。
 
 `start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；TUI 默认明确传入客户端当前目录。运行中的工具和子调用使用固定 workspace，不切换进程 cwd。
 
@@ -63,7 +63,7 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 }
 ```
 
-对已知会话的操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
+公共会话路由的 Agent 目标可在创建请求的 `payload` 传可选 `session_id`，按该 ID 打开或创建会话，创建信封的 `session` 仍为 `null`。同一 ID 的公共会话属于其他目标或用户时返回冲突。对已知会话的后续操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
 
 会话 Runtime 将配置和状态快照存到 `<FAE Home>/session/<agent_id>/<user_id>/<session_id>.json`，`.jsonl` 对话历史位于同一目录。TUI 和飞书使用相同的存储和查询规则，按 Agent 和用户 ID 区分会话。新建、打开会话及执行或更新配置会记录使用时间，列表和状态查询不会改变排序。离线会话可查看最后保存的配置和执行摘要；只有历史或工作区文件的会话使用文件修改时间，未保存的状态无法查询。
 

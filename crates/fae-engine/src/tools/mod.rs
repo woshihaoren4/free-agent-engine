@@ -16,6 +16,7 @@ use fae_agent::{Ctx, ToolRequest, ToolResponse, Tools};
 use serde_json::{Value, json};
 
 pub use agent::AgentTool;
+pub(crate) use agent::REMOTE_AGENT_STOP_TIMEOUT;
 pub use command::{ApplyPatchTool, ExecuteCommandTool};
 pub use file::{ListDirectoryTool, ReadFileTool, WriteFileTool};
 pub use http::SendHttpRequestTool;

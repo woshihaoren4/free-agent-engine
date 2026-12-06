@@ -1,6 +1,6 @@
 ---
 name: fae-agent
-description: Configures and runs FAE agents and Feishu. Use for fae init, Plan Mode and /plan, models, prompts, tools, timers, skills, MCP, sessions, or gateway setup and troubleshooting.
+description: Configures FAE agents and Feishu. Use for fae init, local or cloud sub-agents, Plan Mode (/plan), models, prompts, tools, timers, skills, MCP, sessions, or gateway setup and troubleshooting.
 ---
 
 # FAE Agent
@@ -118,10 +118,37 @@ Prompt 文件保存长期指令，运行时包装为 `<setting>`；模型请求�
 `<Workspace>` 和 `<UserMemory>`。会话历史作为独立消息进入请求。需要自定义区段时，在
 `prompt_sections` 中配置小写英文 `tag` 与 `text`；冲突时按区段的 `priority` 判断。
 
+## 配置子 Agent
+
+编辑**父 Agent** 的 `<agent-id>_config.json`，把 `sub_agents` 放在 JSON 顶层。新增或改写条目时使用带 `type` 和 `id` 的对象：
+
+```json
+{
+  "sub_agents": [
+    {"type": "local", "id": "local-reviewer"},
+    {
+      "type": "cloud",
+      "id": "researcher",
+      "addr": "ws://192.0.2.10:80",
+      "desc": "查询资料并返回来源",
+      "token": "",
+      "workspace": "/srv/research"
+    }
+  ]
+}
+```
+
+- `local` 只填写 `type` 和 `id`。该 ID 对应本地 `<FAE_HOST>/agents` 下的 Agent，子 Agent 自己的 `agent.desc` 必须非空。
+- `cloud` 必填 `type`、`id`、`addr` 和非空 `desc`。`id` 是远端 Agent 的真实 ID；`addr` 使用 `ws://host:port` 或 `wss://host:port`，无需拼接会话路由。`token` 省略或设为 `""` 时，读取运行父 Agent 的进程环境变量 `FAE_TUI_TOKEN`。
+- `workspace` 仅用于 `cloud`。填写时必须是远端已存在的绝对目录，只覆盖本次执行；省略、设为 `null` 或留空时使用远端会话的默认工作区。
+- 同一数组中的 `id` 不可重复，本地条目不可指向父 Agent 自身。兼容旧配置中的 ID 字符串；生成或更新的条目用对象格式。无需在 `tools` 中手动添加 `agent`。
+
+配置后运行父 Agent，给它一个需要委派给指定子 Agent 的小任务，确认收到子 Agent 的结果。字段规则见 [Agent API](references/agent-api.md#子-agent-字段)。
+
 ## 修改策略
 
 - 改模型或上下文：编辑 `model`。
-- 改 Agent 的简短职责说明：编辑 `agent.desc`；该 Agent 被挂载为子 Agent 时，父 Agent 只会看到此说明。
+- 改 Agent 的简短职责说明：编辑 `agent.desc`。本地委派读取此字段；远程委派读取父配置中 `cloud` 条目的 `desc`。
 - 改身份或输出风格：编辑 prompt，避免把行为规则散落到 config。
 - 改会话隔离：创建新会话；继续已有上下文时使用 `--session-id <existing-id>`。
   用户身份由宿主认证确定，Agent config 不能覆盖它。
@@ -139,8 +166,7 @@ Prompt 文件保存长期指令，运行时包装为 `<setting>`；模型请求�
   完整模式与生效范围见 [references/lark-gateway.md](references/lark-gateway.md)。
 - 改飞书应用、接入 Agent、工作区或网关执行参数：编辑 `lark.config`，
   按 Lark 参考文件校验并重启网关。
-- 增减子 Agent：修改 `sub_agents`，使用 `<FAE_HOST>/agents` 下的 Agent ID，并确保每个子
-  Agent 的 config 都包含非空 `agent.desc`。
+- 增减子 Agent：按[配置子 Agent](#配置子-agent)修改父配置的 `sub_agents`。
 - 增减 Workflow：修改 `workflows`，使用 `<FAE_HOST>/workflows` 下的 Workflow ID；对应
   workflow 必须提供非空 `desc`，其 ID 和说明会加入模型 prompt。
 - `agent` 和 `workflow` 工具由对应配置自动挂载，不要写入 `tools`。

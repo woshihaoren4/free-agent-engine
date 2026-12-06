@@ -151,6 +151,7 @@ pub(super) async fn run_once(
 
 fn create_session(id: String, workspace: Option<String>) -> SessionCreateRequest {
     SessionCreateRequest {
+        session_id: None,
         name: String::new(),
         target: PlanTarget::Agent { agent_id: id },
         workspace,

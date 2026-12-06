@@ -313,6 +313,34 @@ mod tests {
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
+    fn cloud_config(id: &str, addr: &str, desc: &str) -> SubAgentConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "cloud", "id": id, "addr": addr, "desc": desc,
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn builder_resolves_cloud_without_loading_local_config() {
+        let mut config = serde_json::to_value(test_config()).unwrap();
+        config["sub_agents"] = serde_json::json!([
+            "legacy",
+            {"type":"cloud","id":"parent","addr":"wss://example.com:443","desc":" Remote Agent "}
+        ]);
+        let config: SingleAgentConfig = serde_json::from_value(config).unwrap();
+        assert!(matches!(&config.sub_agents[0], SubAgentConfig::Local { id } if id == "legacy"));
+        let builder = SingleAgentPlanBuilder::with_home_dir("/unused");
+        let agents = builder.resolve_sub_agents(&Ctx::null(), "parent", &config.sub_agents[1..]).await.unwrap();
+        assert_eq!(agents[0].desc, "Remote Agent");
+        assert!(matches!(&agents[0].source, SubAgentRoute::Cloud(target) if target.addr == "wss://example.com:443"));
+        for config in [
+            cloud_config("cloud", "ws://host", "Worker"),
+            cloud_config("cloud", "ws://host:80/custom", "Worker"),
+            cloud_config("cloud", "ws://host:80", " "),
+        ] {
+            assert!(builder.resolve_sub_agents(&Ctx::null(), "parent", &[config]).await.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn builder_resolves_configured_sub_agents() {
         let home = std::env::temp_dir().join(format!(
@@ -340,7 +368,7 @@ mod tests {
 
         let builder = SingleAgentPlanBuilder::with_home_dir(&home);
         let agents = builder
-            .resolve_sub_agents(&Ctx::null(), "coordinator", &["researcher".to_string()])
+            .resolve_sub_agents(&Ctx::null(), "coordinator", &[SubAgentConfig::local("researcher")])
             .await
             .unwrap();
 
@@ -349,7 +377,7 @@ mod tests {
         assert_eq!(agents[0].desc, "Research focused topics");
         assert!(matches!(
             &agents[0].source,
-            SingleAgentSource::AgentId(id) if id == "researcher"
+            SubAgentRoute::Local(SingleAgentSource::AgentId(id)) if id == "researcher"
         ));
         tokio::fs::remove_dir_all(home).await.unwrap();
     }
@@ -358,7 +386,7 @@ mod tests {
     async fn builder_rejects_self_and_duplicate_sub_agents() {
         let builder = SingleAgentPlanBuilder::with_home_dir("/unused");
         let self_error = builder
-            .resolve_sub_agents(&Ctx::null(), "reviewer", &["reviewer".to_string()])
+            .resolve_sub_agents(&Ctx::null(), "reviewer", &[SubAgentConfig::local("reviewer")])
             .await
             .unwrap_err();
         assert!(self_error.to_string().contains("cannot mount itself"));
@@ -385,7 +413,7 @@ mod tests {
             .resolve_sub_agents(
                 &Ctx::null(),
                 "reviewer",
-                &["worker".to_string(), "worker".to_string()],
+                &[SubAgentConfig::local("worker"), cloud_config("worker", "ws://localhost:80", "Work")],
             )
             .await
             .unwrap_err();
@@ -413,7 +441,7 @@ mod tests {
             .unwrap();
 
         let error = SingleAgentPlanBuilder::with_home_dir(&home)
-            .resolve_sub_agents(&Ctx::null(), "reviewer", &["worker".to_string()])
+            .resolve_sub_agents(&Ctx::null(), "reviewer", &[SubAgentConfig::local("worker")])
             .await
             .unwrap_err();
 
@@ -758,7 +786,7 @@ mod tests {
             &[ResolvedSubAgent {
                 agent_id: "researcher".to_string(),
                 desc: "Research a focused topic".to_string(),
-                source: SingleAgentSource::AgentId("researcher".to_string()),
+                source: SubAgentRoute::Local(SingleAgentSource::AgentId("researcher".to_string())),
             }],
             &[ResolvedWorkflow {
                 workflow_id: "release-review".to_string(),
@@ -885,12 +913,12 @@ user-defined rules, and other long-term facts."
             ResolvedSubAgent {
                 agent_id: "researcher".to_string(),
                 desc: "Research focused topics".to_string(),
-                source: SingleAgentSource::AgentId("researcher".to_string()),
+                source: SubAgentRoute::Local(SingleAgentSource::AgentId("researcher".to_string())),
             },
             ResolvedSubAgent {
                 agent_id: "reviewer".to_string(),
                 desc: "Review code changes".to_string(),
-                source: SingleAgentSource::AgentId("reviewer".to_string()),
+                source: SubAgentRoute::Local(SingleAgentSource::AgentId("reviewer".to_string())),
             },
         ]);
         let value = serde_json::to_value(definition).unwrap();
@@ -936,7 +964,7 @@ user-defined rules, and other long-term facts."
             CallableRoute::Agent {
                 sources: HashMap::from([(
                     "researcher".to_string(),
-                    SingleAgentSource::AgentId("researcher".to_string()),
+                    SubAgentRoute::Local(SingleAgentSource::AgentId("researcher".to_string())),
                 )]),
             },
         );

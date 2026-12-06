@@ -4,7 +4,7 @@ use super::*;
 pub(in crate::plan::single_agent) struct ResolvedSubAgent {
     pub(in crate::plan::single_agent) agent_id: String,
     pub(in crate::plan::single_agent) desc: String,
-    pub(in crate::plan::single_agent) source: SingleAgentSource,
+    pub(in crate::plan::single_agent) source: SubAgentRoute,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +80,7 @@ pub(in crate::plan) enum CallableRoute {
         tool_name: String,
     },
     Agent {
-        sources: HashMap<String, SingleAgentSource>,
+        sources: HashMap<String, SubAgentRoute>,
     },
     Workflow {
         workflow_ids: HashSet<String>,

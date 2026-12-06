@@ -96,7 +96,10 @@ ${FAE_HOST:-~/.fae}/
     }
   ],
   "mcp_servers": ["maps"],
-  "sub_agents": ["researcher"],
+  "sub_agents": [
+    {"type": "local", "id": "local-researcher"},
+    {"type": "cloud", "id": "researcher", "addr": "wss://fae.example.com:443", "desc": "查询资料并返回来源"}
+  ],
   "workflows": ["release-review", "deploy"]
 }
 ```
@@ -106,7 +109,7 @@ ${FAE_HOST:-~/.fae}/
 | 字段 | 规则 |
 | --- | --- |
 | `agent.name` | 非空；按 ID 运行时必须与 Agent ID 相同 |
-| `agent.desc` | Agent 的简短职责说明；被挂载为子 Agent 时会注入父 Agent prompt |
+| `agent.desc` | Agent 的简短职责说明；被挂载为本地子 Agent 时会注入父 Agent prompt |
 | `agent.user_id` | 非空配置字段；宿主执行时以可信用户身份覆盖 |
 | `agent.session_id` | 非空配置字段；CLI 执行时以宿主 Session ID 覆盖 |
 | `agent.metadata` | 可省略，默认为空对象；用于保存业务标签 |
@@ -142,17 +145,30 @@ Single Agent 通过内置压缩 Runtime 发起独立的压缩模型请求。保�
 | `tools` | Agent 可直接调用的内置工具 | `[]` |
 | `skills` | 注入到 Agent 上下文的 Skill | `[]` |
 | `mcp_servers` | Agent 可访问的 MCP server | `[]` |
-| `sub_agents` | 可通过 `agent` 工具调用的 Agent ID | `[]` |
+| `sub_agents` | 可通过 `agent` 工具调用的 `local` 或 `cloud` 子 Agent 配置 | `[]` |
 | `workflows` | 可通过 `workflow` 工具调用的 Workflow ID | `[]` |
 | `prompt_sections` | 额外的 `{ "tag", "text" }` prompt 区段 | `[]` |
-
-`agent.desc` 省略时默认为空字符串，以兼容已有配置。Agent 独立运行时允许为空；一旦被列入
-另一个 Agent 的 `sub_agents`，`agent.desc` 必须非空。父 Agent 的 `<sub_agent>` 区段只包含
-子 Agent ID 和对应的描述，不会注入子 Agent 的 prompt、会话信息或 metadata。
 
 `sub_agents` 非空时自动挂载 `agent` 工具，`workflows` 非空时自动挂载 `workflow` 工具。
 每个已配置 workflow 的 ID 和非空 `desc` 会组装到模型 prompt 的 `<workflow>` 段。
 这两个专用工具不应出现在 `tools` 中；即使旧配置仍保留对应名称，也只按资源列表决定是否挂载。
+
+### 子 Agent 字段
+
+在父 Agent 配置的顶层添加 `sub_agents` 数组。条目只接受对应类型的字段：
+
+| 字段 | `local` | `cloud` |
+| --- | --- | --- |
+| `type` | 必填，`"local"` | 必填，`"cloud"` |
+| `id` | 必填，本地 Agent ID | 必填，远端 Agent ID |
+| `desc` | 不填，从子 Agent 自己的非空 `agent.desc` 读取 | 必填，非空职责描述 |
+| `addr` | 不填 | 必填，`ws://host:port` 或 `wss://host:port`，端口必须显式指定；不加会话路由、查询参数、片段或用户信息 |
+| `token` | 不填 | 可选字符串；省略或设为 `""` 时读取父执行进程的 `FAE_TUI_TOKEN` |
+| `workspace` | 不填 | 可选；非空时必须是远端已存在的绝对目录，只覆盖本次执行。省略、设为 `null` 或留空时使用远端会话的默认工作区 |
+
+`id` 必须是单个非空路径组件，同一数组内跨类型也不能重复。`local` 不可引用父 Agent 自身。
+旧 ID 字符串仍能读取，含义等同于 `{"type":"local","id":"对应 ID"}`；新增和更新时统一写对象。
+父 Agent 的 `<sub_agent>` 区段只包含子 Agent ID 和描述。远端调用沿用父会话 ID，目标服务必须支持按指定 ID 打开或创建会话。
 
 ## 4. System Prompt
 
@@ -195,8 +211,7 @@ Keep the final summary concise.
       "tag": "project_context",
       "text": "Repository-specific constraints."
     }
-  ],
-  "sub_agents": ["researcher", "reviewer"]
+  ]
 }
 ```
 

@@ -286,6 +286,7 @@ async fn client_resume_validates_target_and_commits_idle_workspace() {
     std::fs::create_dir(&first_workspace).unwrap();
     std::fs::create_dir(&second_workspace).unwrap();
     let create = SessionCreateRequest {
+        session_id: None,
         name: "alpha".into(),
         target: PlanTarget::Agent {
             agent_id: "alpha".into(),

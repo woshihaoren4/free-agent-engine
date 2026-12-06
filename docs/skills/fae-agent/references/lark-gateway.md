@@ -64,7 +64,7 @@ fae lark start
 fae lark status
 ```
 
-`check` 校验配置及所引用的 Agent、子 Agent、类型化 Workflow 依赖；不调用模型，
+`check` 校验配置及所引用的本地 Agent、`local` 子 Agent 和类型化 Workflow 依赖；不连接 `cloud` 子 Agent，也不调用模型，
 不能替代实际 Agent 运行验证。`check --online` 额外验证机器人认证，不发送消息，
 也不能证明事件订阅和所有消息/卡片权限均已生效。
 

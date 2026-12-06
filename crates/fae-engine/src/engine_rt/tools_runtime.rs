@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use fae_agent::{
     ContextNull, Ctx, Event, EventType, RuntimeSelectExec, TaskError, TaskReq, TaskResp, TaskType,
-    ToolRequest, ToolResponse, Tools, hook::tools_hook::ToolsHookBuilder,
+    ToolInvocation, ToolRequest, ToolResponse, Tools, hook::tools_hook::ToolsHookBuilder,
 };
 use serde_json::Value;
 use wd_tools::channel::{Channel, Receiver, Sender};
@@ -199,6 +199,8 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
             .await
             .ok_or(fae_agent::Error::RuntimeNoSupport)?;
         let event_sender = self.event_sender.clone();
+        let remote_agent = req.get_tool_name() == crate::tools::AGENT
+            && matches!(req.invocation(), Some(ToolInvocation::Agent(agent)) if agent.is_cloud());
 
         tokio::spawn(async move {
             let _ = ctx.append_stack(fae_agent::ContextStackDraft::new(
@@ -211,9 +213,22 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
             }
             let response_ctx = ctx.clone();
             let error_meta = meta.clone();
-            let result = tokio::select! {
-                result = tool.exec(&ctx, req) => result,
-                reason = ctx.cancellation() => Err(anyhow::anyhow!("{}", reason)),
+            let result = {
+                let execution = tool.exec(&ctx, req);
+                tokio::pin!(execution);
+                tokio::select! {
+                    result = &mut execution => result,
+                    reason = ctx.cancellation() => {
+                        // The remote invocation must finish its stop RPC before
+                        // its future is dropped. Keep the grace period bounded
+                        // even when a tool hook wraps the invocation.
+                        if remote_agent {
+                            let grace = crate::tools::REMOTE_AGENT_STOP_TIMEOUT + std::time::Duration::from_secs(1);
+                            let _ = tokio::time::timeout(grace, &mut execution).await;
+                        }
+                        Err(anyhow::anyhow!("{}", reason))
+                    }
+                }
             }
             .map(|resp| {
                 let response = TaskResp {

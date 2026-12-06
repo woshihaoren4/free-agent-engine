@@ -267,6 +267,7 @@ impl Gateway {
                     &self.home,
                     &server,
                     SessionCreateRequest {
+                        session_id: None,
                         name: String::new(),
                         target: PlanTarget::Agent {
                             agent_id: self.config.agent_id.clone(),

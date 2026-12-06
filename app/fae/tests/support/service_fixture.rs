@@ -252,7 +252,14 @@ async fn model_with_gate(
                         }
                         if text.contains("slow") { tokio::time::sleep(Duration::from_secs(30)).await; }
                         let tool_result = messages.last().is_some_and(|m| m["role"] == "tool");
-                        let (delta, reason) = if matches!(text.as_str(), "Retry timeout handling" | "plan:continue") {
+                        let (delta, reason) = if let Some(input) = text.strip_prefix("cloud:delegate:") {
+                            if tool_result {
+                                (json!({"role":"assistant","content":messages.last().unwrap()["content"]}), "stop")
+                            } else {
+                                let args = json!({"agent_id":"worker","input":input});
+                                (json!({"role":"assistant","tool_calls":[{"index":0,"id":"cloud-1","type":"function","function":{"name":"agent","arguments":args.to_string()}}]}), "tool_calls")
+                            }
+                        } else if matches!(text.as_str(), "Retry timeout handling" | "plan:continue") {
                             plan_model_response(&body, &messages, &text)
                         } else if text.starts_with("timer:create:") && !tool_result {
                             use chrono::{Datelike, Timelike};

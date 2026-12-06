@@ -418,35 +418,55 @@ impl SingleAgentPlanBuilder {
         &self,
         ctx: &Ctx,
         parent_agent_name: &str,
-        agent_ids: &[String],
+        configs: &[SubAgentConfig],
     ) -> anyhow::Result<Vec<ResolvedSubAgent>> {
-        let mut agents = Vec::with_capacity(agent_ids.len());
-        let mut seen = std::collections::HashSet::with_capacity(agent_ids.len());
-        for agent_id in agent_ids {
+        let mut agents = Vec::with_capacity(configs.len());
+        let mut seen = std::collections::HashSet::with_capacity(configs.len());
+        for entry in configs {
+            let agent_id = entry.id();
             validate_agent_id(agent_id)?;
             anyhow::ensure!(
-                agent_id != parent_agent_name,
-                "agent `{parent_agent_name}` cannot mount itself as a sub-agent"
-            );
-            anyhow::ensure!(
-                seen.insert(agent_id.clone()),
+                seen.insert(agent_id),
                 "sub-agent `{agent_id}` is configured more than once"
             );
-            let source = SingleAgentSource::AgentId(agent_id.clone());
-            let (config, _) = self
-                .load_execution_config(ctx, &source)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("load sub-agent `{agent_id}` configuration: {error}")
-                })?;
+            let (source, desc) = match entry {
+                SubAgentConfig::Local { id } => {
+                    anyhow::ensure!(
+                        id != parent_agent_name,
+                        "agent `{parent_agent_name}` cannot mount itself as a sub-agent"
+                    );
+                    let source = SingleAgentSource::AgentId(id.clone());
+                    let (config, _) =
+                        self.load_execution_config(ctx, &source)
+                            .await
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "load sub-agent `{agent_id}` configuration: {error}"
+                                )
+                            })?;
+                    (SubAgentRoute::Local(source), config.agent.desc)
+                }
+                SubAgentConfig::Cloud {
+                    addr,
+                    token,
+                    desc,
+                    workspace,
+                    ..
+                } => {
+                    let target =
+                        CloudSubAgent::new(addr, token, workspace.as_deref()).map_err(|error| {
+                            anyhow::anyhow!("cloud sub-agent `{agent_id}`: {error}")
+                        })?;
+                    (SubAgentRoute::Cloud(target), desc.trim().to_owned())
+                }
+            };
             anyhow::ensure!(
-                !config.agent.desc.trim().is_empty(),
+                !desc.trim().is_empty(),
                 "sub-agent `{agent_id}` description cannot be empty"
             );
             agents.push(ResolvedSubAgent {
-                agent_id: agent_id.clone(),
-                desc: config.agent.desc,
-                // Reuse the source that was pinned in this execution.
+                agent_id: agent_id.into(),
+                desc,
                 source,
             });
         }

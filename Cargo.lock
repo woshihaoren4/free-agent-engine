@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "fae"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1323,7 +1323,6 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "rfd",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1334,7 +1333,6 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "wd_tools 0.14.15",
- "webpki-roots 1.0.11",
  "windows-sys 0.61.2",
 ]
 
@@ -1350,6 +1348,7 @@ dependencies = [
  "fae-async-openai",
  "fs2",
  "futures-util",
+ "http",
  "iana-time-zone",
  "pin-project",
  "semver",
@@ -1418,9 +1417,11 @@ dependencies = [
  "fae-agent",
  "fae-async-openai",
  "fs2",
+ "futures-util",
  "http",
  "reqwest",
  "rmcp",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1428,11 +1429,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite 0.28.0",
  "tower",
  "unicode-segmentation",
  "unicode-width",
  "wd_log",
  "wd_tools 0.14.15",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

@@ -97,8 +97,8 @@ pub struct SingleAgentConfig {
     pub skills: Vec<SkillQuery>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    #[serde(default)]
-    pub sub_agents: Vec<String>,
+    #[serde(default, deserialize_with = "sub_agent::deserialize_sub_agents")]
+    pub sub_agents: Vec<SubAgentConfig>,
     #[serde(default)]
     pub workflows: Vec<String>,
 }
@@ -115,6 +115,10 @@ pub enum SingleAgentSource {
     AgentId(String),
     Paths { config: PathBuf, prompt: PathBuf },
 }
+
+mod sub_agent;
+use sub_agent::SubAgentRoute;
+pub use sub_agent::{CloudSubAgent, CloudToken, SubAgentConfig};
 
 const fn default_max_tool_iterations() -> usize {
     128
@@ -151,7 +155,7 @@ const TODO_TOOL_NAME: &str = "todo";
 #[derive(Debug, Clone)]
 pub struct AgentToolInvocation {
     agent_id: String,
-    source: SingleAgentSource,
+    source: SubAgentRoute,
     parent_agent_name: String,
     ancestor_agents: Vec<String>,
 }
@@ -159,7 +163,7 @@ pub struct AgentToolInvocation {
 impl AgentToolInvocation {
     fn for_sub_agent(
         agent_id: String,
-        source: SingleAgentSource,
+        source: SubAgentRoute,
         parent_agent_name: String,
         ancestor_agents: Vec<String>,
     ) -> Self {
@@ -169,6 +173,21 @@ impl AgentToolInvocation {
             parent_agent_name,
             ancestor_agents,
         }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        matches!(&self.source, SubAgentRoute::Cloud(_))
+    }
+
+    pub fn cloud_target(&self, agent_id: &str) -> anyhow::Result<Option<&CloudSubAgent>> {
+        anyhow::ensure!(
+            self.agent_id == agent_id,
+            "agent `{agent_id}` is not configured"
+        );
+        Ok(match &self.source {
+            SubAgentRoute::Local(_) => None,
+            SubAgentRoute::Cloud(target) => Some(target),
+        })
     }
 
     pub fn into_env(
@@ -181,17 +200,20 @@ impl AgentToolInvocation {
             self.agent_id == agent_id,
             "agent `{agent_id}` is not configured"
         );
+        let SubAgentRoute::Local(source) = self.source else {
+            anyhow::bail!("cloud sub-agent cannot run as a local Agent");
+        };
         let scope = ctx.scope()?;
         if let Some(binding) = &scope.execution {
             let (env, session) =
-                SingleAgentEnv::new_with_user_id(self.source, input, scope.user.user_id.clone());
+                SingleAgentEnv::new_with_user_id(source, input, scope.user.user_id.clone());
             let env = env
                 .with_session_id(binding.session.key().session_id.to_string())
                 .with_ancestor_agents(self.ancestor_agents);
             return Ok((env, session));
         }
         let (env, session) = SingleAgentEnv::new_with_parent_agent(
-            self.source,
+            source,
             input,
             ctx.scope()?
                 .session

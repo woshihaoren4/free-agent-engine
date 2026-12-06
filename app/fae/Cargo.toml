@@ -1,6 +1,6 @@
 [package]
 name = "fae"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 publish = false
 
@@ -17,8 +17,6 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "1"
 fs2 = "0.4"
 chrono = "0.4"
 tokio = { workspace = true }

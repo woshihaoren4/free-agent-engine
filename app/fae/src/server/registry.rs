@@ -11,6 +11,7 @@ use fae_agent::{
     PlanTarget, SingleAgentPlanBuilder, SingleAgentSource,
     protocol::{Message, RequestPayload},
 };
+use fae_engine::StoredSessionConfig;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -376,6 +377,18 @@ impl Registry {
         let open_tui_default = tui_session_route
             && principal.is_none()
             && matches!(&create.target, PlanTarget::Agent { .. });
+        let explicit_id = create.session_id.as_ref();
+        if explicit_id.is_some()
+            && (tui_session_route
+                || principal.is_some()
+                || !matches!(&create.target, PlanTarget::Agent { .. }))
+        {
+            return Err(ProtocolError::new(
+                "unsupported_operation",
+                "An explicit session ID requires an Agent on the public session route",
+            ));
+        }
+        let open_or_create = open_tui_default || explicit_id.is_some();
         let builder = SingleAgentPlanBuilder::with_home_dir(&self.home);
         let (target, user, model, definition) = match &create.target {
             PlanTarget::Agent { agent_id } => {
@@ -445,6 +458,7 @@ impl Registry {
             .as_ref()
             .map(crate::lark::identity::session_id)
             .or_else(|| open_tui_default.then(|| "default".to_owned()))
+            .or_else(|| explicit_id.map(ToString::to_string))
             .unwrap_or_else(wd_tools::uuid::v4);
         let key = Key {
             kind: match create.target {
@@ -458,7 +472,7 @@ impl Registry {
             session: session.clone(),
         };
         SessionRuntimeCheck::validate(&self.home, &key)?;
-        if open_tui_default {
+        if open_or_create {
             let existing = {
                 let state = self.state.lock().unwrap();
                 state
@@ -469,14 +483,11 @@ impl Registry {
                         if entry.key != key || entry.closing {
                             return Err(ProtocolError::new(
                                 "session_binding_conflict",
-                                "Default session is closing or belongs to another target or user",
+                                "Session is closing or belongs to another target or user",
                             ));
                         }
                         let handle = entry.handle.as_ref().ok_or_else(|| {
-                            ProtocolError::new(
-                                "session_not_found",
-                                "Default session is still starting",
-                            )
+                            ProtocolError::new("session_not_found", "Session is still starting")
                         })?;
                         Ok((handle.clone(), entry.tx.clone()))
                     })
@@ -484,11 +495,18 @@ impl Registry {
             };
             if let Some((handle, tx)) = existing {
                 use fae_agent::protocol::{ResponseMessage, ResponsePayload, ServerFrame};
+                let summary = handle.read_summary();
+                if explicit_id.is_some() && summary.session_config.target != create.target {
+                    return Err(ProtocolError::new(
+                        "session_binding_conflict",
+                        "Session belongs to another target",
+                    ));
+                }
                 let response = ResponseMessage::success(
                     &request,
                     Some(handle.key().session_id),
                     "OK",
-                    Some(ResponsePayload::SessionCreate(handle.read_summary())),
+                    Some(ResponsePayload::SessionCreate(summary)),
                 )
                 .map_err(|e| ProtocolError::new("internal_error", e))?;
                 out.send(ServerFrame::Response(response.clone()));
@@ -498,6 +516,15 @@ impl Registry {
         }
         let store = SessionWorkspace::new(&self.home, &key)?;
         let saved = store.saved()?;
+        if explicit_id.is_some()
+            && let Some(StoredSessionConfig::Snapshot(entry)) = &saved
+            && entry.summary.session_config.target != create.target
+        {
+            return Err(ProtocolError::new(
+                "session_binding_conflict",
+                "Saved session belongs to another target",
+            ));
+        }
         let workspace = store.resolve(
             create.workspace.as_deref().map(std::path::Path::new),
             saved.as_ref().map(|value| value.workspace()),
@@ -522,7 +549,7 @@ impl Registry {
             }
             if state.entries.values().any(|e| {
                 e.key.session == session
-                    && (e.key.user == user || (open_tui_default && e.open.binding.is_none()))
+                    && (e.key.user == user || (open_or_create && e.open.binding.is_none()))
             }) {
                 return Err(ProtocolError::new(
                     "session_binding_conflict",

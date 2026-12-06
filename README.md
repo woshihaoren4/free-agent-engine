@@ -43,7 +43,7 @@ flowchart LR
 ```
 
 - **Plan 决定下一步，Runtime 执行任务。** Agent 和 Workflow 是内置 Plan。Runtime 由引擎按类型或 ID 调度。Rust 执行接口保留泛型，公开 WebSocket 接口（`0.1.0`）通过适配层收发 JSON。
-- **Session 保存会话，Execution 表示一次运行。** 同一 Session 同时最多有一次活跃执行。每次执行固定 Agent 或 Workflow 定义、工作区和引擎快照；子 Agent 和 Workflow 节点在这次执行中派生各自的调用。
+- **Session 保存会话，Execution 表示一次运行。** 同一 Session 同时最多有一次活跃执行。每次执行固定 Agent 或 Workflow 定义、工作区和引擎快照；本地子 Agent 和 Workflow 节点在这次执行中派生各自的调用。
 - **后台服务持有执行状态。** CLI 按需启动服务，默认监听 `127.0.0.1:6666`。关闭客户端后任务继续运行，可以重新连接。用 `fae server status` 查看状态，用 `fae server stop` 停止服务。飞书网关可单独启动；后台服务也负责持久化定时任务的调度。
 
 Rust 集成可从 [`fae-agent`](crates/fae-agent/src/lib.rs) 的 Plan、Runtime 和 Hook 接口，以及 [`fae-engine`](crates/fae-engine/src/lib.rs) 的执行入口开始。仓库的 [Single Agent 示例](examples/single_agent.rs) 演示了流式输出、取消和结果查询；设置模型凭据后，先运行 `cargo run -p fae -- init --agent-id workspace-assistant`，再运行 `cargo run -p examples --example single_agent`。
@@ -53,9 +53,9 @@ Rust 集成可从 [`fae-agent`](crates/fae-agent/src/lib.rs) 的 Plan、Runtime 
 子 Agent 可以独立运行，也可以由父 Agent 按需委派。比如给默认 Agent 配一个专门审查的 `reviewer`：
 
 1. 执行 `fae init --agent-id reviewer`，在 `~/.fae/agents/reviewer_config.json` 中填写 `agent.desc`，并按需创建 `reviewer_prompt.txt`，为它设定自己的角色和规则。
-2. 在父 Agent 的 `fae_config.json` 顶层设置 `"sub_agents": ["reviewer"]`。FAE 会自动挂载 `agent` 工具，父 Agent 根据子 Agent 的 ID 和职责描述选择是否调用，并收到它的最终结果。
+2. 在父 Agent 的 `fae_config.json` 顶层设置 `"sub_agents": [{"type":"local","id":"reviewer"}]`。FAE 会自动挂载 `agent` 工具，父 Agent 根据子 Agent 的 ID 和职责描述选择是否调用，并收到它的最终结果。
 
-通过后台服务执行时，子 Agent 继承父级的用户、Session ID 和工作区，但有独立的调用标识，会话历史也按各自的 Agent ID 存储。配置字段见 [Agent 配置参考](docs/skills/fae-agent/references/agent-api.md#3-agent-config)。
+本地子 Agent 继承父级的用户、Session ID 和工作区，有独立的调用标识和历史分区。`cloud` 子 Agent 连接远端 FAE，沿用父 Session ID，使用远端用户和工作区，可通过 `workspace` 指定本次执行的远端目录。配置见 [远程子 Agent](docs/faeplan/remote-sub-agent.md)。
 
 ## Hook 与插件
 
