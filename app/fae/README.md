@@ -116,7 +116,7 @@ fae agent --server wss://fae.example.com:8443 --agent-id reviewer
 The TUI selects its token in this order: `--token`, `FAE_TUI_TOKEN`, then
 `<FAE_HOME>/server/server.token`. With `--server`, it uses the specified
 endpoint without starting a local service. An explicit `--workspace` is a
-path on the remote host. See [remote TUI connections](../../docs/faeplan/remote-tui.md)
+path on the remote host. See [remote TUI connections](../../docs/faeplan/service-and-session.md#远程-tui)
 for listener setup and session behavior.
 
 ## Feishu gateway
@@ -495,7 +495,7 @@ parent prompt receives only each sub-agent's ID and description. Local Agent
 entries use `agent.desc`; `cloud` entries declare `addr`, `desc`, and an optional
 `token`. An empty token uses `FAE_TUI_TOKEN` from the process running the parent.
 An optional `workspace` overrides the remote execution directory for each call.
-See [remote sub-agents](../../docs/faeplan/remote-sub-agent.md) for configuration
+See [remote sub-agents](../../docs/faeplan/service-and-session.md#远程子-agent) for configuration
 and session behavior.
 Configured workflows are exposed through the `workflow` model tool, and
 each workflow's ID and non-empty `desc` are added to the parent prompt. Both

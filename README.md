@@ -55,7 +55,7 @@ Rust 集成可从 [`fae-agent`](crates/fae-agent/src/lib.rs) 的 Plan、Runtime 
 1. 执行 `fae init --agent-id reviewer`，在 `~/.fae/agents/reviewer_config.json` 中填写 `agent.desc`，并按需创建 `reviewer_prompt.txt`，为它设定自己的角色和规则。
 2. 在父 Agent 的 `fae_config.json` 顶层设置 `"sub_agents": [{"type":"local","id":"reviewer"}]`。FAE 会自动挂载 `agent` 工具，父 Agent 根据子 Agent 的 ID 和职责描述选择是否调用，并收到它的最终结果。
 
-本地子 Agent 继承父级的用户、Session ID 和工作区，有独立的调用标识和历史分区。`cloud` 子 Agent 连接远端 FAE，沿用父 Session ID，使用远端用户和工作区，可通过 `workspace` 指定本次执行的远端目录。配置见 [远程子 Agent](docs/faeplan/remote-sub-agent.md)。
+本地子 Agent 继承父级的用户、Session ID 和工作区，有独立的调用标识和历史分区。`cloud` 子 Agent 连接远端 FAE，沿用父 Session ID，使用远端用户和工作区，可通过 `workspace` 指定本次执行的远端目录。配置见 [远程子 Agent](docs/faeplan/service-and-session.md#远程子-agent)。
 
 ## Hook 与插件
 

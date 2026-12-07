@@ -8,6 +8,23 @@
 
 `--fae-home` 或 `FAE_HOST` 选择实例目录，默认为 `~/.fae`。`server.config` 用于客户端发现运行实例；`server/` 存放服务 token、进程锁、启停锁和服务日志。服务由 CLI 按需启动，未注册为系统服务。
 
+服务启动时读取 `FAE_SERVER_TOKEN`，未设置则随机生成。同一 token 用于普通会话和控制路由的 Bearer 鉴权，并写入 `server/server.token`（Unix 权限 `0600`），不写入 `server.config`。飞书使用独立凭证。轮换 token 时须带新值重启服务并更新客户端；重启时未设置变量则生成新值。
+
+### 远程 TUI
+
+```bash
+# 远端
+FAE_SERVER_TOKEN='<shared-token>' fae server start --address 0.0.0.0 --port 6666
+# 本机
+FAE_TUI_TOKEN='<shared-token>' fae agent --server ws://10.0.0.20:6666 --agent-id reviewer
+```
+
+`--server` 接受显式端口的 `ws://` 或 `wss://` 源地址，可带末尾 `/`。跨不可信网络时使用 TLS 反向代理，转发 WebSocket Upgrade 和 `Authorization`。指定 `--server` 后不发现或启动本地服务，只支持交互式 `fae agent`，不接受 `--agent-config`、`--agent-prompt` 或一次性 Prompt。
+
+TUI 按 `--token` → `FAE_TUI_TOKEN` → `<FAE_HOME>/server/server.token` 选择第一个已提供的凭证。token 须为非空的可见 ASCII 字符序列；文件值先去除首尾空白。选中的来源无效或握手返回 `401` 时直接报错。用文件连接远端时，可以通过 `--fae-home` 指定独立目录，无需复制服务发现文件。
+
+Agent 和 Session 均在远端查找。首次打开默认会话走 TUI 专用路由，显式 `--session-id`、会话命令和重连走公共路由。`--workspace` 指远端已有的绝对目录；未指定时复用服务保存的目录，新会话默认使用服务进程的当前目录。历史通过 `conversation/list` 分页读取，每页最多 100 条；`/clear` 只清屏并回到历史末尾。图片可用 URL 或 `data:`，不支持本机路径附件。重连沿用原地址和凭证来源（文件会重读），按原会话与游标续订；会话失效或流标识变化时需重新打开。
+
 ## 执行与存储
 
 | 概念 | 职责 |
@@ -21,9 +38,38 @@
 
 新 Agent 会话未指定名称时保持为空，直到第一条非空文本查询被受理后再命名，最多相当于 30 个中文字符（英文字母按半个计算）。已确定的名称会保存，后续输入不会覆盖。旧快照若未明确保存命名状态且仍使用 Agent ID 占位，会从第一条历史查询恢复名称。
 
-执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和本地子 Agent 在同一次 Execution 中派生 Invocation；[远程子 Agent](remote-sub-agent.md) 在远端启动独立 Execution；Timer 为每次触发创建新 Session。
+执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和本地子 Agent 在同一次 Execution 中派生 Invocation；[远程子 Agent](#远程子-agent) 在远端启动独立 Execution；Timer 为每次触发创建新 Session。
 
-`start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；TUI 默认明确传入客户端当前目录。运行中的工具和子调用使用固定 workspace，不切换进程 cwd。
+`start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；本地 TUI 默认传入客户端当前目录。运行中的工具和本地子调用使用固定 workspace，不切换进程 cwd。
+
+### 远程子 Agent
+
+在父 Agent 配置顶层声明 `sub_agents`，模型通过 `agent({"agent_id":"…","input":"…"})` 委派，只能看到已配置的 ID 和职责描述。
+
+```json
+{
+  "sub_agents": [
+    {"type": "local", "id": "reviewer"},
+    {
+      "type": "cloud",
+      "id": "researcher",
+      "addr": "ws://192.0.2.10:80",
+      "desc": "查询资料并返回有来源的结论",
+      "workspace": "/srv/research"
+    }
+  ]
+}
+```
+
+- `local` 从子 Agent 的 `agent.desc` 取描述，不允许挂载自身；旧字符串写法仍按 `local` 读取。两种类型共用同一个 ID 列表，不能重复。
+- `cloud` 的 `id` 由远端服务解析，`desc` 去除首尾空白后不能为空，`addr` 为带显式端口的 `ws://` 或 `wss://` 源地址。`token` 省略或为 `""` 时读取父进程的 `FAE_TUI_TOKEN`，不读取 token 文件或在鉴权失败后换凭证。路由和凭证不进入 Prompt，凭证在日志和错误中脱敏。
+- `workspace` 省略、为 `null` 或为空时使用远端会话的默认目录；非空时必须是远端已有的绝对目录，只覆盖本次执行。远端从目标配置解析用户；父用户、工作区和历史不传输，必要上下文放入 `input`。
+
+委派通过公共会话路由，用父 `session_id` [打开或创建会话](#websocket-协议-010)，核对返回的 ID 和 Agent 目标，再用独立 `request_id` 发送 `execution/start`。远端启动自己的根 Execution；客户端按 `execution_id` 用 `execution/get` 查询终态，不订阅中间输出。同一会话并发执行会返回忙；远程委派绕回仍在执行的同一会话也会被拒绝。
+
+父执行取消或委派等待达到 10 分钟时，客户端最多用 5 秒尝试停止远端执行。若 `start` 回包丢失，用 `execution/get` 的 `input_request_id` 查到受理记录后再发 `execution/stop`。网络异常时只读恢复，不重发 `start`；无法确认时返回状态未知。关闭 WebSocket 不会停止远端执行。
+
+实现见[子 Agent 配置](../../crates/fae-agent/src/plan/single_agent/sub_agent.rs)、[远程委派客户端](../../crates/fae-engine/src/tools/agent/remote.rs)和[会话注册表](../../app/fae/src/server/registry.rs)。
 
 ### Single Agent Plan 模式
 
@@ -46,6 +92,7 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 | --- | --- |
 | `/api/0.1.0/control` | 服务状态与控制、插件管理、公开 Plan/Runtime 调用、流读取与关闭 |
 | `/api/0.1.0/session` | 常规会话的创建、配置、历史、执行和订阅 |
+| `/api/0.1.0/tui/session` | TUI 打开默认会话 |
 | `/api/0.1.0/lark/session` | 仅回环连接，使用独立网关 token 和 `x-fae-lark-principal` 绑定飞书会话身份 |
 
 握手使用 `Authorization: Bearer <token>`，服务拒绝含 `Origin` 的连接。公共请求必须包含 `api_version`、`request_id`、`event`、`session`、`plan`、`payload`。`session` 和 `plan` 不适用时为 `null`；Runtime 调用用 `call: {"runtime_id":"…"}`。响应的 `response_id` 等于原 `request_id`，`msg` 提供说明。成功时 `code` 为 `0`，业务值直接放在 `payload`；错误时 `payload` 为 `null`。响应保留 `api_version`、`session` 和 `plan`，没有 `event`，客户端用原请求选择响应类型。
@@ -63,7 +110,9 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 }
 ```
 
-公共会话路由的 Agent 目标可在创建请求的 `payload` 传可选 `session_id`，按该 ID 打开或创建会话，创建信封的 `session` 仍为 `null`。同一 ID 的公共会话属于其他目标或用户时返回冲突。对已知会话的后续操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
+公共会话路由的 Agent 目标可在创建请求的 `payload` 传可选 `session_id`，按该 ID 打开或创建会话，创建信封的 `session` 仍为 `null`。服务复用同一目标、用户和 ID 的活跃会话，或从同一身份的快照恢复；同一 ID 被其他目标或用户占用时返回冲突。旧服务须升级才能支持指定 ID；省略时仍由服务分配，TUI 和飞书的专用入口保持各自的会话身份规则。
+
+对已知会话的后续操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
 
 会话 Runtime 将配置和状态快照存到 `<FAE Home>/session/<agent_id>/<user_id>/<session_id>.json`，`.jsonl` 对话历史位于同一目录。TUI 和飞书使用相同的存储和查询规则，按 Agent 和用户 ID 区分会话。新建、打开会话及执行或更新配置会记录使用时间，列表和状态查询不会改变排序。离线会话可查看最后保存的配置和执行摘要；只有历史或工作区文件的会话使用文件修改时间，未保存的状态无法查询。
 
