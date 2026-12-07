@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, IsTerminal, Write},
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -45,13 +46,14 @@ use super::log_capture::{CapturedLog, LogCapture, LogKind};
 #[cfg(test)]
 use super::log_capture::{LogStream, captured_log_kind, strip_ansi};
 use super::render::{message_heading, plain_transcript};
-use super::state::{BufferedMessage, Message, MessageKind, Mode, RunState};
+use super::state::{BufferedMessage, ContentVisibility, Message, MessageKind, Mode, RunState};
 
 const SPINNER: &[&str] = &["-", "\\", "|", "/"];
 const OUTPUT_STATUS: &str = "Outputting...";
 const OUTPUT_ANIMATION_STEPS: usize = OUTPUT_STATUS.len() + 3;
 const PAGE_SCROLL_LINES: u16 = 8;
 const MOUSE_SCROLL_LINES: u16 = 3;
+const TOOL_PREVIEW_ROWS: u16 = 3;
 const LOG_PREVIEW_CHARS: usize = 250;
 const ADD_IMAGE_LABEL: &str = " + Add image";
 const IMAGES_LABEL: &str = "  Images: ";
@@ -309,8 +311,8 @@ impl TerminalUi {
         self.messages.splice(..0, restored);
         if reveal {
             let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
-            let paragraph = transcript_paragraph(&self.messages, self.color, self.spinner);
-            self.scroll_from_bottom = transcript_scroll_limit(&paragraph, area);
+            let layout = TranscriptLayout::new(&self.messages, false, 0, transcript_inner(area));
+            self.scroll_from_bottom = layout.scroll_limit();
         }
     }
 
@@ -331,7 +333,7 @@ impl TerminalUi {
 
     pub(crate) fn push_query_result(&mut self, content: &str) {
         let mut message = self.transcript_message(MessageKind::System, content);
-        message.expanded = true;
+        message.visibility = ContentVisibility::Expanded;
         self.messages.push(message);
         self.scroll_from_bottom = 0;
     }
@@ -623,7 +625,7 @@ impl TerminalUi {
                 self.flush_child_streams(&run_id, None);
                 self.finish_stream();
                 self.messages.push(Message::new(
-                    MessageKind::Tool,
+                    MessageKind::ToolCall,
                     title(&format!("Called {source}")),
                     pretty_json_text(&arguments),
                     None,
@@ -1073,19 +1075,12 @@ impl TerminalUi {
     fn toggle_message_at(&mut self, column: u16, row: u16) {
         let frame_area = self.terminal.get_frame().area();
         let ([_, transcript_area, ..], _) = frame_areas(frame_area, &self.composer);
-        let Some(index) = message_at_position(
-            &self.messages,
-            transcript_area,
-            self.scroll_from_bottom,
-            column,
-            row,
-        ) else {
-            return;
-        };
-        let message = &mut self.messages[index];
-        if message.is_collapsible() {
-            message.expanded = !message.expanded;
-        }
+        toggle_transcript_message(
+            &mut self.messages,
+            transcript_inner(transcript_area),
+            &mut self.scroll_from_bottom,
+            Position::new(column, row),
+        );
     }
 
     fn scroll_up(&mut self, lines: u16) {
@@ -1355,22 +1350,151 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
 }
 
 fn draw_transcript(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
-    let paragraph = transcript_paragraph(view.messages, view.color, view.spinner);
-    let max_scroll = transcript_scroll_limit(&paragraph, area);
-    let scroll = max_scroll.saturating_sub(view.scroll_from_bottom.min(max_scroll));
-    frame.render_widget(paragraph.scroll((scroll, 0)), area);
+    let area = transcript_inner(area);
+    if view.messages.is_empty() {
+        frame.render_widget(
+            transcript_paragraph(vec![
+                Line::default(),
+                Line::from(Span::styled(
+                    " Start by entering a task below.",
+                    Style::default().fg(color(view.color, Color::DarkGray)),
+                )),
+            ]),
+            area,
+        );
+        return;
+    }
+    TranscriptLayout::new(view.messages, view.color, view.spinner, area)
+        .draw(frame, view.scroll_from_bottom);
 }
 
-fn transcript_paragraph(messages: &[Message], color: bool, spinner: usize) -> Paragraph<'_> {
-    Paragraph::new(transcript_text(messages, color, spinner))
-        .wrap(Wrap { trim: false })
-        .block(Block::default().padding(Padding::horizontal(1)))
+fn transcript_inner(area: Rect) -> Rect {
+    Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    )
 }
 
-fn transcript_scroll_limit(paragraph: &Paragraph<'_>, area: Rect) -> u16 {
-    let width = area.width.saturating_sub(2);
-    let total_lines = paragraph.line_count(width).min(u16::MAX as usize) as u16;
-    total_lines.saturating_sub(area.height)
+fn transcript_paragraph(text: impl Into<Text<'static>>) -> Paragraph<'static> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
+}
+
+struct TranscriptEntry {
+    paragraph: Paragraph<'static>,
+    heading: Range<u16>,
+    end: u16,
+}
+
+struct TranscriptLayout {
+    entries: Vec<TranscriptEntry>,
+    area: Rect,
+}
+
+impl TranscriptLayout {
+    fn new(messages: &[Message], use_color: bool, pulse: usize, area: Rect) -> Self {
+        let mut end = 0u16;
+        let entries = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                let start = end.saturating_add(u16::from(index > 0));
+                let heading = message_heading_line(message, use_color, pulse);
+                let heading_rows = wrapped_rows(&transcript_paragraph(heading.clone()), area.width);
+                let heading_end = start.saturating_add(heading_rows);
+                let mut lines = vec![heading];
+                if message.shows_content() {
+                    lines.extend(message_content_lines(message, use_color));
+                }
+                let paragraph = transcript_paragraph(lines);
+                let rows = wrapped_rows(&paragraph, area.width);
+                let rows = if message.visibility == ContentVisibility::Preview {
+                    rows.min(heading_rows.saturating_add(TOOL_PREVIEW_ROWS))
+                } else {
+                    rows
+                };
+                end = start.saturating_add(rows);
+                TranscriptEntry {
+                    paragraph,
+                    heading: start..heading_end,
+                    end,
+                }
+            })
+            .collect();
+        Self { entries, area }
+    }
+
+    fn scroll_limit(&self) -> u16 {
+        self.entries
+            .last()
+            .map_or(0, |entry| entry.end.saturating_sub(self.area.height))
+    }
+
+    fn scroll(&self, scroll_from_bottom: u16) -> u16 {
+        self.scroll_limit().saturating_sub(scroll_from_bottom)
+    }
+
+    fn draw(self, frame: &mut Frame<'_>, scroll_from_bottom: u16) {
+        let top = self.scroll(scroll_from_bottom);
+        let bottom = top.saturating_add(self.area.height);
+        for entry in self.entries {
+            let start = entry.heading.start.max(top);
+            let end = entry.end.min(bottom);
+            if start < end {
+                let area = Rect::new(
+                    self.area.x,
+                    self.area.y + (start - top),
+                    self.area.width,
+                    end - start,
+                );
+                frame.render_widget(
+                    entry.paragraph.scroll((start - entry.heading.start, 0)),
+                    area,
+                );
+            }
+        }
+    }
+
+    fn message_at_position(&self, scroll_from_bottom: u16, position: Position) -> Option<usize> {
+        if !self.area.contains(position) {
+            return None;
+        }
+        let clicked_line = self
+            .scroll(scroll_from_bottom)
+            .saturating_add(position.y - self.area.y);
+        self.entries
+            .iter()
+            .position(|entry| entry.heading.contains(&clicked_line))
+    }
+}
+
+fn toggle_transcript_message(
+    messages: &mut [Message],
+    area: Rect,
+    scroll_from_bottom: &mut u16,
+    position: Position,
+) {
+    if !area.contains(position) {
+        return;
+    }
+    let layout = TranscriptLayout::new(messages, false, 0, area);
+    let Some(index) = layout.message_at_position(*scroll_from_bottom, position) else {
+        return;
+    };
+    let message = &mut messages[index];
+    message.toggle_content();
+    if message.kind.is_tool() && message.is_collapsible() {
+        let heading_start = layout.entries[index].heading.start;
+        let updated = TranscriptLayout::new(messages, false, 0, area);
+        // Keep the disclosure reachable even when the expanded details fill the viewport.
+        *scroll_from_bottom =
+            updated.scroll_limit() - updated.scroll(*scroll_from_bottom).min(heading_start);
+    }
+}
+
+fn wrapped_rows(paragraph: &Paragraph<'_>, width: u16) -> u16 {
+    paragraph.line_count(width).min(u16::MAX as usize) as u16
 }
 
 fn draw_composer(
@@ -1538,59 +1662,29 @@ fn attachment_remove_index(attachments: &[String], column: u16) -> Option<usize>
     None
 }
 
-fn transcript_text(messages: &[Message], use_color: bool, pulse: usize) -> Text<'static> {
-    let mut lines = Vec::new();
-    if messages.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " Start by entering a task below.",
-            Style::default().fg(color(use_color, Color::DarkGray)),
-        )));
-        return Text::from(lines);
+fn message_heading_line(message: &Message, use_color: bool, pulse: usize) -> Line<'static> {
+    let (marker_color, modifier) = match message.kind {
+        MessageKind::User => (Color::Cyan, Modifier::BOLD),
+        MessageKind::Assistant => (Color::Green, Modifier::BOLD),
+        MessageKind::Reasoning => (Color::DarkGray, Modifier::ITALIC),
+        MessageKind::ToolCall | MessageKind::Tool => (Color::Yellow, Modifier::BOLD),
+        MessageKind::Workflow => (Color::Green, Modifier::BOLD),
+        MessageKind::Notice => (Color::Blue, Modifier::BOLD),
+        MessageKind::System => (Color::DarkGray, Modifier::DIM),
+        MessageKind::Help => (Color::White, Modifier::empty()),
+        MessageKind::LogOutput => (Color::Gray, Modifier::empty()),
+        MessageKind::LogError | MessageKind::Error => (Color::Red, Modifier::BOLD),
+    };
+    let mut spans = vec![Span::styled(
+        message_heading(message),
+        Style::default()
+            .fg(color(use_color, marker_color))
+            .add_modifier(modifier),
+    )];
+    if message.stream_id.is_some() {
+        spans.extend(output_status_spans(use_color, pulse));
     }
-
-    for (index, message) in messages.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::from(""));
-        }
-        let (marker, marker_color, modifier) = match message.kind {
-            MessageKind::User => (">", Color::Cyan, Modifier::BOLD),
-            MessageKind::Assistant => ("*", Color::Green, Modifier::BOLD),
-            MessageKind::Reasoning => ("-", Color::DarkGray, Modifier::ITALIC),
-            MessageKind::Tool => ("$", Color::Yellow, Modifier::BOLD),
-            MessageKind::Workflow => ("+", Color::Green, Modifier::BOLD),
-            MessageKind::Notice => ("-", Color::Blue, Modifier::BOLD),
-            MessageKind::System => ("-", Color::DarkGray, Modifier::DIM),
-            MessageKind::Help => ("-", Color::White, Modifier::empty()),
-            MessageKind::LogOutput => ("-", Color::Gray, Modifier::empty()),
-            MessageKind::LogError => ("!", Color::Red, Modifier::BOLD),
-            MessageKind::Error => ("!", Color::Red, Modifier::BOLD),
-        };
-        let heading = if message.title.is_empty() {
-            marker.to_string()
-        } else {
-            format!("{marker} {}", message.title)
-        };
-        let disclosure = if message.is_collapsible() {
-            if message.expanded { "[-] " } else { "[+] " }
-        } else {
-            ""
-        };
-        let mut heading_spans = vec![Span::styled(
-            format!("{disclosure}{heading}"),
-            Style::default()
-                .fg(color(use_color, marker_color))
-                .add_modifier(modifier),
-        )];
-        if message.stream_id.is_some() {
-            heading_spans.extend(output_status_spans(use_color, pulse));
-        }
-        lines.push(Line::from(heading_spans));
-        if message.shows_content() && !message.content.is_empty() {
-            lines.extend(message_content_lines(message, use_color));
-        }
-    }
-    Text::from(lines)
+    Line::from(spans)
 }
 
 #[derive(Clone, Copy)]
@@ -1707,6 +1801,11 @@ fn message_content_lines(message: &Message, use_color: bool) -> Vec<Line<'static
         message
             .content
             .lines()
+            .take(if message.visibility == ContentVisibility::Preview {
+                usize::from(TOOL_PREVIEW_ROWS)
+            } else {
+                usize::MAX
+            })
             .map(|content_line| {
                 let content = format!(" {content_line}");
                 match content_color {
@@ -1739,56 +1838,6 @@ fn output_status_spans(use_color: bool, tick: usize) -> Vec<Span<'static>> {
         spans.push(Span::styled(character.to_string(), style));
     }
     spans
-}
-
-fn message_at_position(
-    messages: &[Message],
-    area: Rect,
-    scroll_from_bottom: u16,
-    column: u16,
-    row: u16,
-) -> Option<usize> {
-    if row < area.top()
-        || row >= area.bottom()
-        || column <= area.left()
-        || column >= area.right().saturating_sub(1)
-    {
-        return None;
-    }
-
-    let width = area.width.saturating_sub(2);
-    let mut heading_ranges = Vec::with_capacity(messages.len());
-    let mut total_lines = 0u16;
-    for (index, message) in messages.iter().enumerate() {
-        if index > 0 {
-            total_lines = total_lines.saturating_add(1);
-        }
-        let heading_start = total_lines;
-        total_lines =
-            total_lines.saturating_add(wrapped_line_count(&message_heading(message, true), width));
-        heading_ranges.push((heading_start..total_lines, index));
-
-        if message.shows_content() {
-            for line in message_content_lines(message, false) {
-                total_lines =
-                    total_lines.saturating_add(wrapped_line_count(&line.to_string(), width));
-            }
-        }
-    }
-
-    let max_scroll = total_lines.saturating_sub(area.height);
-    let scroll = max_scroll.saturating_sub(scroll_from_bottom.min(max_scroll));
-    let clicked_line = scroll.saturating_add(row.saturating_sub(area.y));
-    heading_ranges
-        .into_iter()
-        .find_map(|(range, index)| range.contains(&clicked_line).then_some(index))
-}
-
-fn wrapped_line_count(line: &str, width: u16) -> u16 {
-    Paragraph::new(line)
-        .wrap(Wrap { trim: false })
-        .line_count(width)
-        .min(u16::MAX as usize) as u16
 }
 
 fn color(enabled: bool, value: Color) -> Color {
@@ -1851,18 +1900,24 @@ fn apply_output_delta(
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or("tool");
                 let event: fae_agent::SessionEventData = serde_json::from_value(value.clone())?;
-                let (label, content) = match event {
-                    SessionEventData::ToolCall { arguments, .. } => ("Called", arguments),
+                let (kind, label, content) = match event {
+                    SessionEventData::ToolCall { arguments, .. } => {
+                        (MessageKind::ToolCall, "Called", arguments)
+                    }
                     SessionEventData::ToolOutput {
                         output, completed, ..
-                    } => (if completed { "Completed" } else { "Running" }, output),
+                    } => (
+                        MessageKind::Tool,
+                        if completed { "Completed" } else { "Running" },
+                        output,
+                    ),
                     _ => continue,
                 };
                 for message in messages.iter_mut() {
                     message.stream_id = None;
                 }
                 messages.push(Message::new(
-                    MessageKind::Tool,
+                    kind,
                     agent_title(agent_name, &format!("{label} {tool_name}")),
                     pretty_json_text(&content),
                     None,
@@ -2029,6 +2084,20 @@ mod tests {
     };
 
     use super::*;
+
+    fn transcript_text(messages: &[Message], use_color: bool, pulse: usize) -> Text<'static> {
+        let mut lines = Vec::new();
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 {
+                lines.push(Line::default());
+            }
+            lines.push(message_heading_line(message, use_color, pulse));
+            if message.shows_content() {
+                lines.extend(message_content_lines(message, use_color));
+            }
+        }
+        Text::from(lines)
+    }
 
     #[test]
     fn composer_edits_unicode_at_character_boundaries() {
@@ -2347,7 +2416,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].kind, MessageKind::Assistant);
         assert_eq!(messages[0].title, "fae: Plugin byte_agent_plan");
-        assert!(messages[0].expanded);
+        assert_eq!(messages[0].visibility, ContentVisibility::Expanded);
         assert!(messages[0].render_markdown);
         assert!(messages[0].stream_id.is_none());
         let heading = &transcript_text(&messages, true, 0).lines[0].spans[0];
@@ -2369,7 +2438,7 @@ mod tests {
         apply_output_delta(&mut messages, &mut receipts, &delta, "fae").unwrap();
         assert_eq!(messages[2].kind, MessageKind::System);
         assert_eq!(messages[2].title, "fae: Plugin byte_agent_plan");
-        assert!(!messages[2].expanded);
+        assert_eq!(messages[2].visibility, ContentVisibility::Hidden);
         assert!(!messages[2].render_markdown);
     }
 
@@ -2402,13 +2471,15 @@ mod tests {
         delta.source = OutputSource::Tool {
             tool_name: Some("shell".into()),
         };
-        for (event, expected) in [
+        for (event, expected, kind, visibility) in [
             (
                 SessionEventData::ToolCall {
                     call_id: "call".into(),
                     arguments: r#"{"cmd":"pwd"}"#.into(),
                 },
                 "Called shell",
+                MessageKind::ToolCall,
+                ContentVisibility::Preview,
             ),
             (
                 SessionEventData::ToolOutput {
@@ -2417,6 +2488,8 @@ mod tests {
                     completed: false,
                 },
                 "Running shell",
+                MessageKind::Tool,
+                ContentVisibility::Hidden,
             ),
             (
                 SessionEventData::ToolOutput {
@@ -2425,6 +2498,8 @@ mod tests {
                     completed: true,
                 },
                 "Completed shell",
+                MessageKind::Tool,
+                ContentVisibility::Hidden,
             ),
         ] {
             delta.content = vec![ContentBlock::Json {
@@ -2432,7 +2507,8 @@ mod tests {
             }];
             apply_output_delta(&mut messages, &mut receipts, &delta, "researcher").unwrap();
             let message = messages.last().unwrap();
-            assert_eq!(message.kind, MessageKind::Tool);
+            assert_eq!(message.kind, kind);
+            assert_eq!(message.visibility, visibility);
             assert_eq!(message.title, format!("researcher: {expected}"));
         }
         delta.source = serde_json::from_value(serde_json::json!({"kind": "tool"})).unwrap();
@@ -2453,11 +2529,19 @@ mod tests {
             "execution:invocation:response".into(),
             "**你好**".into(),
         );
-        assert!(message_heading(&messages[0], true).contains(OUTPUT_STATUS));
+        assert!(
+            message_heading_line(&messages[0], false, 0)
+                .to_string()
+                .contains(OUTPUT_STATUS)
+        );
 
         finalize_execution_messages(&mut messages);
 
-        assert!(!message_heading(&messages[0], true).contains(OUTPUT_STATUS));
+        assert!(
+            !message_heading_line(&messages[0], false, 0)
+                .to_string()
+                .contains(OUTPUT_STATUS)
+        );
         assert_eq!(messages[0].content, "**你好**");
         assert!(messages[0].render_markdown);
         assert_eq!(
@@ -2474,8 +2558,16 @@ mod tests {
         );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "**你好**");
-        assert!(!message_heading(&messages[0], true).contains(OUTPUT_STATUS));
-        assert!(message_heading(&messages[1], true).contains(OUTPUT_STATUS));
+        assert!(
+            !message_heading_line(&messages[0], false, 0)
+                .to_string()
+                .contains(OUTPUT_STATUS)
+        );
+        assert!(
+            message_heading_line(&messages[1], false, 0)
+                .to_string()
+                .contains(OUTPUT_STATUS)
+        );
     }
 
     #[test]
@@ -2568,14 +2660,14 @@ mod tests {
     }
 
     #[test]
-    fn non_model_details_are_collapsed_by_default() {
-        let tool = Message::new(MessageKind::Tool, "Called shell", "{\"cmd\":\"pwd\"}", None);
+    fn reasoning_details_are_collapsed_by_default() {
+        let reasoning = Message::new(MessageKind::Reasoning, "Thinking", "details", None);
         let assistant = Message::new(MessageKind::Assistant, "Assistant", "Answer", None);
 
-        assert!(tool.is_collapsible());
-        assert!(!tool.expanded);
-        assert!(!tool.shows_content());
-        assert!(assistant.expanded);
+        assert!(reasoning.is_collapsible());
+        assert_eq!(reasoning.visibility, ContentVisibility::Hidden);
+        assert!(!reasoning.shows_content());
+        assert_eq!(assistant.visibility, ContentVisibility::Expanded);
         assert!(assistant.shows_content());
     }
 
@@ -2583,9 +2675,9 @@ mod tests {
     fn help_is_white_and_always_visible_without_disclosure() {
         let mut help = Message::new(MessageKind::Help, "/status", "/session new\n/exit", None);
         assert!(!help.is_collapsible());
-        help.expanded = false;
+        help.visibility = ContentVisibility::Hidden;
 
-        assert_eq!(message_heading(&help, true), "- /status");
+        assert_eq!(message_heading(&help), "- /status");
         for (use_color, expected_color) in [(true, Color::White), (false, Color::Reset)] {
             let rendered = transcript_text(std::slice::from_ref(&help), use_color, 0);
             let lines: Vec<_> = rendered.lines.iter().map(ToString::to_string).collect();
@@ -2666,12 +2758,99 @@ mod tests {
     fn clicking_a_collapsed_heading_finds_its_message() {
         let messages = vec![
             Message::new(MessageKind::User, "You", "Question", None),
-            Message::new(MessageKind::Tool, "Called shell", "details", None),
+            Message::new(MessageKind::Reasoning, "Thinking", "details", None),
         ];
-        let area = Rect::new(0, 3, 40, 6);
+        let area = transcript_inner(Rect::new(0, 3, 40, 6));
+        let layout = TranscriptLayout::new(&messages, false, 0, area);
 
-        assert_eq!(message_at_position(&messages, area, 0, 1, 6), Some(1));
-        assert_eq!(message_at_position(&messages, area, 0, 1, 5), None);
+        assert_eq!(layout.message_at_position(0, Position::new(1, 6)), Some(1));
+        assert_eq!(layout.message_at_position(0, Position::new(1, 5)), None);
+    }
+
+    #[test]
+    fn tool_arguments_preview_three_rows_and_output_starts_hidden() {
+        let mut messages = [
+            Message::new(
+                MessageKind::ToolCall,
+                "Called shell",
+                "{\n  \"command\": \"开始 0123456789 0123456789 FULL_END\"\n}",
+                None,
+            ),
+            Message::new(
+                MessageKind::Tool,
+                "Completed",
+                "output\n0123456789012345678901234567890123456789\nOUTPUT_END",
+                None,
+            ),
+        ];
+        let outer = Rect::new(0, 0, 24, 12);
+        let area = transcript_inner(outer);
+        let mut terminal = Terminal::new(TestBackend::new(outer.width, outer.height)).unwrap();
+        let mut scroll = 0;
+        let button = Position::new(area.x + 1, area.y);
+
+        let mut draw = |messages: &[Message], scroll| {
+            terminal
+                .draw(|frame| {
+                    let layout = TranscriptLayout::new(messages, false, 0, area);
+                    let following_heading = area.y + layout.entries[1].heading.start;
+                    assert_eq!(
+                        layout.message_at_position(
+                            scroll,
+                            Position::new(area.x + 1, following_heading)
+                        ),
+                        Some(1)
+                    );
+                    layout.draw(frame, scroll);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(usize::from(outer.width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let preview = draw(&messages, scroll);
+        let rows: Vec<_> = preview.lines().collect();
+        assert!(rows[0].contains("[+] $ Called shell"));
+        assert!(rows[1].contains('{'));
+        assert!(rows[2].contains("\"command\":"));
+        assert!(!rows[3].trim().is_empty());
+        assert!(rows[4].trim().is_empty());
+        assert!(rows[5].contains("[+] $ Completed"));
+        assert!(rows[6].trim().is_empty());
+        assert!(!preview.contains("FULL_END"));
+        assert!(!preview.contains("OUTPUT_END"));
+
+        toggle_transcript_message(&mut messages, area, &mut scroll, button);
+        let expanded = draw(&messages, scroll);
+        assert!(expanded.contains("[-] $ Called shell"));
+        assert!(expanded.contains("FULL_END"));
+
+        toggle_transcript_message(&mut messages, area, &mut scroll, button);
+        let hidden = draw(&messages, scroll);
+        assert!(hidden.contains("[+] $ Called shell"));
+        assert!(!hidden.contains("\"command\":"));
+        assert!(hidden.lines().nth(2).unwrap().contains("[+] $ Completed"));
+
+        toggle_transcript_message(&mut messages, area, &mut scroll, button);
+        assert!(draw(&messages, scroll).contains("FULL_END"));
+
+        toggle_transcript_message(&mut messages, area, &mut scroll, button);
+        let output_button = Position::new(button.x, button.y + 2);
+        toggle_transcript_message(&mut messages, area, &mut scroll, output_button);
+        let expanded = draw(&messages, scroll);
+        assert!(expanded.contains("[-] $ Completed"));
+        assert!(expanded.contains("OUTPUT_END"));
+
+        toggle_transcript_message(&mut messages, area, &mut scroll, output_button);
+        let hidden = draw(&messages, scroll);
+        assert!(hidden.contains("[+] $ Completed"));
+        assert!(!hidden.contains("output"));
     }
 
     #[test]
@@ -2814,7 +2993,7 @@ mod tests {
             None,
         );
 
-        assert!(message.expanded);
+        assert_eq!(message.visibility, ContentVisibility::Expanded);
         assert!(message.shows_content());
         assert_eq!(
             plain_transcript(&[message]),

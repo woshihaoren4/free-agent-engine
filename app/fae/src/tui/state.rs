@@ -17,6 +17,7 @@ pub(super) enum MessageKind {
     User,
     Assistant,
     Reasoning,
+    ToolCall,
     Tool,
     Workflow,
     Notice,
@@ -27,6 +28,10 @@ pub(super) enum MessageKind {
     Error,
 }
 impl MessageKind {
+    pub(super) fn is_tool(self) -> bool {
+        matches!(self, Self::ToolCall | Self::Tool)
+    }
+
     pub(super) fn folds_by_default(self) -> bool {
         !matches!(
             self,
@@ -35,13 +40,20 @@ impl MessageKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContentVisibility {
+    Hidden,
+    Preview,
+    Expanded,
+}
+
 #[derive(Debug)]
 pub(super) struct Message {
     pub(super) kind: MessageKind,
     pub(super) title: String,
     pub(super) content: String,
     pub(super) stream_id: Option<String>,
-    pub(super) expanded: bool,
+    pub(super) visibility: ContentVisibility,
     pub(super) render_markdown: bool,
 }
 #[derive(Debug)]
@@ -58,10 +70,17 @@ impl Message {
         stream_id: Option<String>,
     ) -> Self {
         let content = content.into();
+        let visibility = if !kind.folds_by_default() || content.is_empty() {
+            ContentVisibility::Expanded
+        } else if kind == MessageKind::ToolCall {
+            ContentVisibility::Preview
+        } else {
+            ContentVisibility::Hidden
+        };
         Self {
             kind,
             title: title.into(),
-            expanded: !kind.folds_by_default() || content.is_empty(),
+            visibility,
             content,
             stream_id,
             render_markdown: false,
@@ -71,6 +90,16 @@ impl Message {
         self.kind.folds_by_default() && !self.content.is_empty()
     }
     pub(super) fn shows_content(&self) -> bool {
-        !self.is_collapsible() || self.expanded
+        !self.is_collapsible() || self.visibility != ContentVisibility::Hidden
+    }
+    pub(super) fn toggle_content(&mut self) {
+        if self.is_collapsible() {
+            self.visibility = match self.visibility {
+                ContentVisibility::Expanded => ContentVisibility::Hidden,
+                ContentVisibility::Hidden | ContentVisibility::Preview => {
+                    ContentVisibility::Expanded
+                }
+            };
+        }
     }
 }
