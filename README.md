@@ -59,17 +59,17 @@ Rust 集成可从 [`fae-agent`](crates/fae-agent/src/lib.rs) 的 Plan、Runtime 
 
 ## Hook 与插件
 
-**Hook** 用于在已有流程中增加或改变行为。例如，Agent Hook 可以调整查询、Prompt、历史或模型与工具请求；工具 Hook 可以提供工具描述并处理调用；模型 Hook 可以接管匹配的模型请求并返回完整结果或流。嵌入 Rust 时可以直接注册 Hook，参考 [Agent Hook 示例](examples/single_agent_hook.rs) 和 [Workflow Hook 示例](examples/workflow_hook.rs)。
+**Hook** 用于定制已有流程。例如，`SingleAgentHook` 可以调整查询、Prompt、历史或模型与工具请求。嵌入 Rust 时可以直接注册 Hook，参考 [Agent Hook 示例](examples/single_agent_hook.rs) 和 [Workflow Hook 示例](examples/workflow_hook.rs)。
 
 **Python 插件** 由 CLI 安装，可提供 Hook，也可注册全新的 Plan 或 Runtime。当前支持 Python 3.10+：
 
 | 扩展点                                       | 用途                    | 模式                 |
 | ----------------------------------------- | --------------------- | ------------------ |
-| `SingleAgentHook`、`ToolsHook`、`ModelHook` | 定制 Agent 生命周期、工具或模型调用 | `direct` / `chain` |
+| `SingleAgentHook`、`Tools`、`Models` | 定制 Agent 生命周期、提供工具或模型 | `direct` / `chain` |
 | `Plan`                                    | 实现新的任务编排逻辑            | `chain`            |
 | `Runtime`                                 | 注册并执行新的任务类型           | `direct` / `chain` |
 
-`direct` 由 Rust 按安装顺序调用各插件；`chain` 在 Python 中通过 `await next(...)` 串联。Hook 插件 API 为 `0.2.0`，Plan/Runtime 插件 API 为 `0.3.0`。
+工具和模型使用 Python SDK `0.6.0`，在插件 API `0.4.0` 的声明中用 `name` 正则匹配完整名称。工具优先走插件，未命中才按名称查找内置实现；模型没命中时，普通名称走内置后端，`plugin:` 名称报错。`chain` 通过 `await next(...)` 串联命中的实现。`SingleAgentHook` 在 `0.4.0` 中按 Agent ID 正则匹配；既有 Plan/Runtime 插件可继续使用 `0.3.0`。
 
 在仓库根目录可安装并查看自带的 Plan/Runtime 示例：
 

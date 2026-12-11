@@ -8,8 +8,6 @@ use fae_agent::{
 use serde_json::Value;
 use wd_tools::channel::{Channel, Receiver, Sender};
 
-const DEFAULT_TOOL_CHANNEL: &str = "default";
-
 pub struct ToolsRuntime {
     tools: HashMap<String, Arc<dyn Tools>>,
     tools_hooks: Vec<Box<dyn ToolsHookBuilder>>,
@@ -50,9 +48,6 @@ impl ToolsRuntime {
     }
 
     pub fn with_plugins(mut self, manager: Arc<fae_agent::plugin::PluginManager>) -> Self {
-        for channel in self.tools.keys() {
-            manager.reserve_tool(channel);
-        }
         self.plugins = Some(fae_agent::plugin::adapter::PluginAdapter::new(manager));
         self
     }
@@ -62,7 +57,7 @@ impl ToolsRuntime {
     }
 
     pub fn tool(&self, tool_name: &str) -> Option<&dyn Tools> {
-        self.lookup_tool(tool_name).map(Arc::as_ref)
+        self.tools.get(tool_name).map(Arc::as_ref)
     }
 
     pub fn tools_hooks(&self) -> &[Box<dyn ToolsHookBuilder>] {
@@ -70,23 +65,27 @@ impl ToolsRuntime {
     }
 
     pub fn contains_tool(&self, tool_name: &str) -> bool {
-        self.lookup_tool(tool_name).is_some()
+        self.tools.contains_key(tool_name)
     }
 
-    pub fn add_tool(&mut self, tool: Box<dyn Tools>) -> Option<Arc<dyn Tools>> {
-        self.tools.insert(tool.channel().to_string(), tool.into())
+    pub fn add_tool(&mut self, tool: Box<dyn Tools>) {
+        let tool: Arc<dyn Tools> = tool.into();
+        let names = tool.toolsets();
+        let mut unique = std::collections::HashSet::new();
+        assert!(
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| { !name.trim().is_empty() && unique.insert(*name) }),
+            "toolsets must contain nonempty, unique tool names"
+        );
+        for name in names {
+            self.tools.insert(name.into(), tool.clone());
+        }
     }
 
-    pub fn add_tool_with_channel(
-        &mut self,
-        channel: impl Into<String>,
-        tool: Box<dyn Tools>,
-    ) -> Option<Arc<dyn Tools>> {
-        self.tools.insert(channel.into(), tool.into())
-    }
-
-    pub fn remove_tool(&mut self, channel: &str) -> Option<Arc<dyn Tools>> {
-        self.tools.remove(channel)
+    pub fn remove_tool(&mut self, name: &str) -> Option<Arc<dyn Tools>> {
+        self.tools.remove(name)
     }
 
     pub fn add_tools_hook<H>(&mut self, hook: H)
@@ -104,37 +103,28 @@ impl ToolsRuntime {
         std::mem::take(&mut self.tools_hooks)
     }
 
-    fn tool_channel(tool_name: &str) -> &str {
-        tool_name
-            .split_once("__")
-            .map(|(channel, _)| channel)
-            .unwrap_or(tool_name)
-    }
-
-    fn lookup_tool(&self, tool_name: &str) -> Option<&Arc<dyn Tools>> {
-        if let Some(tool) = self.tools.get(Self::tool_channel(tool_name)) {
-            return Some(tool);
+    async fn build_tool(
+        &self,
+        ctx: &Ctx,
+        tool_name: &str,
+        native_agent: bool,
+    ) -> anyhow::Result<Arc<dyn Tools>> {
+        // A typed sub-agent invocation already has a host-owned target.
+        if !native_agent
+            && let Some(plugins) = &self.plugins
+            && let Some(tool) = plugins.tool(ctx, tool_name)?
+        {
+            return Ok(tool);
         }
-
-        if !tool_name.contains("__") {
-            return self.tools.get(DEFAULT_TOOL_CHANNEL);
-        }
-
-        None
-    }
-
-    fn resolve_tool(&self, ctx: &Ctx, tool_name: &str) -> Option<Arc<dyn Tools>> {
-        self.lookup_tool(tool_name)
+        let mut tool = self
+            .tools
+            .get(tool_name)
             .cloned()
-            .or_else(|| self.plugins.as_ref().and_then(|p| p.tool(ctx, tool_name)))
-    }
-
-    async fn build_tool(&self, ctx: &Ctx, tool_name: &str) -> Option<Arc<dyn Tools>> {
-        let mut tool = self.resolve_tool(ctx, tool_name)?;
+            .ok_or_else(|| crate::tools::unsupported_tool(tool_name))?;
         for hook in &self.tools_hooks {
             tool = hook.build(tool).await;
         }
-        Some(tool)
+        Ok(tool)
     }
 
     async fn exec_tool(
@@ -143,9 +133,8 @@ impl ToolsRuntime {
     ) -> fae_agent::Result<TaskResp<ToolResponse>> {
         let TaskReq { ctx, meta, req } = task;
         let tool = self
-            .build_tool(&ctx, req.get_tool_name())
-            .await
-            .ok_or(fae_agent::Error::RuntimeNoSupport)?;
+            .build_tool(&ctx, req.get_tool_name(), req.invocation().is_some())
+            .await?;
         let resp = tool.exec(&ctx, req).await?;
 
         Ok(TaskResp { ctx, meta, resp })
@@ -160,10 +149,6 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
 
     fn tys(&self) -> Vec<TaskType> {
         vec![TaskType::Tool]
-    }
-
-    fn supports_task(&self, ctx: &Ctx, _: &fae_agent::TaskMeta, req: &ToolRequest) -> bool {
-        self.resolve_tool(ctx, req.get_tool_name()).is_some()
     }
 
     async fn watch(&self) -> fae_agent::Result<Receiver<Event>> {
@@ -185,19 +170,15 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
             return Err(fae_agent::Error::RuntimeNoSupport);
         }
 
-        let tool = self
-            .build_tool(ctx, &tool_name)
-            .await
-            .ok_or(fae_agent::Error::RuntimeNoSupport)?;
+        let tool = self.build_tool(ctx, &tool_name, false).await?;
         Ok(tool.desc(ctx, &tool_name).await?)
     }
 
     async fn spawn(&self, task: TaskReq<ToolRequest>) -> fae_agent::Result<()> {
         let TaskReq { ctx, mut meta, req } = task;
         let tool = self
-            .build_tool(&ctx, req.get_tool_name())
-            .await
-            .ok_or(fae_agent::Error::RuntimeNoSupport)?;
+            .build_tool(&ctx, req.get_tool_name(), req.invocation().is_some())
+            .await?;
         let event_sender = self.event_sender.clone();
         let remote_agent = req.get_tool_name() == crate::tools::AGENT
             && matches!(req.invocation(), Some(ToolInvocation::Agent(agent)) if agent.is_cloud());
@@ -286,8 +267,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Tools for CountingTools {
-        fn channel(&self) -> &str {
-            "test"
+        fn toolsets(&self) -> Vec<&str> {
+            vec!["test__echo"]
         }
 
         async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
@@ -327,8 +308,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Tools for CountingToolsHook {
-        fn channel(&self) -> &str {
-            self.tools.channel()
+        fn toolsets(&self) -> Vec<&str> {
+            self.tools.toolsets()
         }
 
         async fn desc(&self, ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

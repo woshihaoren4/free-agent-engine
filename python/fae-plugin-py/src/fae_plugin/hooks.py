@@ -36,21 +36,14 @@ class SingleAgentHook:
         return messages
 
 
-class ToolsHook:
-    _channel: str
-    def channel(self) -> str:
-        return self._channel
-
+class Tools:
     async def desc(self, ctx: Context, tool_name: str) -> dict[str, Any]:
-        raise NotImplementedError("ToolsHook.desc must be implemented")
+        raise NotImplementedError("Tools.desc must be implemented")
 
     async def exec(self, ctx: Context, request: ToolRequest) -> ToolResponse:
-        raise NotImplementedError("ToolsHook.exec must be implemented")
+        raise NotImplementedError("Tools.exec must be implemented")
 
 
-class ModelHook:
-    async def match_model(self, ctx: Context, model: str) -> bool:
-        raise NotImplementedError("ModelHook.match_model must be implemented")
-
+class Models:
     async def exec(self, ctx: Context, request: ModelRequest) -> ModelResponse:
-        raise NotImplementedError("ModelHook.exec must be implemented")
+        raise NotImplementedError("Models.exec must be implemented")

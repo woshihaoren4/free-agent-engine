@@ -150,10 +150,13 @@ class Tools(ChainRuntime):
         members: vec![record],
         executor: Arc::new(executor),
     });
-    let snapshot = Arc::new(PluginSnapshot {
-        nodes: std::collections::BTreeMap::from([("example".into(), node)]),
-        order: vec!["example".into()],
-    });
+    let snapshot = Arc::new(
+        PluginSnapshot::new(
+            std::collections::BTreeMap::from([("example".into(), node)]),
+            vec!["example".into()],
+        )
+        .unwrap(),
+    );
     let mut builder = EngineBuilder::new();
     builder.add_plan_builder(ChildScopeProbe);
     builder

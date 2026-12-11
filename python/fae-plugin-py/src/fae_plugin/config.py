@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any
 from .types import API_VERSION, RegistrationMode, json_value
 
+LEGACY_MOUNTS = {
+    "ToolsHook": "migrate ToolsHook to Tools, replace channel with name and remove channel()",
+    "ModelHook": "migrate ModelHook to Models, declare name and remove match_model",
+}
+
 
 def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
@@ -21,9 +26,9 @@ def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
     if "id" in raw and raw["id"] != plugin_id:
         raise ValueError("Plugin ID does not match configuration")
     raw.setdefault("registration_mode", "direct")
-    raw.setdefault("fae_plugin_api_version", API_VERSION)
+    raw.setdefault("fae_plugin_api_version", "0.2.0")
     RegistrationMode(raw["registration_mode"])
-    if raw["fae_plugin_api_version"] not in (API_VERSION, "0.3.0"):
+    if raw["fae_plugin_api_version"] not in ("0.2.0", "0.3.0", API_VERSION):
         raise ValueError("Incompatible FAE plugin API")
     version = raw.get("plugin_version")
     if not isinstance(version, str) or not re.fullmatch(
@@ -50,13 +55,15 @@ def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
         point = mount.get("point")
         if not isinstance(point, str):
             raise ValueError("Invalid mount point")
-        locations = {"SingleAgentHook": "agent_id", "ToolsHook": "channel", "ModelHook": None,
+        if point in LEGACY_MOUNTS:
+            raise ValueError(f"plugin {plugin_id}: {LEGACY_MOUNTS[point]}")
+        locations = {"SingleAgentHook": "agent_id", "Tools": "name", "Models": "name",
                      "Plan": None, "Runtime": None}
         location = locations.get(point)
         allowed_mount = {"point", "implementation"} | ({location} if location else set())
         if point in ("Plan", "Runtime"):
-            if raw["fae_plugin_api_version"] != "0.3.0" or "id" not in raw:
-                raise ValueError("Plan/Runtime plugins require API 0.3.0 and an explicit plugin ID")
+            if raw["fae_plugin_api_version"] not in ("0.3.0", API_VERSION) or "id" not in raw:
+                raise ValueError("Plan/Runtime plugins require API 0.3.0 or 0.4.0 and an explicit plugin ID")
             identifier = mount.get("id")
             if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", identifier):
                 raise ValueError("Invalid provider ID")
@@ -80,10 +87,12 @@ def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
                     raise ValueError("Invalid Runtime public_calls")
         if point not in locations or set(mount) - allowed_mount:
             raise ValueError("Invalid mount point or location fields")
-        if point == "ToolsHook":
-            mount.setdefault("channel", f"fae_{plugin_id}")
-        if location is not None and location in mount and (not isinstance(mount[location], str) or not mount[location].strip()):
-            raise ValueError("Invalid mount location")
+        if point in ("Tools", "Models") and raw["fae_plugin_api_version"] != API_VERSION:
+            raise ValueError(f"plugin {plugin_id}: {point} mount requires plugin API {API_VERSION}")
+        if location is not None and (location in mount or location == "name"):
+            pattern = mount.get(location)
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError(f"plugin {plugin_id}: {point}.{location} must be a nonempty string")
         entry = mount.get("implementation")
         if not isinstance(entry, str):
             raise TypeError("implementation must name a class")
@@ -100,8 +109,6 @@ def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", class_name):
             raise ValueError("implementation must name an exported class")
     for i, left in enumerate(mounts):
-        location = {"SingleAgentHook": "agent_id", "ToolsHook": "channel", "ModelHook": None,
-                    "Plan": None, "Runtime": None}[left["point"]]
         for right in mounts[i + 1:]:
             if left["point"] in ("Plan", "Runtime") and (left["point"], left["id"]) == (right["point"], right.get("id")):
                 if left["point"] == "Plan" or raw["registration_mode"] != "chain":
@@ -111,10 +118,8 @@ def normalize(raw: Any, plugin_id: str, source: Path) -> dict[str, Any]:
                 if (left.get("public_calls") is not None and right.get("public_calls") is not None
                         and left["public_calls"] != right["public_calls"]):
                     raise ValueError("Runtime chain public_calls differ")
-            if (left["point"], left["implementation"]) != (right["point"], right["implementation"]):
-                continue
-            if location is None or left.get(location) == right.get(location) or (
-                location == "agent_id" and (location not in left or location not in right)
+            if left["point"] in ("Plan", "Runtime") and (left["point"], left["implementation"]) == (
+                right["point"], right["implementation"]
             ):
                 raise ValueError("Overlapping duplicate class mount")
     return raw

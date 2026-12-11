@@ -8,8 +8,8 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from .chain import ChainModelHook, ChainSingleAgentHook, ChainToolsHook
-from .hooks import ModelHook, SingleAgentHook, ToolsHook
+from .chain import ChainModels, ChainSingleAgentHook, ChainTools
+from .hooks import Models, SingleAgentHook, Tools
 from .providers import Plan, ChainPlan, Runtime, ChainRuntime
 from .tasks import task_types
 
@@ -109,17 +109,6 @@ class Instance:
     base: type
     mode: str
 
-    def matches(self, point: str, location: str | None) -> bool:
-        if self.mount["point"] != point:
-            return False
-        if point == "ModelHook":
-            return True
-        if point in ("Plan", "Runtime"):
-            return self.mount["id"] == location
-        field = {"SingleAgentHook": "agent_id", "ToolsHook": "channel"}[point]
-        return self.mount.get(field) == location or (field == "agent_id" and field not in self.mount)
-
-
 def register(members: list[dict[str, Any]]) -> list[Instance]:
     records = []
     for member in members:
@@ -127,9 +116,9 @@ def register(members: list[dict[str, Any]]) -> list[Instance]:
         loader = ModuleLoader(member["id"], source.parent if source.is_file() else source)
         config = member["declaration"]
         mode = config["registration_mode"]
-        bases = {"direct": {"SingleAgentHook": SingleAgentHook, "ToolsHook": ToolsHook, "ModelHook": ModelHook, "Runtime": Runtime},
-                 "chain": {"SingleAgentHook": ChainSingleAgentHook, "ToolsHook": ChainToolsHook,
-                           "ModelHook": ChainModelHook, "Plan": ChainPlan, "Runtime": ChainRuntime}}[mode]
+        bases = {"direct": {"SingleAgentHook": SingleAgentHook, "Tools": Tools, "Models": Models, "Runtime": Runtime},
+                 "chain": {"SingleAgentHook": ChainSingleAgentHook, "Tools": ChainTools,
+                           "Models": ChainModels, "Plan": ChainPlan, "Runtime": ChainRuntime}}[mode]
         for index, mount in enumerate(config["mounts"]):
             if source.is_file():
                 module, class_name = loader.load(source), mount["implementation"]
@@ -154,14 +143,14 @@ def register(members: list[dict[str, Any]]) -> list[Instance]:
                 records.append(Instance(f"{member['id']}:{index}", member["id"], mount, obj, base, mode))
                 continue
             methods = AGENT_METHODS if mount["point"] == "SingleAgentHook" else (
-                ("desc", "exec") if mount["point"] == "ToolsHook" else ("match_model", "exec"))
+                ("desc", "exec") if mount["point"] == "Tools" else ("exec",))
             for method in methods:
                 function = getattr(cls, method)
                 if mode == "chain" and not inspect.iscoroutinefunction(function):
                     raise ValueError("Chain hook methods must be async")
                 signature = inspect.signature(function)
                 params = list(signature.parameters.values())
-                chained = mode == "chain" and method != "match_model"
+                chained = mode == "chain"
                 count = 4 if chained else 3
                 if len(params) != count or any(p.kind not in (
                     inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -170,27 +159,14 @@ def register(members: list[dict[str, Any]]) -> list[Instance]:
                 if chained and (params[3].name != "next" or params[3].kind != inspect.Parameter.KEYWORD_ONLY
                                         or params[3].default != inspect.Parameter.empty):
                     raise ValueError("Chain next must be a required keyword-only argument")
-                if (method == "match_model" or (mode == "direct" and mount["point"] != "SingleAgentHook")) and function is getattr(base, method):
+                if mode == "direct" and mount["point"] != "SingleAgentHook" and function is getattr(base, method):
                     raise ValueError(f"{class_name}.{method} must be implemented")
             obj: Any = cls()
             if not isinstance(obj, cls):
                 if inspect.iscoroutine(obj):
                     obj.close()
                 raise ValueError(f"{member['id']}:{class_name} did not construct a hook instance")
-            if mount["point"] == "ToolsHook":
-                setattr(obj, "_channel", mount["channel"])
             records.append(Instance(f"{member['id']}:{index}", member["id"], mount, obj, base, mode))
-    for record in records:
-        if record.mount["point"] in ("Plan", "Runtime"):
-            continue
-        if record.mode != "chain" or record.mount["point"] == "SingleAgentHook":
-            continue
-        point = record.mount["point"]
-        location = record.mount["channel"] if point == "ToolsHook" else None
-        for method in ("desc", "exec") if point == "ToolsHook" else ("exec",):
-            if not any(r.matches(point, location) and getattr(type(r.object), method) is not getattr(r.base, method)
-                       for r in records):
-                raise ValueError(f"Chain {point} {location} has no {method} implementation")
     _validate_topology(records)
     return records
 

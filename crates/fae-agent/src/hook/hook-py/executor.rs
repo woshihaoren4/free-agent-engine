@@ -94,9 +94,7 @@ async fn write_frame(
 }
 pub async fn inspect(id: &str, source: &Path) -> anyhow::Result<PluginDeclaration> {
     if source.is_dir() {
-        let d: PluginDeclaration =
-            serde_json::from_slice(&tokio::fs::read(source.join("plugin.config")).await?)?;
-        let d = d.normalize(id, None)?;
+        let d = PluginDeclaration::read_directory(source, id)?;
         anyhow::ensure!(
             d.engine == Some(PluginEngine::Py),
             "plugin_engine_unavailable: js"
@@ -169,7 +167,6 @@ struct PluginCall {
     worker: Weak<Worker>,
     ctx: Ctx,
     root: Ctx,
-    metadata: Value,
     point: String,
     method: String,
     next_members: Mutex<std::collections::HashSet<String>>,
@@ -319,20 +316,7 @@ impl PythonExecutor {
             .flat_map(|r| (0..r.declaration.mounts.len()).map(move |i| format!("{}:{i}", r.id)))
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            hello.plugin_api_version
-                == if members
-                    .iter()
-                    .any(
-                        |member| member.declaration.mounts.iter().any(|mount| matches!(
-                            mount,
-                            PluginMount::Plan { .. } | PluginMount::Runtime { .. }
-                        ))
-                    )
-                {
-                    PLAN_RUNTIME_API_VERSION
-                } else {
-                    API_VERSION
-                }
+            hello.plugin_api_version == NAME_ROUTING_API_VERSION
                 && hello.instances == expected
                 && ready.session_id.is_none(),
             "plugin_startup_failed: incompatible worker"
@@ -643,7 +627,7 @@ impl PluginExecutor for PythonExecutor {
         point: &str,
         method: &str,
         location: Option<&str>,
-        metadata: Value,
+        selected: &[String],
         argument: PluginValue,
     ) -> anyhow::Result<PluginValue> {
         let result=async {
@@ -652,9 +636,7 @@ impl PluginExecutor for PythonExecutor {
             "plugin_worker_unavailable"
         );
         let id = wd_tools::uuid::v4();
-        // Model matching can refresh provider credentials and discover remote models.
-        // Give it the same I/O budget as model execution.
-        let budget = if point == "ModelHook" || matches!(method, "on_model_resp" | "on_query") {
+        let budget = if point == "Models" || matches!(method, "on_model_resp" | "on_query") {
             120_000
         } else {
             1000
@@ -663,10 +645,11 @@ impl PluginExecutor for PythonExecutor {
             .members
             .iter()
             .flat_map(|r| {
-                r.declaration.mounts.iter().enumerate().map(move |(i, _)| {
+                r.declaration.mounts.iter().enumerate().filter(move |(_, mount)| mount.point() == point).map(move |(i, _)| {
                     (format!("{}:{i}", r.id), (r.id.clone(), r.revision.clone()))
                 })
             })
+            .filter(|(key, _)| selected.contains(key))
             .collect::<HashMap<_, _>>();
         let mut contexts = HashMap::new();
         let mut payload = serde_json::Map::new();
@@ -682,7 +665,6 @@ impl PluginExecutor for PythonExecutor {
             worker: Arc::downgrade(&self.worker),
             ctx: ctx.clone(),
             root: root.clone(),
-            metadata,
             point: point.into(),
             method: method.into(),
             next_members: Mutex::new(std::collections::HashSet::new()),
@@ -793,7 +775,7 @@ impl PluginExecutor for PythonExecutor {
         let result = tokio::select! {
             result=self.worker.rpc_id(id.clone(),RequestEvent::PluginInvoke,json!({"point":point,"method":method,"location":location,
                 "contexts":payload,"argument":argument,"group":group,"timeout_ms":budget,
-                "model_members":call.metadata.get("model_members")}),call.deadline)=>result?,
+                "selected_members":selected}),call.deadline)=>result?,
             _=root.terminal()=>anyhow::bail!("ContextFinished"),
             _=ctx.terminal()=>anyhow::bail!("ContextFinished"),
             _=ctx.cancellation()=>anyhow::bail!("ContextFinished"),
@@ -808,7 +790,7 @@ impl PluginExecutor for PythonExecutor {
             ctx.set_state(ContextState::succeeded(Value::String(text)))?;
             return Ok(PluginValue::Json(result));
         }
-        if (point == "ModelHook" && method == "exec") || method == "on_model_resp" {
+        if (point == "Models" && method == "exec") || method == "on_model_resp" {
             let model = match result["kind"].as_str() {
                 Some("completed") => {
                     ModelResponse::Completed(serde_json::from_value(result["response"].clone())?)
@@ -908,7 +890,7 @@ impl PluginExecutor for PythonExecutor {
                 _ => anyhow::bail!("invalid model response"),
             };
             Ok(PluginValue::Model(model))
-        } else if method == "on_tools_resp" || (point == "ToolsHook" && method == "exec") {
+        } else if method == "on_tools_resp" || (point == "Tools" && method == "exec") {
             let tool = if result["reference"] == "input-tool" {
                 call.tool
                     .lock()

@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    DEFAULT_CHANNEL, TODO, effective_tool_name, ok_json, parse_arguments, request_tool_name,
-    unsupported_tool,
+    TODO, effective_tool_name, ok_json, parse_arguments, request_tool_name, unsupported_tool,
 };
 use crate::{default_fae_host, validate_path_segment};
 
@@ -106,8 +105,8 @@ pub struct TodoCleanupGuard {
 
 #[async_trait::async_trait]
 impl Tools for TodoTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![TODO]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

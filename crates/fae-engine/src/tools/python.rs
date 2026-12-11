@@ -8,8 +8,8 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 use super::{
-    DEFAULT_CHANNEL, EXECUTE_PYTHON, command_cwd, effective_tool_name, ok_json, parse_arguments,
-    request_tool_name, unsupported_tool,
+    EXECUTE_PYTHON, command_cwd, effective_tool_name, ok_json, parse_arguments, request_tool_name,
+    unsupported_tool,
 };
 
 #[derive(Debug, Default)]
@@ -37,8 +37,8 @@ struct ExecutePythonResult {
 
 #[async_trait::async_trait]
 impl Tools for ExecutePythonTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![EXECUTE_PYTHON]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

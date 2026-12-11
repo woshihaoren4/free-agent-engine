@@ -413,16 +413,14 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "python")]
-    async fn model_predicates_select_plugin_and_native_fallback_for_exec_and_spawn() {
+    async fn model_patterns_select_plugin_and_native_fallback_for_exec_and_spawn() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("plugins")).unwrap();
         std::fs::write(dir.path().join("plugins/model.py"), r#"from fae_plugin import *
 def plugin_config():
-    return {"plugin_version":"1.0.0","description":"Dynamic model",
-        "mounts":[{"point":"ModelHook","implementation":"Demo"}]}
-class Demo(ModelHook):
-    async def match_model(self,ctx,model):
-        return model == 'offline-plugin'
+    return {"plugin_version":"1.0.0","description":"Offline model","fae_plugin_api_version":"0.4.0",
+        "mounts":[{"point":"Models","name":"offline-plugin","implementation":"Demo"}]}
+class Demo(Models):
     async def exec(self,ctx,request):
         return ModelResponse.completed({"id":"plugin","object":"chat.completion","created":0,
             "model":request.model,"choices":[{"index":0,"message":{"role":"assistant","content":"plugin"},
@@ -465,6 +463,24 @@ class Demo(ModelHook):
                 }
             }
         }
+        let ctx = engine
+            .ctx_with_scope(fae_agent::ContextScope::root("alice"))
+            .unwrap();
+        let mut req = offline_request(false);
+        req.model = "plugin:missing/default".into();
+        let error = runtime
+            .exec(TaskReq {
+                ctx,
+                meta: TaskMeta::default(),
+                req,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("plugin_model_not_found: plugin:missing/default")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

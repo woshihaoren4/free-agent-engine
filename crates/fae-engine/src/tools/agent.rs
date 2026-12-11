@@ -5,10 +5,7 @@ use fae_agent::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{
-    AGENT, DEFAULT_CHANNEL, effective_tool_name, parse_arguments, request_tool_name,
-    unsupported_tool,
-};
+use super::{AGENT, effective_tool_name, parse_arguments, request_tool_name, unsupported_tool};
 
 mod remote;
 
@@ -26,8 +23,8 @@ struct AgentArgs {
 
 #[async_trait::async_trait]
 impl Tools for AgentTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![AGENT]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

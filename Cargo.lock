@@ -1351,6 +1351,7 @@ dependencies = [
  "http",
  "iana-time-zone",
  "pin-project",
+ "regex",
  "semver",
  "serde",
  "serde_json",

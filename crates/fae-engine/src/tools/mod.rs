@@ -27,35 +27,31 @@ pub use todo::TodoTool;
 pub use volcengine_search::VolcengineSearchTool;
 pub use workflow::WorkflowTool;
 
-pub const DEFAULT_CHANNEL: &str = "default";
-pub const EXECUTE_COMMAND: &str = "execute_command";
-pub const READ_FILE: &str = "read_file";
-pub const WRITE_FILE: &str = "write_file";
-pub const LIST_DIRECTORY: &str = "list_directory";
-pub const APPLY_PATCH: &str = "apply_patch";
-pub const SEND_HTTP_REQUEST: &str = "send_http_request";
-pub const EXECUTE_PYTHON: &str = "execute_python";
-pub const WORKFLOW: &str = "workflow";
-pub const AGENT: &str = "agent";
-pub const MEMORY_UPDATE: &str = "memory_update";
-pub const TODO: &str = "todo";
-pub const TIMER: &str = "timer";
-pub const VOLCENGINE_SEARCH: &str = "volcengine_search";
-pub const DEFAULT_TOOL_NAMES: &[&str] = &[
-    EXECUTE_COMMAND,
-    READ_FILE,
-    WRITE_FILE,
-    LIST_DIRECTORY,
-    APPLY_PATCH,
-    SEND_HTTP_REQUEST,
-    EXECUTE_PYTHON,
-    WORKFLOW,
-    AGENT,
-    MEMORY_UPDATE,
-    TODO,
-    TIMER,
-    VOLCENGINE_SEARCH,
-];
+macro_rules! default_tool_names {
+    ($($tool:ident = $name:literal),+ $(,)?) => {
+        $(pub const $tool: &str = $name;)+
+        pub const DEFAULT_TOOL_NAMES: &[&str] = &[$($tool),+];
+        const DEFAULT_TOOL_ALIASES: &[(&str, &str)] = &[
+            $((concat!("default__", $name), $tool)),+
+        ];
+    };
+}
+
+default_tool_names!(
+    EXECUTE_COMMAND = "execute_command",
+    READ_FILE = "read_file",
+    WRITE_FILE = "write_file",
+    LIST_DIRECTORY = "list_directory",
+    APPLY_PATCH = "apply_patch",
+    SEND_HTTP_REQUEST = "send_http_request",
+    EXECUTE_PYTHON = "execute_python",
+    WORKFLOW = "workflow",
+    AGENT = "agent",
+    MEMORY_UPDATE = "memory_update",
+    TODO = "todo",
+    TIMER = "timer",
+    VOLCENGINE_SEARCH = "volcengine_search",
+);
 
 pub fn register_default_tools(runtime: &mut ToolsRuntime) {
     runtime.add_tool(Box::new(DefaultTools::default()));
@@ -89,16 +85,16 @@ impl DefaultTools {
 
 #[async_trait::async_trait]
 impl Tools for DefaultTools {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        DEFAULT_TOOL_NAMES
+            .iter()
+            .copied()
+            .chain(DEFAULT_TOOL_ALIASES.iter().map(|&(alias, _)| alias))
+            .collect()
     }
 
     async fn desc(&self, ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
         let mut description = match effective_tool_name(tool_name) {
-            DEFAULT_CHANNEL => Ok(json!({
-                "channel": DEFAULT_CHANNEL,
-                "tools": DEFAULT_TOOL_NAMES
-            })),
             EXECUTE_COMMAND => self.execute_command.desc(ctx, tool_name).await,
             READ_FILE => self.read_file.desc(ctx, tool_name).await,
             WRITE_FILE => self.write_file.desc(ctx, tool_name).await,
@@ -166,14 +162,17 @@ fn ok_json(value: impl serde::Serialize) -> anyhow::Result<fae_agent::ToolRespon
 }
 
 fn effective_tool_name(name: &str) -> &str {
-    name.split_once("__").map(|(_, name)| name).unwrap_or(name)
+    DEFAULT_TOOL_ALIASES
+        .iter()
+        .find_map(|&(alias, tool)| (name == alias).then_some(tool))
+        .unwrap_or(name)
 }
 
 fn request_tool_name(req: &fae_agent::ToolRequest) -> &str {
     effective_tool_name(req.get_tool_name())
 }
 
-fn unsupported_tool(tool_name: &str) -> anyhow::Error {
+pub(crate) fn unsupported_tool(tool_name: &str) -> anyhow::Error {
     anyhow::anyhow!("unsupported tool `{tool_name}`")
 }
 

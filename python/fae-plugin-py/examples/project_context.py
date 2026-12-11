@@ -4,12 +4,12 @@ from fae_plugin import Context, SingleAgentHook, TextContent
 def plugin_config() -> dict:
     return {
         "plugin_version": "1.0.0",
-        "fae_plugin_api_version": "0.2.0",
-        "description": "清理输入并为 fae Agent 补充项目规范",
+        "fae_plugin_api_version": "0.4.0",
+        "description": "清理输入并为 fae 及其命名变体补充项目规范",
         "mounts": [{
             "point": "SingleAgentHook",
             "implementation": "ProjectContext",
-            "agent_id": "fae",
+            "agent_id": "fae(-[a-z0-9]+)?",
         }],
     }
 

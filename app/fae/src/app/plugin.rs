@@ -22,7 +22,7 @@ pub async fn run(home: &Path, args: PluginArgs) -> anyhow::Result<()> {
                     _ => anyhow::bail!("unexpected plugin response"),
                 }
             } else {
-                fae_agent::plugin::config::install(home, &source)?
+                fae_agent::plugin::config::install(home, &source).await?
             };
             println!("Installed {id}.");
         }

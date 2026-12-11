@@ -1,22 +1,42 @@
-# FAE Plan、Runtime 与 Hook 插件
+# FAE 插件
 
 ## 安装与声明
 
-当前可执行插件使用 Python 3.10+。SDK 发行版本为 `0.4.0`，由 [pyproject.toml](../../python/fae-plugin-py/pyproject.toml) 定义；插件声明 API 为 `0.2.0`（Hook）或 `0.3.0`（Plan/Runtime）。公共协议与 Worker IPC 的 `api_version` 均为 `0.1.0`，各自使用不同的信封。JavaScript 有声明类型，宿主尚无对应执行器。
+当前可执行插件使用 Python 3.10+。SDK 发行版本为 `0.6.0`，宿主和 SDK 需一起升级。工具与模型使用插件声明 API `0.4.0`。公共协议与 Worker IPC 的 `api_version` 均为 `0.1.0`，各自使用不同的信封。JavaScript 有声明类型，宿主尚无对应执行器。
 
 将 SDK 装入宿主使用的 Python，必要时在服务启动前设置 `FAE_PLUGIN_PYTHON`。CLI 已启用 Python 支持；作为 Rust 库使用时启用相应 crate 的 `python` feature。通过 `fae plugin install <路径>`、`fae plugin show [ID]` 和 `fae plugin uninstall <ID>` 管理插件；安装记录保存在 `<home>/plugins/plugins.config`。
 
-目录插件使用 UTF-8 JSON `plugin.config`，`implementation` 为 `相对文件.py:类名`。单文件插件导出同步、无参、返回字典的 `plugin_config()`，`implementation` 只写类名。检查与 Worker 分别导入单文件，模块顶层代码可能执行两次。目录插件直接读取配置，不调用 `plugin_config()`。加载时校验入口、类和挂载；Worker 读取源文件，源码未被冻结。
+目录插件使用 UTF-8 JSON `plugin.config`，`implementation` 为 `相对文件.py:类名`。单文件插件导出同步、无参、返回字典的 `plugin_config()`，`implementation` 只写类名。安装检查会导入单文件以读取配置；`show` 不导入 Python 源码。加载时 Worker 另行导入实现，源码未被冻结。
 
-声明需要 `plugin_version`、`description`、`mounts`，目录插件还须声明 `engine: "py"`。`registration_mode` 缺省为 `direct`，`fae_plugin_api_version` 缺省为 `0.2.0`。插件 ID 与各 Plan/Runtime 的 ID 是不同的身份；Plan/Runtime 插件须显式声明插件 ID 与 API `0.3.0`。插件 ID 格式为 `[a-z][a-z0-9_]{0,63}`。
+声明需要 `plugin_version`、`description`、`mounts`，目录插件还须声明 `id` 和 `engine: "py"`。`registration_mode` 缺省为 `direct`，省略 `fae_plugin_api_version` 按 `0.2.0` 解释。插件 ID 格式为 `[a-z][a-z0-9_]{0,63}`，与 Plan/Runtime 的 ID 独立。Plan/Runtime 使用 `0.3.0`，也可在 `0.4.0` 声明中和新挂载点共存。
 
 | 挂载点 | 模式与定位 |
 | --- | --- |
 | `Plan` | 仅 `chain`；`id` 全局唯一，同一插件也不能重复；可通过 `next_plan_id` 显式调用下一层 |
 | `Runtime` | `direct` 或 `chain`；固定 `id`，声明字符串数组 `task_types`；如 `"Model"` 对应内置类型，自定义名称对应 `TaskType::Any` |
-| `SingleAgentHook` | `direct` 或 `chain`；按 `agent_id` 精确匹配，省略时全局 |
-| `ToolsHook` | `direct` 或 `chain`；按 `channel` 路由，工具名使用 `channel__name` |
-| `ModelHook` | `direct` 或 `chain`；由 `match_model` 动态判定，多个独立节点同时命中时报告冲突 |
+| `SingleAgentHook` | `direct` 或 `chain`；`0.4.0` 的 `agent_id` 按正则匹配实际 Agent ID，旧版精确匹配，省略时全局 |
+| `Tools` | `direct` 或 `chain`；必填 `name`，匹配完整工具名 |
+| `Models` | `direct` 或 `chain`；必填 `name`，匹配完整 `request.model` |
+
+## 工具、模型和 Agent 选路
+
+在 `mounts[]` 中声明匹配规则，例如：
+
+```json
+[
+  {"point":"Tools","name":"fae_report__(table|chart)","implementation":"plugin.py:ReportTools"},
+  {"point":"Models","name":"plugin:report/(default|fast)","implementation":"plugin.py:ReportModels"},
+  {"point":"SingleAgentHook","agent_id":"report(-[a-z0-9]+)?","implementation":"plugin.py:ReportAgentHook"}
+]
+```
+
+Rust 宿主使用 `regex` 语法，默认区分大小写，并要求匹配整个名称（`\A(?:表达式)\z`）。例如 `report` 只匹配 `report`，`report.*` 才匹配其前缀；JSON 中的字面点号写为 `"vendor/model\\.v2"`。不支持前后查找或反向引用。空表达式或无效正则会在安装或加载时报错。工具声明不会自动向 Agent 添加工具，`Agent.tools` 和 `model.model` 仍填写具体名称。`__` 是工具名的一部分，MCP 工具仍使用各自的 `<server>__<tool>` 名称。
+
+`Tools.desc` 和 `Tools.exec` 都先按完整名称找插件；未命中才查询 Rust `toolsets()` 注册的精确名称，包括 `default__todo` 等内置别名。两边都没有时返回含工具名的错误。由 `sub_agents` 自动挂载的 `agent` 调用已有宿主目标，直接执行原生委派。`Models.exec` 只接收宿主选中的请求，模型名包含实际的 `plugin:`、`/` 等字符。未命中时，普通模型交给内置后端，`plugin:` 名称返回 `plugin_model_not_found`。
+
+同一工具或模型命中多个独立节点，或命中同一 `direct` 插件的多个挂载时，调用返回冲突和命中项。在一个 `chain` 节点中只串联命中的成员，`next` 到链尾会报错；冲突、链尾和插件执行错误都不会触发回退。Agent Hook 可组合：全局与实际 Agent ID 命中的 Hook 都参与；同一插件的同一实现命中多次时只调用最先命中的声明。
+
+迁移旧插件时，将 `ToolsHook` 改为 `Tools`，把 `channel` 改成完整名称的 `name`（例如 `fae_echo__echo`），移除 Python `channel()`；将 `ModelHook` 改为 `Models`，用 `name` 表达支持的模型并删除 `match_model`。运行时 Context 或远程查询不能作为选路条件。声明改用 `0.4.0`，迁移实现后用相同插件 ID 覆盖安装；尚未迁移的启用项会使服务启动失败，可先停用。
 
 ## Plan、Runtime 与公开桥接
 
@@ -30,9 +50,9 @@ Python `Runtime` 和 `ChainRuntime` 由 `EngineRuntime` 统一管理。调用方
 
 ## Hook、Worker 与流
 
-`direct` Hook 由 Rust 按插件安装顺序调用，每个插件使用独立 Worker；`chain` 成员共用 Worker，在首个 chain 成员的安装位置进入 Python 洋葱链。`Chain*Hook` 的异步方法通过 `await next(value)` 进入下一层；直接返回会短路当前方法链。工具链和模型链需要实际处理者，链尾没有隐式原生处理器。
+`direct` Agent Hook 由 Rust 按插件安装顺序调用，每个插件使用独立 Worker；`chain` 成员共用 Worker，在首个 chain 成员的安装位置进入 Python 调用链。`ChainSingleAgentHook`、`ChainTools` 和 `ChainModels` 通过 `await next(value)` 进入下一层；直接返回会结束当前方法链。Worker 按宿主传入的成员顺序执行。
 
-`SingleAgentHook` 可处理查询、记忆、历史、Prompt、压缩、模型请求/响应、工具请求/响应和保存。`ToolsHook` 提供 `desc/exec`，`ModelHook` 提供 `match_model/exec`。SDK 的 `Context` 可读取概要或导出上下文；`Session.send()` 发送独立的结构化输出，不自动写入会话历史；`complete_query()` 可在 `on_query` 结束当前执行。
+`SingleAgentHook` 可处理查询、记忆、历史、Prompt、压缩、模型请求/响应、工具请求/响应和保存。`Tools` 提供 `desc/exec`，`Models` 提供 `exec`。SDK 的 `Context` 可读取概要或导出上下文；`Session.send()` 发送独立的结构化输出，不自动写入会话历史；`complete_query()` 可在 `on_query` 结束当前执行。
 
 Worker 调用能力绑定当前 Context 和代际。Provider 的 `ctx`、`rt` 与 continuation 只在当次调用有效；不要保存到后续回调。异步方法运行在事件循环；受支持的同步方法使用有界线程池。Worker 进程与模块命名空间用于隔离执行和状态，不是权限沙箱。
 

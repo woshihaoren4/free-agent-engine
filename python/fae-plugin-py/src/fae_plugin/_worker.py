@@ -135,15 +135,15 @@ class Stream:
 
 def check_value(point: str, method: str, value: Any, *, output: bool) -> None:
     expected: Any
-    if method in ("on_query", "on_prompt") or (point == "ToolsHook" and method == "desc" and not output):
+    if method in ("on_query", "on_prompt") or (point == "Tools" and method == "desc" and not output):
         expected = str
     elif method in ("on_memory", "on_history", "on_save"):
         expected = list
-    elif method == "on_model_resp" or (point == "ModelHook" and output):
+    elif method == "on_model_resp" or (point == "Models" and output):
         expected = ModelResponse
-    elif method == "on_tools_resp" or (point == "ToolsHook" and method == "exec" and output):
+    elif method == "on_tools_resp" or (point == "Tools" and method == "exec" and output):
         expected = ToolResponse
-    elif point == "ToolsHook" and method == "desc":
+    elif point == "Tools" and method == "desc":
         expected = dict
     else:
         expected = (NativeObject, dict)
@@ -163,6 +163,7 @@ class Worker:
     def __init__(self, writer: Writer, members: list[dict[str, Any]]):
         self.writer, self.host = writer, Host(writer)
         self.records = register(members)
+        self.records_by_key = {record.key: record for record in self.records}
         self.providers = ProviderRegistry(self.records)
         self.host.provider_worker = self
         self.provider_streams: dict[str, Any] = {}
@@ -419,9 +420,9 @@ class Worker:
             return ModelResponse.streaming(HostStream(host, value["stream_id"]))
         if method == "on_tools_resp":
             return ToolResponse(value.get("result"), _reference=value.get("reference"))
-        if method in ("on_tools_req",) or (point == "ToolsHook" and method == "exec"):
+        if method == "on_tools_req" or (point == "Tools" and method == "exec"):
             return ToolRequest(value)
-        if method in ("on_model_req", "on_compression") or point == "ModelHook":
+        if method in ("on_model_req", "on_compression") or point == "Models":
             return ModelRequest(value)
         if isinstance(value, list):
             cls = UserMemory if method == "on_memory" else SessionMessage
@@ -443,62 +444,26 @@ class Worker:
         future.add_done_callback(call.threads.discard)
         return await asyncio.shield(future)
 
-    async def matching_models(self, invocation: PluginCall, records: list[Any], model: str) -> list[Any]:
-        if not isinstance(model, str):
-            raise TypeError("match_model requires a model string")
-        matching = []
-        for record in records:
-            host = BoundHost(self.host, invocation, record.key)
-            ctx = Context(_host=host, _data=invocation.params["contexts"][record.key])
-            token = CURRENT_MEMBER.set(record.key)
-            try:
-                invocation.check()
-                result = await self.method(record.object.match_model, ctx, model)
-                invocation.check()
-                if type(result) is not bool:
-                    raise TypeError("match_model must return bool")
-                if result:
-                    matching.append(record)
-            except BaseException as error:
-                setattr(error, "details", {**getattr(error, "details", {}),
-                    "plugin_id": record.plugin_id,
-                    "implementation": record.mount["implementation"],
-                    "method": "match_model", "call_id": invocation.id})
-                raise
-            finally:
-                CURRENT_MEMBER.reset(token)
-        if len(matching) > 1 and matching[0].mode == "direct":
-            conflict = PluginHostError(f"Multiple model implementations match {model}")
-            conflict.code = 409
-            raise conflict
-        return matching
-
     async def execute(self, invocation: PluginCall) -> None:
         try:
             point, method = invocation.params["point"], invocation.params["method"]
-            matching = [r for r in self.records if r.matches(
-                point, invocation.params.get("location"))]
-            if point == "ModelHook":
-                if method == "match_model":
-                    models = await asyncio.wait_for(
-                        self.matching_models(invocation, matching, invocation.params["argument"]),
-                        invocation.remaining())
-                    await self.result(invocation.id, result=[r.key for r in models])
-                    return
-                selected = invocation.params.get("model_members")
-                if selected is None:
-                    matching = await asyncio.wait_for(
-                        self.matching_models(invocation, matching, invocation.params["argument"]["model"]),
-                        invocation.remaining())
-                else:
-                    if (not isinstance(selected, list) or not all(isinstance(key, str) for key in selected)
-                            or len(set(selected)) != len(selected)
-                            or any(key not in {r.key for r in matching} for key in selected)):
-                        raise ValueError("Invalid selected model members")
-                    matching = [r for r in matching if r.key in selected]
-            if not matching:
-                raise MissingChainHandler("No matching plugin implementation")
             contexts = invocation.params["contexts"]
+            selected = invocation.params["selected_members"]
+            if (not isinstance(selected, list) or not selected
+                    or not all(isinstance(key, str) and key in contexts
+                               and key in self.records_by_key
+                               and self.records_by_key[key].mount["point"] == point
+                               for key in selected)
+                    or len(set(selected)) != len(selected)):
+                raise ValueError("Invalid selected members")
+            matching = [self.records_by_key[key] for key in selected]
+            if point != "SingleAgentHook":
+                if len(matching) > 1 and any(record.mode == "direct" for record in matching):
+                    raise ValueError("Multiple selected implementations in a direct node")
+                if not any(getattr(type(record.object), method) is not getattr(record.base, method)
+                           for record in matching):
+                    raise MissingChainHandler(
+                        f"No selected {point}.{method} implementation for {invocation.params.get('location')}")
             first_host = BoundHost(self.host, invocation, matching[0].key)
             value = self.decode(invocation, first_host)
             if isinstance(value, ModelResponse) and value.is_streaming:
@@ -782,9 +747,8 @@ class Worker:
 
     async def run(self) -> None:
         self.spawn(self.schedule())
-        api_version = "0.3.0" if self.providers.plans or self.providers.runtimes else API_VERSION
         hello = request("worker-hello", "/request/plugin/worker/hello",
-            {"plugin_api_version": api_version, "instances": [r.key for r in self.records]})
+            {"plugin_api_version": API_VERSION, "instances": [r.key for r in self.records]})
         await self.writer.send(hello, control=True)
         stream = await reader()
         accepted = await read_frame(stream)

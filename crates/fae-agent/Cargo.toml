@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+regex = "1"
 wd_log = { workspace = true }
 wd_tools = { workspace = true }
 wd_event = { workspace = true}

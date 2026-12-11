@@ -1,11 +1,11 @@
 # Plugin 示例
 
 四个目录插件；`single_agent`、`echo_model` 使用 `direct`，
-`table_line_chart`、`table_image` 使用 `chain`，共用工具通道。`plugin.config` 声明挂载位置，
+`table_line_chart`、`table_image` 使用 `chain`。`plugin.config` 声明各实现的匹配规则，
 `plugin.py` 实现类。宿主已包含 Python 插件支持。
 
-上述 Hook 示例声明 `fae_plugin_api_version: "0.2.0"`，
-要求协议 `api_version: "0.1.0"` 的宿主与对应 SDK。
+上述示例声明 `fae_plugin_api_version: "0.4.0"`，使用 Python SDK `0.6.0`。
+宿主与 Worker 的协议版本均为 `0.1.0`。
 另见 [Plan/Runtime 示例](plan_runtime/README.md)，声明插件 API `0.3.0`。
 `plugin_version: "1.0.0"` 是示例自身版本，与宿主 API 版本分别管理。
 
@@ -16,9 +16,9 @@
 | 目录 / 加载 ID | 接口 | 可见效果 |
 | --- | --- | --- |
 | `single_agent` | SingleAgentHook | 查询 SessionSummary/ContextData，session 发 Content，记录日志，清理输入及补充 prompt |
-| `table_image` | ChainToolsHook | 表格生成 `fae_table_image__generate`，由 Python/Pillow 生成表格 PNG |
-| `table_line_chart` | ChainToolsHook | 折线图生成 `fae_table_image__line_chart`，由 Python/Pillow 生成折线图 PNG |
-| `echo_model` | ModelHook | 最后一条用户文本前添加 `[model-plugin] `，支持完整及逐块流式响应 |
+| `table_image` | ChainTools | 表格生成 `fae_table_image__generate`，由 Python/Pillow 生成表格 PNG |
+| `table_line_chart` | ChainTools | 折线图生成 `fae_table_image__line_chart`，由 Python/Pillow 生成折线图 PNG |
+| `echo_model` | Models | 最后一条用户文本前添加 `[model-plugin] `，支持完整及逐块流式响应 |
 
 ## 安装和加载
 
@@ -50,8 +50,7 @@ fae plugin show '*'
 目录名称可以与 ID 不同。安装保留目录名，并在安装清单的 `directory_path` 中记录
 相对 `<fae_home>/plugins/` 的路径；该字段省略或为空时，依次查找 `<id>.py`、
 `<id>/` 和 `<id>.js`。
-两个绘图插件都挂在 `fae_table_image` 通道，
-通过工具名分派：每个插件在 `desc`、`exec` 中处理自己的工具，其他工具交给 `next`。
+两个绘图插件各自在 `Tools.name` 声明完整工具名，宿主在调用 `desc`、`exec` 前选出对应成员。
 加载顺序可以互换；一次调用只生成所选工具的一张图，由模型根据需求选择工具。
 也可以只安装其中一个插件，并在 Agent 配置中只选择它提供的工具。
 
@@ -193,9 +192,9 @@ fae agent --agent-id model_demo "hello model"
 ```
 
 预期响应为 `[model-plugin] hello model`。这个模型本地运行，不需要模型凭据；
-`EchoModel.match_model(ctx, model)` 判断名称是否为 `plugin:echo_model/default`，
-挂载配置仅包含 `point` 和 `implementation`，不声明模型名称。
-可以改判断方法来支持多个名称或一个前缀，并同步调整 Agent 的 `model.model`。
+`Models.name` 匹配完整名称 `plugin:echo_model/default`，命中后只调用 `EchoModel.exec`。
+可以用 `"plugin:echo_model/(default|fast)"` 匹配多个名称；Agent 的 `model.model`
+仍需填写具体模型名。Agent Hook 示例用 `plugin_demo(-[a-z0-9]+)?` 匹配 `plugin_demo` 及其命名变体。
 Agent 正常流式调用它，`request.stream=False` 时也返回合法完整响应。
 它只回显最后一条用户文本，不执行推理、图片识别或 tool calling。
 因此表格 Agent 应使用真实模型，而 `plugin_demo` 与 `model_demo` 可直接
@@ -205,4 +204,3 @@ Agent 正常流式调用它，`request.stream=False` 时也返回合法完整响
 完整 SDK API 见 [Python SDK](../../python/fae-plugin-py/README.md)。
 
 更新已有模型示例时，执行 `fae plugin install examples/plugin/echo_model`。
-旧版本 plugin.config 中的 model 字段已移除；判断逻辑改在 match_model 中实现。

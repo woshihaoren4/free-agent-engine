@@ -3,7 +3,7 @@ import time
 import uuid
 from typing import Any, AsyncIterator
 
-from fae_plugin import Context, ModelHook, ModelRequest, ModelResponse
+from fae_plugin import Context, Models, ModelRequest, ModelResponse
 
 MARKER = "[model-plugin] "
 MODEL = "plugin:echo_model/default"
@@ -21,10 +21,7 @@ def last_user_text(request: ModelRequest) -> str:
     return ""
 
 
-class EchoModel(ModelHook):
-    async def match_model(self, ctx: Context, model: str) -> bool:
-        return model == MODEL
-
+class EchoModel(Models):
     async def exec(self, ctx: Context, request: ModelRequest) -> ModelResponse:
         text = last_user_text(request)
         metadata = {"id": f"echo-{uuid.uuid4().hex}", "created": int(time.time()), "model": MODEL}

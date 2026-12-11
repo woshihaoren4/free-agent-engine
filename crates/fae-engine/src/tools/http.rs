@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use tokio::time::Duration;
 
 use super::{
-    DEFAULT_CHANNEL, SEND_HTTP_REQUEST, effective_tool_name, ok_json, parse_arguments,
-    request_tool_name, unsupported_tool,
+    SEND_HTTP_REQUEST, effective_tool_name, ok_json, parse_arguments, request_tool_name,
+    unsupported_tool,
 };
 
 #[derive(Debug, Clone)]
@@ -45,8 +45,8 @@ struct SendHttpRequestResult {
 
 #[async_trait::async_trait]
 impl Tools for SendHttpRequestTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![SEND_HTTP_REQUEST]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

@@ -4,13 +4,10 @@ import os
 from typing import AsyncIterator, Any
 
 import httpx
-from fae_plugin import Context, ModelHook, ModelRequest, ModelResponse
+from fae_plugin import Context, Models, ModelRequest, ModelResponse
 
 
-class HttpModel(ModelHook):
-    async def match_model(self, ctx: Context, model: str) -> bool:
-        return model == "plugin:http_model/default"
-
+class HttpModel(Models):
     def __init__(self) -> None:
         self.url = os.environ["FAE_PLUGIN_MODEL_URL"]
         self.model = os.environ["FAE_PLUGIN_MODEL_NAME"]

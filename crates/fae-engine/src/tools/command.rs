@@ -10,8 +10,8 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 use super::{
-    APPLY_PATCH, DEFAULT_CHANNEL, EXECUTE_COMMAND, command_cwd, effective_tool_name,
-    execution_workspace, ok_json, parse_arguments, request_tool_name, unsupported_tool,
+    APPLY_PATCH, EXECUTE_COMMAND, command_cwd, effective_tool_name, execution_workspace, ok_json,
+    parse_arguments, request_tool_name, unsupported_tool,
 };
 
 #[derive(Debug, Default)]
@@ -37,8 +37,8 @@ struct CommandResult {
 
 #[async_trait::async_trait]
 impl Tools for ExecuteCommandTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![EXECUTE_COMMAND]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
@@ -94,8 +94,8 @@ struct ApplyPatchArgs {
 
 #[async_trait::async_trait]
 impl Tools for ApplyPatchTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![APPLY_PATCH]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

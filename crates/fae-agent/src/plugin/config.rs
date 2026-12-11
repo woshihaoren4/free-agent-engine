@@ -83,16 +83,8 @@ impl PluginsConfig {
     }
 }
 
-pub fn install(home: &Path, source: &Path) -> anyhow::Result<String> {
-    let source = source
-        .canonicalize()
-        .with_context(|| format!("plugin source {}", source.display()))?;
-    let filename = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("plugin source must have a UTF-8 filename"))?;
-    let is_directory = source.is_dir();
-    let id = if is_directory {
+fn source_id(source: &Path) -> anyhow::Result<String> {
+    if source.is_dir() {
         #[derive(Deserialize)]
         struct DirectoryIdentity {
             id: String,
@@ -100,7 +92,7 @@ pub fn install(home: &Path, source: &Path) -> anyhow::Result<String> {
         let path = source.join("plugin.config");
         let identity: DirectoryIdentity = serde_json::from_slice(&std::fs::read(&path)?)
             .with_context(|| format!("parse {}", path.display()))?;
-        identity.id
+        Ok(identity.id)
     } else {
         anyhow::ensure!(
             matches!(
@@ -109,8 +101,42 @@ pub fn install(home: &Path, source: &Path) -> anyhow::Result<String> {
             ),
             "single-file plugin must have a .py or .js suffix"
         );
-        source.file_stem().unwrap().to_str().unwrap().to_owned()
-    };
+        source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("plugin source must have a UTF-8 filename"))
+    }
+}
+
+pub(super) async fn inspect_install(source: &Path) -> anyhow::Result<super::PluginDeclaration> {
+    let id = source_id(source)?;
+    validate_id(&id)?;
+    if source.is_dir() {
+        return super::PluginDeclaration::read_directory(source, &id);
+    }
+    #[cfg(feature = "python")]
+    return crate::hook::hook_py::executor::inspect(&id, source).await;
+    #[cfg(not(feature = "python"))]
+    anyhow::bail!("plugin_engine_unavailable: Python support was not compiled");
+}
+
+pub async fn install(home: &Path, source: &Path) -> anyhow::Result<String> {
+    let source = source.canonicalize()?;
+    inspect_install(&source).await?;
+    persist_install(home, &source)
+}
+
+pub(super) fn persist_install(home: &Path, source: &Path) -> anyhow::Result<String> {
+    let source = source
+        .canonicalize()
+        .with_context(|| format!("plugin source {}", source.display()))?;
+    let filename = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("plugin source must have a UTF-8 filename"))?;
+    let is_directory = source.is_dir();
+    let id = source_id(&source)?;
     validate_id(&id)?;
     let root = home.join("plugins");
     std::fs::create_dir_all(&root)?;

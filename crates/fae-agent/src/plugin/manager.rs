@@ -3,8 +3,7 @@ use super::*;
 #[cfg(feature = "python")]
 use anyhow::Context;
 use config::PluginsConfig;
-#[cfg(feature = "python")]
-use std::collections::HashMap;
+use routing::{NodeRoutes, Point, Selection};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -27,24 +26,33 @@ pub struct PluginNode {
     pub members: Vec<PluginRecord>,
     pub executor: Arc<dyn PluginExecutor>,
 }
-impl PluginNode {
-    pub fn matches(&self, point: &str, location: Option<&str>) -> bool {
-        self.members.iter().any(|r| {
-            r.declaration.mounts.iter().any(|m| {
-                m.point() == point
-                    && (m.location() == location
-                        || (point == "SingleAgentHook" && m.location().is_none())
-                        || point == "ModelHook")
-            })
-        })
-    }
-}
 #[derive(Debug, Default)]
 pub struct PluginSnapshot {
     pub nodes: BTreeMap<String, Arc<PluginNode>>,
     pub order: Vec<String>,
+    routes: Vec<NodeRoutes>,
 }
 impl PluginSnapshot {
+    pub fn new(
+        nodes: BTreeMap<String, Arc<PluginNode>>,
+        order: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        let routes = order
+            .iter()
+            .map(|id| {
+                let node = nodes
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("missing plugin node {id}"))?;
+                NodeRoutes::compile(node.clone())
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            nodes,
+            order,
+            routes,
+        })
+    }
+
     /// Validate complete provider topology before publishing a worker snapshot.
     pub fn validate_providers(&self) -> anyhow::Result<()> {
         let mut plans = BTreeMap::<String, Option<String>>::new();
@@ -117,12 +125,10 @@ impl PluginSnapshot {
         }
         Ok(())
     }
-    pub fn matching(&self, point: &str, location: Option<&str>) -> Vec<Arc<PluginNode>> {
-        self.order
+    pub(super) fn matching(&self, point: Point, name: &str) -> Vec<Selection> {
+        self.routes
             .iter()
-            .filter_map(|id| self.nodes.get(id))
-            .filter(|node| node.matches(point, location))
-            .cloned()
+            .filter_map(|node| node.select(point, name))
             .collect()
     }
 }
@@ -146,7 +152,6 @@ pub struct PluginManager {
     home: PathBuf,
     current: RwLock<Arc<PluginSnapshot>>,
     reload: tokio::sync::Mutex<()>,
-    native_tools: RwLock<HashSet<String>>,
     publisher: RwLock<Option<SnapshotPublisher>>,
 }
 impl PluginManager {
@@ -155,15 +160,11 @@ impl PluginManager {
             home: home.into(),
             current: RwLock::new(Arc::default()),
             reload: tokio::sync::Mutex::new(()),
-            native_tools: RwLock::new(HashSet::from(["default".into()])),
             publisher: RwLock::new(None),
         }
     }
     pub fn snapshot(&self) -> Arc<PluginSnapshot> {
         self.current.read().unwrap().clone()
-    }
-    pub fn reserve_tool(&self, channel: &str) {
-        self.native_tools.write().unwrap().insert(channel.into());
     }
     /// The host builds and publishes a complete immutable Engine/adapter pair.
     /// Failure leaves the current snapshot untouched.
@@ -195,12 +196,7 @@ impl PluginManager {
             }
             let source = plugin.source_path(home);
             let declaration = if id != "*" && plugin.installed && source.is_dir() {
-                Some(
-                    serde_json::from_slice::<PluginDeclaration>(&std::fs::read(
-                        source.join("plugin.config"),
-                    )?)?
-                    .normalize(&plugin.id, None)?,
-                )
+                Some(PluginDeclaration::read_directory(&source, &plugin.id)?)
             } else {
                 None
             };
@@ -296,7 +292,8 @@ impl PluginManager {
                 .filter(|record| record.declaration.registration_mode == RegistrationMode::Chain)
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut snapshot = PluginSnapshot::default();
+            let mut nodes = BTreeMap::new();
+            let mut order = Vec::new();
             for record in records {
                 let members = if record.declaration.registration_mode == RegistrationMode::Chain {
                     if record.id != chain[0].id {
@@ -319,8 +316,8 @@ impl PluginManager {
                                 .join(", ")
                         )
                     })?;
-                snapshot.order.push(id.clone());
-                snapshot.nodes.insert(
+                order.push(id.clone());
+                nodes.insert(
                     id.clone(),
                     Arc::new(PluginNode {
                         id,
@@ -330,8 +327,7 @@ impl PluginManager {
                     }),
                 );
             }
-            self.check_conflicts(&snapshot)?;
-            let snapshot = Arc::new(snapshot);
+            let snapshot = Arc::new(PluginSnapshot::new(nodes, order)?);
             self.prepare_publication(&snapshot).await?;
             *self.current.write().unwrap() = snapshot;
         }
@@ -340,15 +336,17 @@ impl PluginManager {
 
     pub async fn load(&self, id: &str) -> anyhow::Result<serde_json::Value> {
         let _guard = self.reload.lock().await;
-        self.load_locked(id).await
+        self.load_locked(id, None).await
     }
 
     /// Copy and activate a plugin without restarting the host.
     pub async fn install(&self, source: &Path) -> anyhow::Result<String> {
         let _guard = self.reload.lock().await;
         let previous_config = PluginsConfig::read(&self.home)?;
-        let id = config::install(&self.home, source)?;
-        if let Err(error) = self.load_locked(&id).await {
+        let source = source.canonicalize()?;
+        let declaration = config::inspect_install(&source).await?;
+        let id = config::persist_install(&self.home, &source)?;
+        if let Err(error) = self.load_locked(&id, Some(declaration)).await {
             previous_config.write(&self.home)?;
             return Err(error);
         }
@@ -408,7 +406,7 @@ impl PluginManager {
                 order.push(entry.clone());
             }
         }
-        let snapshot = Arc::new(PluginSnapshot { nodes, order });
+        let snapshot = Arc::new(PluginSnapshot::new(nodes, order)?);
         config::uninstall(&self.home, id)?;
         if let Err(error) = self.prepare_publication(&snapshot).await {
             config.write(&self.home)?;
@@ -418,14 +416,21 @@ impl PluginManager {
         Ok(())
     }
 
-    async fn load_locked(&self, id: &str) -> anyhow::Result<serde_json::Value> {
+    async fn load_locked(
+        &self,
+        id: &str,
+        _declaration: Option<PluginDeclaration>,
+    ) -> anyhow::Result<serde_json::Value> {
         validate_id(id)?;
         #[cfg(not(feature = "python"))]
         anyhow::bail!("plugin_engine_unavailable: Python support was not compiled");
         #[cfg(feature = "python")]
         {
             let source = locate(&self.home, id)?.canonicalize()?;
-            let declaration = crate::hook::hook_py::executor::inspect(id, &source).await?;
+            let declaration = match _declaration {
+                Some(declaration) => declaration,
+                None => crate::hook::hook_py::executor::inspect(id, &source).await?,
+            };
             let record = PluginRecord {
                 id: id.into(),
                 declaration,
@@ -519,8 +524,7 @@ impl PluginManager {
                 );
             }
             order.retain(|id| nodes.contains_key(id));
-            let snapshot = Arc::new(PluginSnapshot { nodes, order });
-            self.check_conflicts(&snapshot)?;
+            let snapshot = Arc::new(PluginSnapshot::new(nodes, order)?);
             self.prepare_publication(&snapshot).await?;
             *self.current.write().unwrap() = snapshot;
             // Embedded callers may load a source without installing it.
@@ -530,34 +534,6 @@ impl PluginManager {
                 Ok(serde_json::json!({"id":id,"loaded":true}))
             }
         }
-    }
-    #[cfg(feature = "python")]
-    fn check_conflicts(&self, snapshot: &PluginSnapshot) -> anyhow::Result<()> {
-        snapshot.validate_providers()?;
-        let mut routes = HashMap::<(String, String), String>::new();
-        for node in snapshot.nodes.values() {
-            for r in &node.members {
-                for m in &r.declaration.mounts {
-                    if m.point() != "ToolsHook" {
-                        continue;
-                    }
-                    let location = m.location().unwrap();
-                    anyhow::ensure!(
-                        !self.native_tools.read().unwrap().contains(location),
-                        "plugin_mount_conflict: native {location}"
-                    );
-                    let key = (m.point().into(), location.into());
-                    if let Some(owner) = routes.insert(key, node.id.clone()) {
-                        anyhow::ensure!(
-                            owner == node.id
-                                && r.declaration.registration_mode == RegistrationMode::Chain,
-                            "plugin_mount_conflict: {location}"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 

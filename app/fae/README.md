@@ -7,8 +7,9 @@ and streamed model output in one stable TUI.
 The public envelope uses `api_version: "0.1.0"` and `event`, with raw business
 `payload`. Responses contain `response_id`, top-level `code`/`msg`, and the
 business value directly in `payload`. Worker bindings are accepted only on the
-authenticated internal worker transport. Plan/Runtime plugins use API `0.3.0`;
-existing Hook plugins use `0.2.0`. See the
+authenticated internal worker transport. Python SDK `0.6.0` supports plugin API
+`0.4.0` for `Tools`, `Models`, and regex-based `SingleAgentHook`. Existing
+Plan/Runtime declarations can keep `0.3.0`. See the
 [plugin guide](../../docs/faeplan/plugins.md).
 
 ## Background service
@@ -298,9 +299,11 @@ Install single files or directories into `<fae_home>/plugins/`. Python single fi
 provide `plugin_config()`; directories provide JSON `plugin.config`. Plugins
 installed from directories must declare `id` in `plugin.config`, using
 `[a-z][a-z0-9_]{0,63}`. The directory name can differ from this ID.
-Plugins support Agent hooks, tool channels and complete/streaming model responses.
-`direct` registers separate Rust execution nodes; `chain` runs one Python onion
-chain in installation order.
+`Tools.name` and `Models.name` are regexes matched against the complete tool or
+model name. Tools fall back to an exact built-in name only when no plugin matches.
+Unmatched regular model names use the built-in backend; unmatched `plugin:` names
+report an error. `chain` runs the matching members in order and supports complete
+and streaming model responses.
 
 `<fae_home>/plugins/plugins.config` is the fixed JSON installation manifest.
 The `plugins` array records order, source filename, directory path, installation and enablement:
@@ -331,10 +334,10 @@ removes its runtime registrations without restarting the service. Chain changes
 rebuild the remaining chain; active runs retain their original worker snapshot.
 When offline, these commands update files and configuration for the next startup
 without starting the service. Manual enablement edits apply at the next startup.
-An activation error is reported and leaves the current runtime snapshot intact;
-the copied source and installation record remain, so startup will validate them again.
-Inspection does not start the service or execute plugin code; offline single-file
-declarations are unknown. JavaScript is not available in this release.
+Invalid route declarations are rejected before replacing the installed source.
+An activation error leaves the current runtime snapshot intact. Offline installation
+reads `plugin_config()` for single files; `fae plugin show` never imports them.
+JavaScript is not available in this release.
 `fae plugin show` defaults to the same compact list as `fae plugin show '*'`.
 See the [SDK API and runnable examples](../../python/fae-plugin-py/README.md).
 

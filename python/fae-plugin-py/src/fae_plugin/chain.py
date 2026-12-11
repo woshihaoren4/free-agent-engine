@@ -4,7 +4,6 @@ import asyncio
 from typing import Any, Awaitable, Callable, Generic, TypeVar
 from .context import Context
 from .errors import InvalidHookNext
-from .hooks import ToolsHook
 from .types import ModelRequest, ModelResponse, ToolRequest, ToolResponse, SessionMessage, UserMemory
 
 Input = TypeVar("Input")
@@ -71,10 +70,7 @@ class ChainSingleAgentHook:
         return await next(messages)
 
 
-class ChainToolsHook:
-    _channel: str
-    channel = ToolsHook.channel
-
+class ChainTools:
     async def desc(self, ctx: Context, tool_name: str,
                    *, next: HookNext[str, dict[str, Any]]) -> dict[str, Any]:
         return await next(tool_name)
@@ -84,10 +80,7 @@ class ChainToolsHook:
         return await next(request)
 
 
-class ChainModelHook:
-    async def match_model(self, ctx: Context, model: str) -> bool:
-        raise NotImplementedError("ChainModelHook.match_model must be implemented")
-
+class ChainModels:
     async def exec(self, ctx: Context, request: ModelRequest,
                    *, next: HookNext[ModelRequest, ModelResponse]) -> ModelResponse:
         return await next(request)

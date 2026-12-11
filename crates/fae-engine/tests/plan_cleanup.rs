@@ -95,7 +95,7 @@ impl PluginExecutor for CreateWithoutReply {
         _: &str,
         _: &str,
         _: Option<&str>,
-        _: Value,
+        _: &[String],
         _: PluginValue,
     ) -> anyhow::Result<PluginValue> {
         unreachable!("not a hook")
