@@ -589,11 +589,12 @@ Keyboard controls:
 - `Ctrl+C`: exit the TUI; an active round continues on the server
 
 In the Agent TUI, click `[+]` next to `Thinking` to see the latest five terminal
-lines of model reasoning, after wrapping. Click `[+]` on a `Tools` summary to
-list its calls, then click `[+]` on a call to see its arguments, progress and
-result. Use `[-]` to collapse each level independently. Session history restores
-user and assistant messages; tool and reasoning details are available from the
-live session stream.
+lines of model reasoning, after wrapping. A `Tools` summary shows the number of
+calls and the name and status of the call that last received an update. Click
+`[+]` on the summary to list its calls, then click `[+]` on a call to see its
+arguments, progress and result. Use `[-]` to collapse each level independently.
+Session history restores user and assistant messages; tool and reasoning
+details are available from the live session stream.
 
 The first output after a user input is separated by a blank line, even when
 it is a `Tools` summary. With color enabled, user input titles use the same bold
