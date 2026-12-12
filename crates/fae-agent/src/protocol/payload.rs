@@ -7,7 +7,7 @@ use crate::{
     plugin::{PluginDeclaration, PluginMount},
 };
 
-use super::Content;
+use super::{Content, ContentBlock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -478,6 +478,19 @@ pub struct OutputDelta {
     pub output_id: String,
     pub source: OutputSource,
     pub content: Content,
+}
+
+impl OutputDelta {
+    /// Reasoning is an opt-in model block, separate from answer text.
+    pub fn reasoning(&self) -> Option<&str> {
+        let [ContentBlock::Json { value }] = self.content.as_slice() else {
+            return None;
+        };
+        if self.source != OutputSource::Model || value.get("kind")?.as_str()? != "reasoning" {
+            return None;
+        }
+        value.get("text")?.as_str()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

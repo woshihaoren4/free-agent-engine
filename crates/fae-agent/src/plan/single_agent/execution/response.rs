@@ -44,6 +44,17 @@ impl SingleAgentPlan {
                         if choice.finish_reason.is_some() {
                             finish_reason = choice.finish_reason;
                         }
+                        if let Some(reasoning) = choice
+                            .delta
+                            .reasoning_content
+                            .filter(|reasoning| !reasoning.is_empty())
+                        {
+                            self.emit(
+                                self.template.model.model.clone(),
+                                SessionEventData::ModelReasoning { content: reasoning },
+                            )
+                            .await?;
+                        }
                         if let Some(delta) = choice.delta.content.filter(|delta| !delta.is_empty())
                         {
                             content.push_str(&delta);
@@ -53,17 +64,6 @@ impl SingleAgentPlan {
                                     content: delta,
                                     response_id: Some(self.response_id.clone()),
                                 },
-                            )
-                            .await?;
-                        }
-                        if let Some(reasoning) = choice
-                            .delta
-                            .reasoning_content
-                            .filter(|reasoning| !reasoning.is_empty())
-                        {
-                            self.emit(
-                                self.template.model.model.clone(),
-                                SessionEventData::ModelReasoning { content: reasoning },
                             )
                             .await?;
                         }
@@ -250,14 +250,19 @@ impl SingleAgentPlan {
                             .map(|operation| operation == "create")
                     })
                     .unwrap_or(false);
-            self.emit(
-                tool_name.clone(),
-                SessionEventData::ToolCall {
-                    call_id: call_id.clone(),
-                    arguments: arguments.clone(),
-                },
-            )
-            .await?;
+            if !matches!(
+                self.template.tool_routes.get(&tool_name),
+                Some(CallableRoute::Agent { .. })
+            ) {
+                self.emit(
+                    tool_name.clone(),
+                    SessionEventData::ToolCall {
+                        call_id: call_id.clone(),
+                        arguments: arguments.clone(),
+                    },
+                )
+                .await?;
+            }
             if let Some(planning) = self
                 .planning
                 .as_mut()
@@ -355,14 +360,22 @@ impl SingleAgentPlan {
                         self.template.agent.name.clone(),
                         self.template.ancestor_agents.clone(),
                     );
-                    Some((
-                        self.tool_task(
-                            ToolRequest::new(AGENT_TOOL_NAME.to_string(), arguments)
+                    let task = self
+                        .tool_task(
+                            ToolRequest::new(AGENT_TOOL_NAME.to_string(), arguments.clone())
                                 .with_invocation(ToolInvocation::Agent(invocation)),
                         )
-                        .await?,
-                        PendingCallKind::Tool,
-                    ))
+                        .await?;
+                    self.emit_with_task(
+                        tool_name.clone(),
+                        SessionEventData::ToolCall {
+                            call_id: call_id.clone(),
+                            arguments,
+                        },
+                        Some(&task.meta.id),
+                    )
+                    .await?;
+                    Some((task, PendingCallKind::Tool))
                 }
                 CallableRoute::Workflow { workflow_ids } => {
                     let call: WorkflowCall = serde_json::from_str(&arguments).map_err(|error| {

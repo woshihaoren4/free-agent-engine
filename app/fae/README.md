@@ -588,6 +588,26 @@ Keyboard controls:
 - `Esc`: leave the TUI during an active round
 - `Ctrl+C`: exit the TUI; an active round continues on the server
 
+In the Agent TUI, click `[+]` next to `Thinking` to see the latest five terminal
+lines of model reasoning, after wrapping. Click `[+]` on a `Tools` summary to
+list its calls, then click `[+]` on a call to see its arguments, progress and
+result. Use `[-]` to collapse each level independently. Session history restores
+user and assistant messages; tool and reasoning details are available from the
+live session stream.
+
+The first output after a user input is separated by a blank line, even when
+it is a `Tools` summary. With color enabled, user input titles use the same bold
+blue as the `Session cleaned` notice. The main `* Assistant` title is green. Top level `Tools`,
+`Thinking`, `Sub Agent`, and child `Assistant` titles are yellow. Status labels
+use their own colors.
+
+Click `[+] Sub Agent · <agent id> (STATUS)` to see the input sent to the child.
+Its separate `Tools` list labels child calls `<agent id> · <tool name> (STATUS)`.
+The answer has its own entry, `[+] <agent id>: Assistant`, with the entire body
+hidden by default. Click `[+]` to show the full answer or `[-]` to hide it.
+A child answer shows `(OUTPUTTING)` while it is streaming, even when collapsed.
+A remote sub-agent's answer entry appears when its result arrives.
+
 On Linux, the in-app file browser uses `Up`/`Down` to navigate, `Enter` to
 open a directory, `Space` to select images, `Backspace` to move to the parent
 directory, and `A` or `Ctrl+Enter` to attach the selection. Other platforms

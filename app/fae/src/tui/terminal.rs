@@ -26,7 +26,7 @@ use crossterm::{
         supports_keyboard_enhancement,
     },
 };
-use fae_agent::{SessionEventData, SessionOutput};
+use fae_agent::{ExecutionId, SessionEventData, SessionOutput};
 use ratatui::{
     Frame, Terminal, TerminalOptions, Viewport,
     backend::CrosstermBackend,
@@ -47,10 +47,12 @@ use super::log_capture::{CapturedLog, LogCapture, LogKind};
 use super::log_capture::{LogStream, captured_log_kind, strip_ansi};
 use super::render::{message_heading, plain_transcript};
 use super::state::{BufferedMessage, ContentVisibility, Message, MessageKind, Mode, RunState};
+use super::tool_display::{Call, Status, ToolDisplay, stop_model_output, tool_events};
 
 const SPINNER: &[&str] = &["-", "\\", "|", "/"];
 const OUTPUT_STATUS: &str = "Outputting...";
 const OUTPUT_ANIMATION_STEPS: usize = OUTPUT_STATUS.len() + 3;
+const NOTICE_HEADING: (Color, Modifier) = (Color::Blue, Modifier::BOLD);
 const PAGE_SCROLL_LINES: u16 = 8;
 const MOUSE_SCROLL_LINES: u16 = 3;
 const TOOL_PREVIEW_ROWS: u16 = 3;
@@ -126,6 +128,7 @@ pub struct TerminalUi {
     child_streams: HashMap<String, Vec<BufferedMessage>>,
     output_receipts: std::collections::HashSet<String>,
     invocation_agents: HashMap<(fae_agent::ExecutionId, fae_agent::InvocationId), String>,
+    tools: ToolDisplay,
     composer: Composer,
     attachments: Vec<String>,
     file_browser: Option<FileBrowser>,
@@ -133,6 +136,7 @@ pub struct TerminalUi {
     history_index: Option<usize>,
     history_draft: String,
     scroll_from_bottom: u16,
+    transcript_anchor: Option<TranscriptAnchor>,
     state: RunState,
     spinner: usize,
 }
@@ -249,6 +253,7 @@ impl TerminalUi {
             child_streams: HashMap::new(),
             output_receipts: std::collections::HashSet::new(),
             invocation_agents: HashMap::new(),
+            tools: ToolDisplay::default(),
             composer: Composer::default(),
             attachments: Vec::new(),
             file_browser: None,
@@ -256,20 +261,18 @@ impl TerminalUi {
             history_index: None,
             history_draft: String::new(),
             scroll_from_bottom: 0,
+            transcript_anchor: None,
             state: RunState::Idle,
             spinner: 0,
         })
     }
 
-    pub fn push_user(&mut self, content: impl Into<String>) {
-        self.finish_stream();
-        self.messages.push(Message::new(
-            MessageKind::User,
-            user_title(&self.agent_name),
-            content,
-            None,
-        ));
-        self.scroll_from_bottom = 0;
+    pub fn push_user(&mut self, execution: &ExecutionId, content: impl Into<String>) {
+        self.push_agent_input(execution, user_title(&self.agent_name), content, false);
+    }
+
+    pub(crate) fn has_execution_input(&self, execution: &ExecutionId) -> bool {
+        self.tools.has_user(execution)
     }
 
     pub(crate) fn prepend_history(
@@ -311,20 +314,32 @@ impl TerminalUi {
         self.messages.splice(..0, restored);
         if reveal {
             let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
-            let layout = TranscriptLayout::new(&self.messages, false, 0, transcript_inner(area));
+            let layout = self.transcript_layout(transcript_inner(area));
             self.scroll_from_bottom = layout.scroll_limit();
+            self.transcript_anchor = None;
         }
     }
 
-    pub fn push_steer(&mut self, content: impl Into<String>) {
-        self.finish_stream();
-        self.messages.push(Message::new(
-            MessageKind::User,
-            self.title("Steer"),
-            content,
-            None,
-        ));
+    pub fn push_steer(&mut self, execution: &ExecutionId, content: impl Into<String>) {
+        self.push_agent_input(execution, self.title("Steer"), content, true);
+    }
+
+    fn push_agent_input(
+        &mut self,
+        execution: &ExecutionId,
+        title: String,
+        content: impl Into<String>,
+        steer: bool,
+    ) {
+        stop_model_output(&mut self.messages);
+        let entry = self.messages.len();
+        let mut message = Message::new(MessageKind::User, title, content, None);
+        message.entry = Some(entry);
+        message.steer = steer;
+        self.messages.push(message);
+        self.tools.user(execution, entry);
         self.scroll_from_bottom = 0;
+        self.transcript_anchor = None;
     }
 
     pub fn push_system(&mut self, content: impl Into<String>) {
@@ -377,13 +392,15 @@ impl TerminalUi {
     pub fn clear_transcript(&mut self) {
         self.messages.clear();
         self.child_streams.clear();
+        self.tools = ToolDisplay::default();
+        self.invocation_agents.clear();
+        self.output_receipts.clear();
         self.scroll_from_bottom = 0;
+        self.transcript_anchor = None;
     }
 
     pub fn clear_session_display(&mut self) {
         self.clear_transcript();
-        self.output_receipts.clear();
-        self.invocation_agents.clear();
         self.input_history.remove(&self.subject);
         self.history_index = None;
         self.history_draft.clear();
@@ -404,17 +421,47 @@ impl TerminalUi {
 
     pub fn finish_execution(&mut self) {
         finalize_execution_messages(&mut self.messages);
+        self.tools.finish();
         self.invocation_agents.clear();
         self.state = RunState::Completed;
     }
 
-    pub(crate) fn recover_agent_result(&mut self, content: String) {
+    pub(crate) fn recover_agent_result(&mut self, execution: &ExecutionId, content: String) {
+        if content.is_empty() {
+            return;
+        }
         let title = agent_title(&self.agent_name, "Assistant");
-        finalize_assistant_message(&mut self.messages, &title, content);
+        if let Some(entry) = self.tools.last_answer(execution)
+            && let Some(message) = self.messages.iter_mut().rev().find(|message| {
+                message.entry == Some(entry)
+                    && message.title == title
+                    && (content == message.content
+                        || (!self.tools.lists.contains_key(&entry)
+                            && content.starts_with(&message.content)))
+            })
+        {
+            message.content = content;
+            message.render_markdown = true;
+            message.stream_id = None;
+        } else {
+            let entry = self.messages.len();
+            let mut message = Message::new(MessageKind::Assistant, title, content, None);
+            message.entry = Some(entry);
+            message.render_markdown = true;
+            self.messages.push(message);
+            self.tools.attach_pending(execution, Some(entry));
+        }
         self.scroll_from_bottom = 0;
     }
 
     pub fn apply_invocation_changed(&mut self, changed: &fae_agent::protocol::InvocationChanged) {
+        if self.mode == Mode::Agent {
+            self.tools.invocation(
+                &mut self.messages,
+                &changed.execution_id,
+                &changed.invocation,
+            );
+        }
         if let Some(model) = &changed.invocation.model {
             self.set_execution_model(model);
         }
@@ -710,6 +757,57 @@ impl TerminalUi {
             .invocation_agents
             .get(&(delta.execution_id.clone(), delta.invocation_id.clone()))
             .unwrap_or(&self.agent_name);
+        if self.mode == Mode::Agent {
+            use fae_agent::protocol::{ContentBlock, OutputSource};
+            match &delta.source {
+                OutputSource::Model => {
+                    if let Some(reasoning) = delta.reasoning() {
+                        self.tools.model(
+                            &mut self.messages,
+                            delta,
+                            MessageKind::Reasoning,
+                            "Thinking",
+                            reasoning,
+                        );
+                    } else {
+                        let title = agent_title(agent_name, "Assistant");
+                        for block in &delta.content {
+                            if let ContentBlock::Text { text } = block {
+                                self.tools.model(
+                                    &mut self.messages,
+                                    delta,
+                                    MessageKind::Assistant,
+                                    &title,
+                                    text,
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                OutputSource::Tool { tool_name } => {
+                    for event in tool_events(delta) {
+                        let (event, task_id) = event?;
+                        let call = self.tools.tool(delta, agent_name, &event);
+                        if call.is_some() {
+                            self.tools.stop_output_for_tool(&mut self.messages, delta);
+                        }
+                        if let Some(mut message) =
+                            tool_transcript_message(agent_name, tool_name.as_deref(), event)
+                        {
+                            if let Some(call) = call {
+                                message.entry =
+                                    self.tools
+                                        .delegation(&mut self.messages, delta, call, task_id);
+                            }
+                            self.messages.push(message);
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         apply_output_delta(
             &mut self.messages,
             &mut self.output_receipts,
@@ -1075,20 +1173,84 @@ impl TerminalUi {
     fn toggle_message_at(&mut self, column: u16, row: u16) {
         let frame_area = self.terminal.get_frame().area();
         let ([_, transcript_area, ..], _) = frame_areas(frame_area, &self.composer);
+        let area = transcript_inner(transcript_area);
+        let position = Position::new(column, row);
+        if self.mode == Mode::Agent {
+            let mut scroll = self.scroll_from_bottom;
+            if let Some(anchor) = self.transcript_anchor {
+                scroll = self
+                    .transcript_layout(area)
+                    .anchored_scroll(anchor)
+                    .unwrap_or(scroll);
+            }
+            if let Some(anchor) = toggle_agent_transcript(
+                &mut self.messages,
+                &mut self.tools,
+                &self.agent_name,
+                area,
+                &mut scroll,
+                position,
+            ) {
+                self.scroll_from_bottom = scroll;
+                self.transcript_anchor = match anchor.target {
+                    Disclosure::Call(index) if self.tools.calls[index].expanded => Some(anchor),
+                    Disclosure::SubAgentInput(entry)
+                        if self.tools.delegations[&entry].input_expanded =>
+                    {
+                        Some(anchor)
+                    }
+                    Disclosure::SubAgentAnswer(entry)
+                        if self.tools.delegations[&entry].answer_expanded =>
+                    {
+                        Some(anchor)
+                    }
+                    _ => None,
+                };
+            }
+            return;
+        }
         toggle_transcript_message(
             &mut self.messages,
-            transcript_inner(transcript_area),
+            area,
             &mut self.scroll_from_bottom,
-            Position::new(column, row),
+            position,
         );
     }
 
+    fn transcript_layout(&self, area: Rect) -> TranscriptLayout {
+        if self.mode == Mode::Agent {
+            TranscriptLayout::agent(
+                &self.messages,
+                &self.tools,
+                &self.agent_name,
+                self.color,
+                area,
+            )
+        } else {
+            TranscriptLayout::new(&self.messages, self.color, self.spinner, area)
+        }
+    }
+
     fn scroll_up(&mut self, lines: u16) {
+        self.release_transcript_anchor();
         self.scroll_from_bottom = self.scroll_from_bottom.saturating_add(lines);
     }
 
     fn scroll_down(&mut self, lines: u16) {
+        self.release_transcript_anchor();
         self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    }
+
+    fn release_transcript_anchor(&mut self) {
+        if let Some(anchor) = self.transcript_anchor.take() {
+            let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
+            if let Some(scroll) = self
+                .transcript_layout(transcript_inner(area))
+                .anchored_scroll(anchor)
+            {
+                self.scroll_from_bottom = scroll;
+            }
+        }
     }
 
     fn draw(&mut self) -> anyhow::Result<()> {
@@ -1137,9 +1299,11 @@ impl TerminalUi {
                     state,
                     spinner,
                     messages,
+                    tools: (mode == Mode::Agent).then_some(&self.tools),
                     composer,
                     attachments,
                     scroll_from_bottom,
+                    transcript_anchor: self.transcript_anchor,
                     copy_mode,
                 },
             );
@@ -1192,9 +1356,11 @@ struct ViewModel<'a> {
     state: RunState,
     spinner: usize,
     messages: &'a [Message],
+    tools: Option<&'a ToolDisplay>,
     composer: &'a Composer,
     attachments: &'a [String],
     scroll_from_bottom: u16,
+    transcript_anchor: Option<TranscriptAnchor>,
     copy_mode: bool,
 }
 
@@ -1364,8 +1530,16 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, view: &ViewModel<'_>) {
         );
         return;
     }
-    TranscriptLayout::new(view.messages, view.color, view.spinner, area)
-        .draw(frame, view.scroll_from_bottom);
+    let layout = if let Some(tools) = view.tools {
+        TranscriptLayout::agent(view.messages, tools, view.agent_name, view.color, area)
+    } else {
+        TranscriptLayout::new(view.messages, view.color, view.spinner, area)
+    };
+    let scroll = view
+        .transcript_anchor
+        .and_then(|anchor| layout.anchored_scroll(anchor))
+        .unwrap_or(view.scroll_from_bottom);
+    layout.draw(frame, scroll);
 }
 
 fn transcript_inner(area: Rect) -> Rect {
@@ -1385,7 +1559,26 @@ struct TranscriptEntry {
     paragraph: Paragraph<'static>,
     heading: Range<u16>,
     end: u16,
+    offset: u16,
+    disclosure: Option<(Disclosure, Range<u16>)>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disclosure {
+    Message(usize),
+    Tools(usize),
+    Call(usize),
+    SubAgentInput(usize),
+    SubAgentAnswer(usize),
+}
+
+#[derive(Clone, Copy)]
+struct TranscriptAnchor {
+    target: Disclosure,
+    relative_row: u16,
+}
+
+const THINKING_ROWS: u16 = 5;
 
 struct TranscriptLayout {
     entries: Vec<TranscriptEntry>,
@@ -1419,10 +1612,374 @@ impl TranscriptLayout {
                     paragraph,
                     heading: start..heading_end,
                     end,
+                    offset: 0,
+                    disclosure: None,
                 }
             })
             .collect();
         Self { entries, area }
+    }
+
+    fn agent(
+        messages: &[Message],
+        tools: &ToolDisplay,
+        agent: &str,
+        use_color: bool,
+        area: Rect,
+    ) -> Self {
+        let mut layout = Self {
+            entries: Vec::new(),
+            area,
+        };
+        let mut children = HashMap::<usize, Vec<(usize, &Message)>>::new();
+        for (index, message) in messages.iter().enumerate() {
+            if let Some(entry) = message.sub_agent {
+                children.entry(entry).or_default().push((index, message));
+            }
+        }
+        let mut answers = HashMap::new();
+        for (&entry, delegation) in &tools.delegations {
+            let anchor = delegation.result_entry.or_else(|| {
+                children
+                    .get(&entry)?
+                    .iter()
+                    .rev()
+                    .find(|(_, child)| child.kind == MessageKind::Assistant)?
+                    .1
+                    .entry
+            });
+            if let Some(anchor) = anchor {
+                answers.insert(anchor, entry);
+            }
+        }
+        let mut tint = false;
+        for (index, message) in messages.iter().enumerate() {
+            let gap = u16::from(!layout.entries.is_empty());
+            if message.sub_agent.is_none()
+                && let Some(entry) = message.entry
+                && let Some(delegation) = tools.delegations.get(&entry)
+            {
+                let call = &tools.calls[delegation.call];
+                let target = delegation.target.as_deref().unwrap_or("Agent");
+                let label = disclosure_label(delegation.input_expanded);
+                layout.add(
+                    transcript_paragraph(tool_heading(
+                        agent_title_span(
+                            format!("{label} Sub Agent · {target}"),
+                            Color::Yellow,
+                            use_color,
+                        ),
+                        call.status,
+                        use_color,
+                        true,
+                    )),
+                    gap,
+                    None,
+                    Some((Disclosure::SubAgentInput(entry), 0)),
+                );
+                if delegation.input_expanded {
+                    let args: Option<Value> = call
+                        .arguments
+                        .as_deref()
+                        .and_then(|args| serde_json::from_str(args).ok());
+                    let input = args
+                        .as_ref()
+                        .and_then(|args| args.get("input")?.as_str())
+                        .unwrap_or("(input unavailable)");
+                    layout.add(
+                        transcript_paragraph(Text::raw(format!(
+                            "  Input: {}",
+                            input.replace('\n', "\n  ")
+                        ))),
+                        0,
+                        None,
+                        None,
+                    );
+                }
+                layout.add_tools(message, tools, agent, use_color);
+                for &(index, child) in children.get(&entry).into_iter().flatten() {
+                    if child.kind == MessageKind::Reasoning {
+                        layout.add_agent_message(index, child, agent, use_color, 0, &mut tint);
+                    }
+                }
+            } else if message.sub_agent.is_none() && !message.kind.is_tool() {
+                layout.add_agent_message(index, message, agent, use_color, gap, &mut tint);
+                layout.add_tools(message, tools, agent, use_color);
+            }
+            if let Some(&entry) = message.entry.and_then(|entry| answers.get(&entry)) {
+                let delegation = &tools.delegations[&entry];
+                let call = &tools.calls[delegation.call];
+                let target = delegation.target.as_deref().unwrap_or("Agent");
+                let child_answers = children
+                    .get(&entry)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, child)| child.kind == MessageKind::Assistant);
+                let result = call.result.as_ref().filter(|result| !result.is_empty());
+                if child_answers.clone().next().is_some() || result.is_some() {
+                    let label = disclosure_label(delegation.answer_expanded);
+                    let outputting = call.result.is_none()
+                        && child_answers
+                            .clone()
+                            .any(|(_, child)| child.stream_id.is_some());
+                    layout.add(
+                        transcript_paragraph(agent_heading(
+                            agent_title_span(
+                                format!("{label} {target}: Assistant"),
+                                Color::Yellow,
+                                use_color,
+                            ),
+                            outputting.then_some(" (OUTPUTTING)"),
+                            use_color,
+                        )),
+                        u16::from(!layout.entries.is_empty()),
+                        None,
+                        Some((Disclosure::SubAgentAnswer(entry), 0)),
+                    );
+                    if delegation.answer_expanded {
+                        let mut lines: Vec<_> = child_answers
+                            .flat_map(|(_, child)| message_content_lines(child, use_color))
+                            .collect();
+                        if lines.is_empty()
+                            && let Some(result) = result
+                        {
+                            let mut answer = Message::new(MessageKind::Assistant, "", result, None);
+                            answer.render_markdown =
+                                matches!(call.status, Status::Completed | Status::Success);
+                            lines = message_content_lines(&answer, use_color);
+                        }
+                        layout.add(transcript_paragraph(lines), 0, None, None);
+                    }
+                }
+            }
+        }
+        layout
+    }
+
+    fn add_agent_message(
+        &mut self,
+        index: usize,
+        message: &Message,
+        agent: &str,
+        use_color: bool,
+        gap: u16,
+        tint: &mut bool,
+    ) {
+        let disclosure = message
+            .is_collapsible()
+            .then_some((Disclosure::Message(index), 0));
+        match message.kind {
+            MessageKind::User => {
+                if !message.steer {
+                    *tint = !*tint;
+                }
+                let heading = Line::from(Span::styled(
+                    format!("> {}", user_title(agent)),
+                    heading_style(NOTICE_HEADING, use_color),
+                ));
+                let lines = std::iter::once(heading).chain(
+                    message
+                        .content
+                        .split('\n')
+                        .map(|line| Line::from(format!(" {line}"))),
+                );
+                let mut paragraph = transcript_paragraph(lines.collect::<Vec<_>>());
+                if use_color {
+                    paragraph = paragraph.style(Style::default().fg(Color::White).bg(if *tint {
+                        Color::Rgb(42, 44, 48)
+                    } else {
+                        Color::Rgb(38, 48, 62)
+                    }));
+                }
+                self.add(paragraph, gap, None, None);
+            }
+            MessageKind::Reasoning => {
+                let heading = if message.shows_content() {
+                    "[-] Thinking"
+                } else {
+                    "[+] Thinking"
+                };
+                self.add(
+                    transcript_paragraph(agent_heading(
+                        agent_title_span(heading.to_owned(), Color::Yellow, use_color),
+                        message.stream_id.is_some().then_some(" OUTPUTTING"),
+                        use_color,
+                    )),
+                    gap,
+                    None,
+                    disclosure,
+                );
+                if message.shows_content() {
+                    self.add(
+                        transcript_paragraph(message_content_lines(message, use_color)),
+                        0,
+                        Some(THINKING_ROWS),
+                        None,
+                    );
+                }
+            }
+            MessageKind::Assistant => {
+                let name = message.title.strip_suffix(": Assistant");
+                let heading = match name {
+                    Some(name) if name == agent => "* Assistant".to_owned(),
+                    Some(name) => format!("* Assistant · {name}"),
+                    None => message_heading(message),
+                };
+                let mut lines = vec![agent_heading(
+                    agent_title_span(heading, Color::Green, use_color),
+                    message.stream_id.is_some().then_some(" OUTPUTTING"),
+                    use_color,
+                )];
+                lines.extend(message_content_lines(message, use_color));
+                self.add(transcript_paragraph(lines), gap, None, None);
+            }
+            _ => {
+                let mut lines = vec![message_heading_line(message, use_color, 0)];
+                if message.shows_content() {
+                    lines.extend(message_content_lines(message, use_color));
+                }
+                self.add(transcript_paragraph(lines), gap, None, disclosure);
+            }
+        }
+    }
+
+    fn add_tools(&mut self, message: &Message, tools: &ToolDisplay, agent: &str, use_color: bool) {
+        let Some(entry) = message.entry else { return };
+        let Some(list) = tools.lists.get(&entry) else {
+            return;
+        };
+        let delegation = tools.delegations.get(&entry);
+        let indent = u16::min(
+            u16::from(delegation.is_some()) * 2,
+            self.area.width.saturating_sub(3),
+        );
+        let name = |call: &Call| {
+            let owner = delegation
+                .and_then(|delegation| delegation.target.as_deref())
+                .or_else(|| {
+                    (!call.agent.is_empty() && call.agent != agent).then_some(call.agent.as_str())
+                });
+            match owner {
+                Some(owner) => format!("{owner} · {}", call.name()),
+                None => call.name().to_owned(),
+            }
+        };
+        let recent = &tools.calls[list.recent];
+        let summary = format!(
+            "{:space$}{} Tools {} · Recent：{}",
+            "",
+            disclosure_label(list.expanded),
+            list.calls.len(),
+            name(recent),
+            space = usize::from(indent)
+        );
+        let summary = if delegation.is_none() {
+            agent_title_span(summary, Color::Yellow, use_color)
+        } else {
+            Span::raw(summary)
+        };
+        self.add(
+            transcript_paragraph(tool_heading(
+                summary,
+                recent.status,
+                use_color,
+                delegation.is_some(),
+            )),
+            u16::from(message.kind == MessageKind::User),
+            None,
+            Some((Disclosure::Tools(entry), indent)),
+        );
+        if list.expanded {
+            let indent = u16::min(indent + 2, self.area.width.saturating_sub(3));
+            for &index in &list.calls {
+                let call = &tools.calls[index];
+                let name = name(call);
+                self.add(
+                    transcript_paragraph(tool_heading(
+                        Span::raw(format!(
+                            "{:space$}{} {name}",
+                            "",
+                            disclosure_label(call.expanded),
+                            space = usize::from(indent)
+                        )),
+                        call.status,
+                        use_color,
+                        delegation.is_some(),
+                    )),
+                    0,
+                    None,
+                    Some((Disclosure::Call(index), indent)),
+                );
+                if call.expanded {
+                    self.add(transcript_paragraph(tool_details(call)), 0, None, None);
+                }
+            }
+        }
+    }
+
+    fn add(
+        &mut self,
+        paragraph: Paragraph<'static>,
+        gap: u16,
+        tail: Option<u16>,
+        disclosure: Option<(Disclosure, u16)>,
+    ) {
+        let rows = wrapped_rows(&paragraph, self.area.width);
+        if rows == 0 {
+            return;
+        }
+        let start = self
+            .entries
+            .last()
+            .map_or(0, |entry| entry.end)
+            .saturating_add(gap);
+        let height = tail.map_or(rows, |tail| rows.min(tail));
+        let disclosure = disclosure.map(|(target, column)| {
+            (
+                target,
+                column..column.saturating_add(3).min(self.area.width),
+            )
+        });
+        self.entries.push(TranscriptEntry {
+            paragraph,
+            heading: start..start.saturating_add(1),
+            end: start.saturating_add(height),
+            offset: rows - height,
+            disclosure,
+        });
+    }
+
+    fn disclosure_at(
+        &self,
+        scroll_from_bottom: u16,
+        position: Position,
+    ) -> Option<(Disclosure, u16)> {
+        if !self.area.contains(position) {
+            return None;
+        }
+        let row = self
+            .scroll(scroll_from_bottom)
+            .saturating_add(position.y - self.area.y);
+        let column = position.x - self.area.x;
+        self.entries.iter().find_map(|entry| {
+            let (target, columns) = entry.disclosure.as_ref()?;
+            (entry.heading.contains(&row) && columns.contains(&column)).then_some((*target, row))
+        })
+    }
+
+    fn heading_for(&self, target: Disclosure) -> Option<u16> {
+        self.entries.iter().find_map(|entry| {
+            (entry.disclosure.as_ref()?.0 == target).then_some(entry.heading.start)
+        })
+    }
+
+    fn anchored_scroll(&self, anchor: TranscriptAnchor) -> Option<u16> {
+        let heading = self.heading_for(anchor.target)?;
+        let relative_row = anchor.relative_row.min(self.area.height.saturating_sub(1));
+        Some(
+            self.scroll_limit()
+                .saturating_sub(heading.saturating_sub(relative_row)),
+        )
     }
 
     fn scroll_limit(&self) -> u16 {
@@ -1449,7 +2006,9 @@ impl TranscriptLayout {
                     end - start,
                 );
                 frame.render_widget(
-                    entry.paragraph.scroll((start - entry.heading.start, 0)),
+                    entry
+                        .paragraph
+                        .scroll((entry.offset.saturating_add(start - entry.heading.start), 0)),
                     area,
                 );
             }
@@ -1467,6 +2026,75 @@ impl TranscriptLayout {
             .iter()
             .position(|entry| entry.heading.contains(&clicked_line))
     }
+}
+
+fn disclosure_label(expanded: bool) -> &'static str {
+    if expanded { "[-]" } else { "[+]" }
+}
+
+fn agent_title_span(heading: String, tint: Color, use_color: bool) -> Span<'static> {
+    Span::styled(heading, Style::default().fg(color(use_color, tint)))
+}
+
+fn agent_heading(
+    heading: Span<'static>,
+    streaming_label: Option<&'static str>,
+    use_color: bool,
+) -> Line<'static> {
+    match streaming_label {
+        Some(label) => Line::from(vec![
+            heading,
+            Span::styled(label, Style::default().fg(color(use_color, Color::Cyan))),
+        ]),
+        None => Line::from(heading),
+    }
+}
+
+fn tool_heading(
+    heading: Span<'static>,
+    status: Status,
+    use_color: bool,
+    sub_agent: bool,
+) -> Line<'static> {
+    let tint = match status {
+        Status::Running => Color::Yellow,
+        Status::Success => Color::Green,
+        Status::Failed => Color::Red,
+        Status::Cancelled => Color::Magenta,
+        Status::Completed => Color::Gray,
+    };
+    let (open, close) = if sub_agent {
+        (" (", ")")
+    } else {
+        ("（", "）")
+    };
+    Line::from(vec![
+        heading,
+        Span::styled(
+            format!("{open}{}{close}", status.label()),
+            Style::default().fg(color(use_color, tint)),
+        ),
+    ])
+}
+
+fn tool_details(call: &Call) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut append = |label: &str, text: &str| {
+        for (index, line) in pretty_json_text(text).split('\n').enumerate() {
+            let label = if index == 0 { label } else { " " };
+            lines.push(Line::from(format!("      {label}{line}")));
+        }
+    };
+    if let Some(arguments) = &call.arguments {
+        append("Arguments: ", arguments);
+    }
+    for progress in &call.progress {
+        append("Progress: ", progress);
+    }
+    if let Some(result) = &call.result {
+        append("Result: ", result);
+    }
+    lines
 }
 
 fn toggle_transcript_message(
@@ -1491,6 +2119,50 @@ fn toggle_transcript_message(
         *scroll_from_bottom =
             updated.scroll_limit() - updated.scroll(*scroll_from_bottom).min(heading_start);
     }
+}
+
+fn toggle_agent_transcript(
+    messages: &mut [Message],
+    tools: &mut ToolDisplay,
+    agent: &str,
+    area: Rect,
+    scroll_from_bottom: &mut u16,
+    position: Position,
+) -> Option<TranscriptAnchor> {
+    let layout = TranscriptLayout::agent(messages, tools, agent, false, area);
+    let (target, _) = layout.disclosure_at(*scroll_from_bottom, position)?;
+    let relative_row = position.y - area.y;
+    match target {
+        Disclosure::Message(index) => messages[index].toggle_content(),
+        Disclosure::Tools(entry) => {
+            let list = tools.lists.get_mut(&entry).expect("visible list");
+            list.expanded = !list.expanded;
+        }
+        Disclosure::Call(index) => tools.calls[index].expanded ^= true,
+        Disclosure::SubAgentInput(entry) => {
+            tools
+                .delegations
+                .get_mut(&entry)
+                .expect("visible delegation")
+                .input_expanded ^= true;
+        }
+        Disclosure::SubAgentAnswer(entry) => {
+            tools
+                .delegations
+                .get_mut(&entry)
+                .expect("visible delegation")
+                .answer_expanded ^= true;
+        }
+    }
+    let updated = TranscriptLayout::agent(messages, tools, agent, false, area);
+    let anchor = TranscriptAnchor {
+        target,
+        relative_row,
+    };
+    if let Some(scroll) = updated.anchored_scroll(anchor) {
+        *scroll_from_bottom = scroll;
+    }
+    Some(anchor)
 }
 
 fn wrapped_rows(paragraph: &Paragraph<'_>, width: u16) -> u16 {
@@ -1662,14 +2334,20 @@ fn attachment_remove_index(attachments: &[String], column: u16) -> Option<usize>
     None
 }
 
+fn heading_style((foreground, modifier): (Color, Modifier), use_color: bool) -> Style {
+    Style::default()
+        .fg(color(use_color, foreground))
+        .add_modifier(modifier)
+}
+
 fn message_heading_line(message: &Message, use_color: bool, pulse: usize) -> Line<'static> {
-    let (marker_color, modifier) = match message.kind {
+    let style = match message.kind {
         MessageKind::User => (Color::Cyan, Modifier::BOLD),
         MessageKind::Assistant => (Color::Green, Modifier::BOLD),
         MessageKind::Reasoning => (Color::DarkGray, Modifier::ITALIC),
         MessageKind::ToolCall | MessageKind::Tool => (Color::Yellow, Modifier::BOLD),
         MessageKind::Workflow => (Color::Green, Modifier::BOLD),
-        MessageKind::Notice => (Color::Blue, Modifier::BOLD),
+        MessageKind::Notice => NOTICE_HEADING,
         MessageKind::System => (Color::DarkGray, Modifier::DIM),
         MessageKind::Help => (Color::White, Modifier::empty()),
         MessageKind::LogOutput => (Color::Gray, Modifier::empty()),
@@ -1677,9 +2355,7 @@ fn message_heading_line(message: &Message, use_color: bool, pulse: usize) -> Lin
     };
     let mut spans = vec![Span::styled(
         message_heading(message),
-        Style::default()
-            .fg(color(use_color, marker_color))
-            .add_modifier(modifier),
+        heading_style(style, use_color),
     )];
     if message.stream_id.is_some() {
         spans.extend(output_status_spans(use_color, pulse));
@@ -1895,33 +2571,15 @@ fn apply_output_delta(
                 let OutputSource::Tool { tool_name } = &delta.source else {
                     unreachable!()
                 };
-                let tool_name = tool_name
-                    .as_deref()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or("tool");
                 let event: fae_agent::SessionEventData = serde_json::from_value(value.clone())?;
-                let (kind, label, content) = match event {
-                    SessionEventData::ToolCall { arguments, .. } => {
-                        (MessageKind::ToolCall, "Called", arguments)
+                if let Some(message) =
+                    tool_transcript_message(agent_name, tool_name.as_deref(), event)
+                {
+                    for prior in messages.iter_mut() {
+                        prior.stream_id = None;
                     }
-                    SessionEventData::ToolOutput {
-                        output, completed, ..
-                    } => (
-                        MessageKind::Tool,
-                        if completed { "Completed" } else { "Running" },
-                        output,
-                    ),
-                    _ => continue,
-                };
-                for message in messages.iter_mut() {
-                    message.stream_id = None;
+                    messages.push(message);
                 }
-                messages.push(Message::new(
-                    kind,
-                    agent_title(agent_name, &format!("{label} {tool_name}")),
-                    pretty_json_text(&content),
-                    None,
-                ));
             }
             _ => {
                 for message in messages.iter_mut() {
@@ -1952,6 +2610,35 @@ fn apply_output_delta(
         }
     }
     Ok(())
+}
+
+fn tool_transcript_message(
+    agent: &str,
+    tool: Option<&str>,
+    event: SessionEventData,
+) -> Option<Message> {
+    let tool = tool
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("tool");
+    let (kind, label, content) = match event {
+        SessionEventData::ToolCall { arguments, .. } => {
+            (MessageKind::ToolCall, "Called", arguments)
+        }
+        SessionEventData::ToolOutput {
+            output, completed, ..
+        } => (
+            MessageKind::Tool,
+            if completed { "Completed" } else { "Running" },
+            output,
+        ),
+        _ => return None,
+    };
+    Some(Message::new(
+        kind,
+        agent_title(agent, &format!("{label} {tool}")),
+        pretty_json_text(&content),
+        None,
+    ))
 }
 
 fn append_stream_message(
@@ -2100,6 +2787,510 @@ mod tests {
     }
 
     #[test]
+    fn agent_transcript_disclosures_share_the_rendered_layout() {
+        use fae_agent::protocol::{OutputDelta, OutputSource};
+        const AGENT: &str = "agent";
+        let area = Rect::new(0, 0, 42, 16);
+        let body = "short\n".repeat(6) + "last word ".repeat(22).as_str() + "TAIL";
+        let mut messages = vec![Message::new(MessageKind::Reasoning, "Thinking", body, None)];
+        messages[0].entry = Some(0);
+        let execution = ExecutionId::new("exec").unwrap();
+        let mut tools = ToolDisplay::default();
+        tools.user(&execution, 0);
+        let delta = OutputDelta {
+            execution_id: execution,
+            invocation_id: fae_agent::InvocationId::new("inv").unwrap(),
+            source: OutputSource::Tool {
+                tool_name: Some("read_file".into()),
+            },
+            output_id: "call".into(),
+            content: vec![],
+        };
+        for event in [
+            SessionEventData::ToolCall {
+                call_id: "call".into(),
+                arguments: "secret arguments".into(),
+            },
+            SessionEventData::ToolOutput {
+                call_id: "call".into(),
+                output: "secret result\n".repeat(24),
+                completed: true,
+            },
+        ] {
+            tools.tool(&delta, AGENT, &event);
+        }
+
+        let render = |area: Rect, messages: &[Message], tools: &ToolDisplay, scroll| {
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    TranscriptLayout::agent(messages, tools, AGENT, false, area).draw(frame, scroll)
+                })
+                .unwrap();
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |target,
+                     col,
+                     area: Rect,
+                     messages: &mut [Message],
+                     tools: &mut ToolDisplay,
+                     scroll: &mut u16| {
+            let layout = TranscriptLayout::agent(messages, tools, AGENT, false, area);
+            let row = layout.heading_for(target).unwrap() - layout.scroll(*scroll);
+            toggle_agent_transcript(
+                messages,
+                tools,
+                AGENT,
+                area,
+                scroll,
+                Position::new(col, row),
+            )
+        };
+
+        let mut scroll = 0;
+        let closed = render(area, &messages, &tools, scroll);
+        assert!(closed[0].starts_with("[+] Thinking"));
+        assert!(closed[1].starts_with("[+] Tools 1 ·"), "{closed:?}");
+        let closed = closed.join("\n");
+        assert!(
+            closed.contains("Recent：")
+                && closed.contains("read_file")
+                && closed.contains("COMPLETED"),
+            "{closed}"
+        );
+        assert!(!closed.contains("secret"));
+        assert!(
+            click(
+                Disclosure::Message(0),
+                6,
+                area,
+                &mut messages,
+                &mut tools,
+                &mut scroll,
+            )
+            .is_none()
+        );
+        assert!(
+            !messages[0].shows_content(),
+            "label itself is not the button"
+        );
+        let _ = click(
+            Disclosure::Message(0),
+            0,
+            area,
+            &mut messages,
+            &mut tools,
+            &mut scroll,
+        );
+        let expanded = render(area, &messages, &tools, scroll);
+        assert!(expanded[5].contains("TAIL"));
+        assert!(expanded[6].starts_with("[+] Tools"));
+        assert!(!expanded.join("\n").contains("short"));
+
+        let _ = click(
+            Disclosure::Tools(0),
+            0,
+            area,
+            &mut messages,
+            &mut tools,
+            &mut scroll,
+        );
+        assert!(
+            !render(area, &messages, &tools, scroll)
+                .join("\n")
+                .contains("secret")
+        );
+        let anchor = click(
+            Disclosure::Call(0),
+            2,
+            area,
+            &mut messages,
+            &mut tools,
+            &mut scroll,
+        )
+        .unwrap();
+        assert!(scroll > 0);
+        let layout = TranscriptLayout::agent(&messages, &tools, AGENT, false, area);
+        let tool_row = layout.heading_for(Disclosure::Call(0)).unwrap() - layout.scroll(scroll);
+        let details = render(area, &messages, &tools, scroll);
+        assert!(details[usize::from(tool_row)].starts_with("  [-] read_file"));
+        assert!(details.join("\n").contains("secret arguments"));
+        tools.tool(
+            &delta,
+            AGENT,
+            &SessionEventData::ToolOutput {
+                call_id: "call".into(),
+                output: "updated result\n".repeat(48),
+                completed: true,
+            },
+        );
+        let layout = TranscriptLayout::agent(&messages, &tools, AGENT, false, area);
+        scroll = layout.anchored_scroll(anchor).unwrap();
+        assert_eq!(
+            layout
+                .disclosure_at(scroll, Position::new(2, tool_row))
+                .map(|hit| hit.0),
+            Some(Disclosure::Call(0))
+        );
+        let _ = click(
+            Disclosure::Tools(0),
+            0,
+            area,
+            &mut messages,
+            &mut tools,
+            &mut scroll,
+        );
+        let _ = click(
+            Disclosure::Tools(0),
+            0,
+            area,
+            &mut messages,
+            &mut tools,
+            &mut scroll,
+        );
+        assert!(tools.calls[0].expanded);
+
+        let narrow = Rect::new(0, 0, 12, 16);
+        let narrow_layout = TranscriptLayout::agent(&messages, &tools, AGENT, false, narrow);
+        let narrowing_scroll = narrow_layout.scroll_limit();
+        let lines = render(narrow, &messages, &tools, narrowing_scroll);
+        assert!(lines[5].contains("TAIL"));
+        assert!(lines[6].starts_with("[-] Tools"));
+        assert!(narrow_layout.heading_for(Disclosure::Call(0)).unwrap() > 7);
+
+        // With no preceding model text, the tool summary belongs to the user input.
+        messages[0].kind = MessageKind::User;
+        messages[0].content = "first line\nlast line".into();
+        tools.lists.get_mut(&0).unwrap().expanded = false;
+        let direct_tool = render(area, &messages, &tools, 0);
+        assert_eq!(direct_tool[2].trim(), "last line");
+        assert!(direct_tool[3].trim().is_empty());
+        assert!(direct_tool[4].starts_with("[+] Tools"));
+        let layout = TranscriptLayout::agent(&messages, &tools, AGENT, false, area);
+        assert!(layout.disclosure_at(0, Position::new(0, 3)).is_none());
+        assert_eq!(
+            layout
+                .disclosure_at(0, Position::new(0, 4))
+                .map(|hit| hit.0),
+            Some(Disclosure::Tools(0))
+        );
+
+        tools.calls[0].name = Some("execute_command".into());
+        let area = Rect::new(0, 0, 64, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let layout = TranscriptLayout::agent(&messages, &tools, AGENT, true, area);
+        let drawn = terminal.draw(|frame| layout.draw(frame, 0)).unwrap();
+        let row = 4;
+        let title = "[+] Tools 1 · Recent：execute_command";
+        let status_column = title.width() as u16;
+        assert_eq!(drawn.buffer[(0, row)].fg, Color::Yellow);
+        assert_eq!(drawn.buffer[(status_column - 1, row)].fg, Color::Yellow);
+        assert_eq!(drawn.buffer[(status_column, row)].fg, Color::Gray);
+        assert_eq!(drawn.buffer[(status_column + 2, row)].fg, Color::Gray);
+    }
+
+    #[test]
+    fn sub_agent_input_and_answer_start_collapsed_and_toggle_independently() {
+        verify_sub_agent_entry(true);
+        verify_sub_agent_entry(false);
+    }
+
+    fn verify_sub_agent_entry(has_task: bool) {
+        use fae_agent::protocol::{OutputDelta, OutputSource};
+        use fae_agent::{
+            InvocationId, InvocationKind, InvocationStatus, InvocationView, PlanInstanceId, TaskId,
+        };
+
+        let execution = ExecutionId::new("exec").unwrap();
+        let invocation = |name| InvocationId::new(name).unwrap();
+        let task = TaskId::new("delegate").unwrap();
+        let area = Rect::new(0, 0, 58, 24);
+        let mut messages = vec![Message::new(
+            MessageKind::ToolCall,
+            "Called agent",
+            "",
+            None,
+        )];
+        let mut tools = ToolDisplay::default();
+        let call = OutputDelta {
+            execution_id: execution.clone(),
+            invocation_id: invocation("parent"),
+            output_id: "call".into(),
+            source: OutputSource::Tool {
+                tool_name: Some("agent".into()),
+            },
+            content: vec![],
+        };
+        let index = tools
+            .tool(
+                &call,
+                "parent",
+                &SessionEventData::ToolCall {
+                    call_id: "call".into(),
+                    arguments: r#"{"agent_id":"worker","input":"private input"}"#.into(),
+                },
+            )
+            .unwrap();
+        let task_id = has_task.then(|| task.clone());
+        let message = messages.pop().unwrap();
+        let entry = tools.delegation(&mut messages, &call, index, task_id);
+        messages.push(Message { entry, ..message });
+        let views = [
+            ("parent", None, InvocationKind::Plan, "parent", None),
+            (
+                "tool",
+                Some("parent"),
+                InvocationKind::Runtime,
+                "parent",
+                Some(task),
+            ),
+            ("child", Some("tool"), InvocationKind::Plan, "worker", None),
+            (
+                "model",
+                Some("child"),
+                InvocationKind::Runtime,
+                "worker",
+                None,
+            ),
+        ];
+        for (id, parent, kind, agent, task_id) in views {
+            // An older service can also replay deltas before ancestry is restored.
+            if !has_task && id == "tool" {
+                continue;
+            }
+            tools.invocation(
+                &mut messages,
+                &execution,
+                &InvocationView {
+                    invocation_id: invocation(id),
+                    parent_invocation_id: parent.map(invocation),
+                    kind,
+                    plan_id: PlanInstanceId::new("plan").unwrap(),
+                    task_id,
+                    runtime_id: None,
+                    agent_id: Some(agent.into()),
+                    workflow_id: None,
+                    node_id: None,
+                    model: None,
+                    status: InvocationStatus::Running,
+                },
+            );
+        }
+        tools.model(
+            &mut messages,
+            &OutputDelta {
+                execution_id: execution.clone(),
+                invocation_id: invocation("model"),
+                source: OutputSource::Model,
+                output_id: "answer".into(),
+                content: vec![],
+            },
+            MessageKind::Assistant,
+            "worker: Assistant",
+            "first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line\nlast line",
+        );
+        tools
+            .tool(
+                &OutputDelta {
+                    execution_id: execution.clone(),
+                    invocation_id: invocation("child"),
+                    source: OutputSource::Tool {
+                        tool_name: Some("list_directory".into()),
+                    },
+                    output_id: "list".into(),
+                    content: vec![],
+                },
+                "worker",
+                &SessionEventData::ToolOutput {
+                    call_id: "list".into(),
+                    output: r#"{"isError":false}"#.into(),
+                    completed: true,
+                },
+            )
+            .unwrap();
+        if !has_task {
+            assert_eq!(messages[1].sub_agent, None);
+            assert!(tools.lists.contains_key(&1));
+            tools.invocation(
+                &mut messages,
+                &execution,
+                &InvocationView {
+                    invocation_id: invocation("tool"),
+                    parent_invocation_id: Some(invocation("parent")),
+                    kind: InvocationKind::Runtime,
+                    plan_id: PlanInstanceId::new("plan").unwrap(),
+                    task_id: Some(TaskId::new("delegate").unwrap()),
+                    runtime_id: None,
+                    agent_id: Some("parent".into()),
+                    workflow_id: None,
+                    node_id: None,
+                    model: None,
+                    status: InvocationStatus::Running,
+                },
+            );
+        }
+        assert_eq!(messages[1].sub_agent, Some(0));
+        assert_eq!(tools.lists.len(), 1);
+        assert_eq!(tools.lists[&0].calls, [1]);
+        messages.push(Message::new(
+            MessageKind::System,
+            "While the worker runs",
+            "",
+            None,
+        ));
+        let render = |messages: &[Message], tools: &ToolDisplay, scroll| {
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    TranscriptLayout::agent(messages, tools, "parent", false, area)
+                        .draw(frame, scroll)
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let streaming = render(&messages, &tools, 0);
+        assert!(streaming.contains("[+] worker: Assistant (OUTPUTTING)"));
+        assert!(!streaming.contains("first line"));
+        stop_model_output(&mut messages);
+        assert!(!render(&messages, &tools, 0).contains("OUTPUTTING"));
+
+        let result = SessionEventData::ToolOutput {
+            call_id: "call".into(),
+            output: "fallback answer".into(),
+            completed: true,
+        };
+        let index = tools.tool(&call, "parent", &result).unwrap();
+        let entry = tools.delegation(&mut messages, &call, index, None);
+        let mut message = tool_transcript_message("parent", Some("agent"), result).unwrap();
+        message.entry = entry;
+        messages.push(message);
+        let mut scroll = 0;
+        let click =
+            |messages: &mut [Message], tools: &mut ToolDisplay, scroll: &mut u16, position| {
+                toggle_agent_transcript(messages, tools, "parent", area, scroll, position).unwrap();
+            };
+        let initial = render(&messages, &tools, scroll);
+        assert!(initial.contains("[+] Sub Agent · worker (COMPLETED)"));
+        assert!(initial.contains("[+] Tools 1 · Recent"));
+        assert!(initial.contains("worker · list_directory (SUCCESS)"));
+        assert!(
+            initial.find("While the worker runs").unwrap()
+                < initial.find("[+] worker: Assistant").unwrap()
+        );
+        assert_eq!(initial.matches("worker: Assistant").count(), 1);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let layout = TranscriptLayout::agent(&messages, &tools, "parent", true, area);
+        let answer_row = layout.heading_for(Disclosure::SubAgentAnswer(0)).unwrap();
+        let drawn = terminal.draw(|frame| layout.draw(frame, 0)).unwrap();
+        let delegate_title_width = "[+] Sub Agent · worker".width() as u16;
+        assert_eq!(drawn.buffer[(0, 0)].fg, Color::Yellow);
+        assert_eq!(
+            drawn.buffer[(delegate_title_width - 1, 0)].fg,
+            Color::Yellow
+        );
+        assert_eq!(drawn.buffer[(delegate_title_width + 2, 0)].fg, Color::Gray);
+        assert_eq!(drawn.buffer[(0, answer_row)].fg, Color::Yellow);
+        for hidden in [
+            "private input",
+            "first line",
+            "last line",
+            "fallback answer",
+        ] {
+            assert!(!initial.contains(hidden));
+        }
+        click(&mut messages, &mut tools, &mut scroll, Position::new(0, 0));
+        let input = render(&messages, &tools, scroll);
+        assert!(input.contains("[-] Sub Agent · worker"));
+        assert!(input.contains("Input: private input"));
+        assert!(input.contains("[+] worker: Assistant") && !input.contains("last line"));
+        let layout = TranscriptLayout::agent(&messages, &tools, "parent", false, area);
+        let heading = layout.heading_for(Disclosure::SubAgentAnswer(0)).unwrap();
+        let position = Position::new(0, heading);
+        click(&mut messages, &mut tools, &mut scroll, position);
+        let full = render(&messages, &tools, scroll);
+        assert!(full.contains("[-] worker: Assistant"));
+        assert!(full.contains("first line") && full.contains("last line"));
+        assert!(full.contains("Input: private input") && !full.contains("fallback answer"));
+        click(&mut messages, &mut tools, &mut scroll, position);
+        assert_eq!(render(&messages, &tools, scroll), input);
+        click(&mut messages, &mut tools, &mut scroll, Position::new(0, 0));
+        assert_eq!(render(&messages, &tools, scroll), initial);
+        click(&mut messages, &mut tools, &mut scroll, Position::new(2, 1));
+        let calls = render(&messages, &tools, scroll);
+        assert!(calls.contains("[+] worker · list_directory (SUCCESS)"));
+        assert!(!calls.contains("private input") && !calls.contains("last line"));
+    }
+
+    #[test]
+    fn agent_user_background_uses_the_round_color_across_wraps_and_steering() {
+        let area = Rect::new(0, 0, 20, 18);
+        let mut messages = vec![
+            Message::new(
+                MessageKind::User,
+                "You",
+                "第一轮输入有折行继续在下一行\nmore",
+                None,
+            ),
+            Message::new(MessageKind::User, "Steer", "add context", None),
+            Message::new(MessageKind::User, "You", "next round", None),
+            Message::new(MessageKind::Assistant, "agent: Assistant", "done", None),
+            Message::new(MessageKind::Notice, "Session cleaned", "", None),
+        ];
+        messages[1].steer = true;
+        let tools = ToolDisplay::default();
+        let mut tty = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let layout = TranscriptLayout::agent(&messages, &tools, "agent", true, area);
+        let rows: Vec<_> = layout
+            .entries
+            .iter()
+            .map(|entry| entry.heading.start..entry.end)
+            .collect();
+        let drawn = tty.draw(|frame| layout.draw(frame, 0)).unwrap();
+        let buf = drawn.buffer;
+        let first = buf[(0, 0)].bg;
+        let notice = &buf[(0, rows[4].start)];
+        assert_eq!(notice.fg, Color::Blue);
+        assert!(notice.modifier.contains(Modifier::BOLD));
+        for range in &rows[..3] {
+            let heading: String = (0..14).map(|x| buf[(x, range.start)].symbol()).collect();
+            assert_eq!(heading, "> You -> agent");
+            assert_eq!(buf[(0, range.start)].fg, notice.fg);
+            assert_eq!(buf[(0, range.start)].modifier, notice.modifier);
+            assert_eq!(buf[(0, range.start + 1)].symbol(), " ");
+        }
+        assert_eq!(buf[(1, 1)].symbol(), "第");
+        assert_eq!(buf[(1, 1)].fg, Color::White);
+        assert_ne!(first, Color::Reset);
+        assert!(
+            rows[0].len() > 3,
+            "input includes a wrapped line and an explicit newline"
+        );
+        for row in rows[0].clone().chain(rows[1].clone()) {
+            for column in 0..area.width {
+                assert_eq!(buf[(column, row)].bg, first, "background in row {row}");
+            }
+        }
+        assert_ne!(buf[(area.width - 1, rows[2].start)].bg, first);
+        assert_ne!(buf[(area.width - 1, rows[2].start)].bg, Color::Reset);
+        let assistant = rows[3].start;
+        let heading: String = (0..11).map(|x| buf[(x, assistant)].symbol()).collect();
+        assert_eq!(heading, "* Assistant");
+        assert_eq!(buf[(0, assistant)].fg, Color::Green);
+    }
+
+    #[test]
     fn composer_edits_unicode_at_character_boundaries() {
         let mut composer = Composer::default();
         composer.insert("a你");
@@ -2145,9 +3336,11 @@ mod tests {
                         state: RunState::Idle,
                         spinner: 0,
                         messages: &[],
+                        tools: None,
                         composer,
                         attachments: &[],
                         scroll_from_bottom: 0,
+                        transcript_anchor: None,
                         copy_mode: false,
                     },
                     &layout,
@@ -2892,9 +4085,11 @@ mod tests {
                         state: RunState::Idle,
                         spinner: 0,
                         messages: &messages,
+                        tools: None,
                         composer: &composer,
                         attachments: &["/workspace/report.png".to_string()],
                         scroll_from_bottom: 0,
+                        transcript_anchor: None,
                         copy_mode: false,
                     },
                 )
@@ -2939,9 +4134,11 @@ mod tests {
                         state: RunState::Idle,
                         spinner: 0,
                         messages: &messages,
+                        tools: None,
                         composer: &composer,
                         attachments: &[],
                         scroll_from_bottom: 0,
+                        transcript_anchor: None,
                         copy_mode: false,
                     },
                 )

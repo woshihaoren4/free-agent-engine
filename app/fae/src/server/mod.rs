@@ -95,10 +95,10 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                 let lark_token = lark_token.clone();
                 let shutdown = shutdown.clone();
                 connections.spawn(async move {
-                    let Ok((ws, route, principal)) = connection::upgrade(stream, token, lark_token).await else { return };
+                    let Ok((ws, route, principal, thinking)) = connection::upgrade(stream, token, lark_token).await else { return };
                     if route == "/api/0.1.0/lark/session" && !peer.ip().is_loopback() { return; }
                     let open_tui_default = route == crate::protocol::TUI_SESSION_ROUTE;
-                    let (out, mut input, transport) = connection::transport(ws);
+                    let (out, mut input, transport) = connection::transport(ws, thinking);
                     let _guard = connection::ConnectionGuard(out.clone());
                     let mut attached = std::collections::HashMap::new();
                     while let Some(text) = input.recv().await {

@@ -55,6 +55,9 @@ pub(super) struct Message {
     pub(super) stream_id: Option<String>,
     pub(super) visibility: ContentVisibility,
     pub(super) render_markdown: bool,
+    pub(super) entry: Option<usize>,
+    pub(super) sub_agent: Option<usize>,
+    pub(super) steer: bool,
 }
 #[derive(Debug)]
 pub(super) struct BufferedMessage {
@@ -84,6 +87,9 @@ impl Message {
             content,
             stream_id,
             render_markdown: false,
+            entry: None,
+            sub_agent: None,
+            steer: false,
         }
     }
     pub(super) fn is_collapsible(&self) -> bool {

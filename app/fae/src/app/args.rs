@@ -62,7 +62,7 @@ pub enum PluginCommand {
         #[arg(default_value = "*")]
         id: String,
     },
-    /// Remove plugin files and mark the plugin uninstalled
+    /// Mark the plugin as uninstalled and keep its source files
     Uninstall { id: String },
 }
 

@@ -190,6 +190,7 @@ pub struct Client {
     pending: VecDeque<Message>,
     replay_gap: bool,
     replay_through: u64,
+    thinking: bool,
 }
 impl Client {
     pub async fn open(
@@ -206,6 +207,7 @@ impl Client {
             session_id,
             resume,
             false,
+            false,
         )
         .await
     }
@@ -217,7 +219,15 @@ impl Client {
         session_id: Option<String>,
         tui_default: bool,
     ) -> anyhow::Result<Self> {
-        Self::open_session(connection.clone(), create, session_id, None, tui_default).await
+        Self::open_session(
+            connection.clone(),
+            create,
+            session_id,
+            None,
+            tui_default,
+            true,
+        )
+        .await
     }
 
     async fn open_session(
@@ -226,6 +236,7 @@ impl Client {
         session_id: Option<String>,
         resume: Option<SubscribeRequest>,
         tui_default: bool,
+        thinking: bool,
     ) -> anyhow::Result<Self> {
         let principal = connection.principal.as_ref();
         let route = if tui_default {
@@ -233,7 +244,11 @@ impl Client {
         } else {
             connection.session_route()
         };
-        let mut socket = Transport::new(connection.connect(route).await?);
+        let mut socket = Transport::new(
+            connection
+                .connect(&subscription_route(route, thinking))
+                .await?,
+        );
         let candidate = session_id.or_else(|| principal.map(crate::lark::identity::session_id));
         let request = match &candidate {
             Some(id) => Message::request(
@@ -293,6 +308,7 @@ impl Client {
             pending: VecDeque::new(),
             replay_gap: false,
             replay_through: 0,
+            thinking,
         };
         if selected_session && client.active().is_none() {
             if let Some(workspace) = &create.workspace {
@@ -498,7 +514,10 @@ impl Client {
         self.connection.refresh()?;
         self.socket = Transport::new(
             self.connection
-                .connect(self.connection.session_route())
+                .connect(&subscription_route(
+                    self.connection.session_route(),
+                    self.thinking,
+                ))
                 .await?,
         );
         self.pending.clear();
@@ -538,6 +557,14 @@ impl Client {
         Ok(())
     }
 }
+fn subscription_route(route: &str, thinking: bool) -> std::borrow::Cow<'_, str> {
+    if thinking {
+        format!("{route}?{}", crate::protocol::THINKING_QUERY).into()
+    } else {
+        route.into()
+    }
+}
+
 pub fn text_content(text: impl Into<String>) -> Content {
     vec![ContentBlock::Text { text: text.into() }]
 }
@@ -545,6 +572,148 @@ pub fn text_content(text: impl Into<String>) -> Content {
 mod tests {
     use super::*;
     use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    #[tokio::test]
+    async fn agent_tui_can_subscribe_to_a_service_that_ignores_the_thinking_query()
+    -> anyhow::Result<()> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message as WsMessage,
+            handshake::server::{Request, Response},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let connection = Connection::remote(
+            &format!("ws://{}", listener.local_addr()?),
+            TokenSource::Fixed(crate::token::Token::parse("test-key".into(), "test token")?),
+        )?;
+        let sid = SessionId::new("session")?;
+        let target = fae_agent::PlanTarget::Agent {
+            agent_id: "agent".into(),
+        };
+        let now = fae_agent::Timestamp::now();
+        let summary = SessionSummary {
+            user_info: fae_agent::UserInfo {
+                user_id: fae_agent::UserId::new("user")?,
+                name: None,
+            },
+            session_config: fae_agent::SessionConfig {
+                session_id: sid.clone(),
+                name: "session".into(),
+                lifecycle: fae_agent::SessionLifecycle::Open,
+                created_at: now.clone(),
+                updated_at: now,
+                target: target.clone(),
+                workspace: fae_agent::WorkspaceBinding {
+                    root: "/workspace".into(),
+                    project_files: vec![],
+                },
+                options: Default::default(),
+                channels: vec![],
+                plan_file_dir: None,
+            },
+            context: ContextSummary {
+                latest_execution: None,
+                memory: MemorySummary {
+                    history_loaded: false,
+                    history_offset: 0,
+                    history_count: 0,
+                    user_memories_loaded: false,
+                    user_memory_count: 0,
+                    project_files_loaded: false,
+                },
+            },
+            active_execution: Some(ExecutionId::new("exec")?),
+        };
+        let peer = async {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                socket,
+                |request: &Request, response: Response| {
+                    // Old services route by path and never inspect the query.
+                    assert_eq!(request.uri().path(), SESSION_ROUTE);
+                    assert_eq!(request.uri().query(), Some("thinking=1"));
+                    Ok(response)
+                },
+            )
+            .await?;
+            for response in [
+                ResponsePayload::SessionGet(summary.clone()),
+                ResponsePayload::SessionSubscribe(SubscribeResult {
+                    subscription_id: "sub".into(),
+                    stream_id: "legacy".into(),
+                    snapshot_seq: 0,
+                    snapshot: summary,
+                    replay: ReplayCapabilities {
+                        max_events: 4096,
+                        max_bytes: 16 * 1024 * 1024,
+                        persistent: false,
+                    },
+                }),
+            ] {
+                let ws = socket.next().await.unwrap()?;
+                let request =
+                    serde_json::from_str::<RequestMessage>(ws.to_text()?)?.into_message()?;
+                if matches!(response, ResponsePayload::SessionSubscribe(_)) {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(ws.to_text()?)?["payload"],
+                        serde_json::json!({})
+                    );
+                }
+                let frame =
+                    ResponseMessage::success(&request, Some(sid.clone()), "OK", Some(response))?;
+                socket
+                    .send(WsMessage::Text(serde_json::to_string(&frame)?.into()))
+                    .await?;
+            }
+            let event = Message::event(
+                sid.clone(),
+                "legacy".into(),
+                1,
+                None,
+                EventPayload::OutputDelta(OutputDelta {
+                    execution_id: ExecutionId::new("exec")?,
+                    invocation_id: fae_agent::InvocationId::new("inv")?,
+                    output_id: "response".into(),
+                    source: OutputSource::Model,
+                    content: text_content("legacy answer"),
+                }),
+            )?;
+            socket
+                .send(WsMessage::Text(serde_json::to_string(&event)?.into()))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let tui = async {
+            let mut client = Client::open_tui(
+                &connection,
+                SessionCreateRequest {
+                    session_id: None,
+                    name: String::new(),
+                    target,
+                    workspace: None,
+                    options: Default::default(),
+                    channels: vec![],
+                },
+                Some(sid.to_string()),
+                false,
+            )
+            .await?;
+            assert_eq!(client.stream, "legacy");
+            let event = client.next_connected().await?;
+            let MessagePayload::Event(EventPayload::OutputDelta(delta)) = event.payload else {
+                anyhow::bail!("expected legacy model output");
+            };
+            assert_eq!(delta.reasoning(), None);
+            assert_eq!(delta.content, text_content("legacy answer"));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(peer, tui)
+        })
+        .await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wss_sends_tls_client_hello_before_websocket_upgrade() -> anyhow::Result<()> {
