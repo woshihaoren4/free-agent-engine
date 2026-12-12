@@ -76,6 +76,7 @@ pub struct Actor {
     stop: bool,
     stop_reply: Option<oneshot::Sender<anyhow::Result<()>>>,
     replay: Replay,
+    thinking_replay: Option<Replay>,
     timer_occurrence: Option<fae_agent::TimerOccurrence>,
     round_reserved: bool,
     done: tokio::sync::watch::Sender<Option<String>>,
@@ -120,6 +121,7 @@ impl Actor {
             plan_file_dir: None,
         };
         let name_pending = config.name.is_empty();
+        let thinking_replay = matches!(target, DefinitionTarget::Agent { .. }).then(Replay::new);
         Self {
             registry,
             commands: tx.downgrade(),
@@ -141,6 +143,7 @@ impl Actor {
             stop: false,
             stop_reply: None,
             replay: Replay::new(),
+            thinking_replay,
             timer_occurrence: None,
             round_reserved: false,
             done,
@@ -335,26 +338,48 @@ impl Actor {
         }
     }
     fn event(&mut self, payload: EventPayload, request_id: Option<RequestId>) {
+        // Thinking does not consume legacy sequence numbers or replay capacity.
+        let reasoning =
+            matches!(&payload, EventPayload::OutputDelta(delta) if delta.reasoning().is_some());
+        if self.thinking_replay.is_some() {
+            self.publish(&payload, request_id.clone(), true);
+        }
+        if !reasoning {
+            self.publish(&payload, request_id, false);
+        }
+    }
+
+    fn stream_id(&self, thinking: bool) -> String {
+        if thinking {
+            format!("{}-thinking", self.stream)
+        } else {
+            self.stream.clone()
+        }
+    }
+
+    fn publish(&mut self, payload: &EventPayload, request_id: Option<RequestId>, thinking: bool) {
         let streaming = matches!(
             payload,
             EventPayload::OutputDelta(_) | EventPayload::InvocationChanged(_)
         );
-        let seq = self.replay.next_seq();
+        let session_id = self.handle().key().session_id;
+        let stream_id = self.stream_id(thinking);
+        let replay = if thinking {
+            self.thinking_replay.as_mut().expect("Agent stream")
+        } else {
+            &mut self.replay
+        };
+        let seq = replay.next_seq();
         if streaming && self.subscribers.is_empty() {
-            self.replay.discard();
+            replay.discard();
             return;
         }
-        let event = Message::event(
-            self.handle().key().session_id,
-            self.stream.clone(),
-            seq,
-            request_id,
-            payload,
-        )
-        .unwrap();
+        let event =
+            Message::event(session_id, stream_id, seq, request_id, payload.clone()).unwrap();
         let failed: Vec<_> = self
             .subscribers
             .iter()
+            .filter(|(_, out)| (out.thinking && self.thinking_replay.is_some()) == thinking)
             .filter(|(_, out)| !out.send(ServerFrame::Event(event.clone())))
             .map(|(id, _)| id.clone())
             .collect();
@@ -365,10 +390,15 @@ impl Actor {
                 }
             }
         }
-        if streaming && self.subscribers.is_empty() {
-            self.replay.discard();
+        let replay = if thinking {
+            self.thinking_replay.as_mut().expect("Agent stream")
         } else {
-            self.replay.push(event);
+            &mut self.replay
+        };
+        if streaming && self.subscribers.is_empty() {
+            replay.discard();
+        } else {
+            replay.push(event);
         }
     }
     async fn cancel(&mut self, reason: &str) -> Result<(), ProtocolError> {
@@ -673,16 +703,21 @@ impl Actor {
             RequestPayload::SessionCreate(_) => Ok(ResponsePayload::SessionCreate(self.summary())),
             RequestPayload::SessionGet(_) => Ok(ResponsePayload::SessionGet(self.summary())),
             RequestPayload::SessionSubscribe(cursor) => {
-                if cursor.stream_id.as_ref().is_some_and(|s| s != &self.stream) {
+                let thinking = out.thinking && self.thinking_replay.is_some();
+                let stream_id = self.stream_id(thinking);
+                if cursor.stream_id.as_ref().is_some_and(|s| s != &stream_id) {
                     return Err(ProtocolError::new(
                         "resume_expired",
                         "Stream no longer exists; execution was not rerun",
                     ));
                 }
-                let replay = cursor
-                    .after_seq
-                    .map(|seq| self.replay.after(seq))
-                    .transpose()?;
+                let feed = if thinking {
+                    self.thinking_replay.as_ref().expect("Agent stream")
+                } else {
+                    &self.replay
+                };
+                let snapshot_seq = feed.seq;
+                let replay = cursor.after_seq.map(|seq| feed.after(seq)).transpose()?;
                 let subscription_id = self
                     .subscribers
                     .iter()
@@ -698,8 +733,8 @@ impl Actor {
                 // Response is queued before replay and live events.
                 let data = ResponsePayload::SessionSubscribe(SubscribeResult {
                     subscription_id,
-                    stream_id: self.stream.clone(),
-                    snapshot_seq: self.replay.seq,
+                    stream_id,
+                    snapshot_seq,
                     snapshot: self.summary(),
                     replay: ReplayCapabilities {
                         max_events: 4096,
@@ -1403,6 +1438,7 @@ impl Actor {
                 }
             }
             self.replay = Replay::new();
+            self.thinking_replay = None;
             self.subscribers.clear();
             self.handle = None;
             self.coordinator = None;

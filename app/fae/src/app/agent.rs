@@ -79,8 +79,8 @@ async fn start(
     client: &mut Client,
     input: Content,
     options: ExecutionOptions,
-) -> anyhow::Result<()> {
-    client
+) -> anyhow::Result<ExecutionId> {
+    let ResponsePayload::SessionExecutionStart(accepted) = client
         .request(RequestPayload::SessionExecutionStart(
             ExecutionStartRequest {
                 input,
@@ -89,8 +89,11 @@ async fn start(
                 options: Some(options),
             },
         ))
-        .await?;
-    Ok(())
+        .await?
+    else {
+        anyhow::bail!("Expected execution acceptance");
+    };
+    Ok(accepted.execution_id)
 }
 
 fn history_path(home: &Path, client: &Client) -> anyhow::Result<PathBuf> {
@@ -298,7 +301,7 @@ pub(super) async fn run_tui(
             value if value.starts_with('/') && session_command::mode_request(value).is_none() => ui.push_error("Unknown command. Use /help."),
             _ => {
                 let result = async { let (input, options) = prompt(text.clone(), images, remote)?; start(&mut client, input, options).await }.await;
-                match result { Ok(()) => ui.push_user(text), Err(error) => ui.push_error(format!("{error:#}")) }
+                match result { Ok(execution) => ui.push_user(&execution, text), Err(error) => ui.push_error(format!("{error:#}")) }
             }
         }
     }
@@ -328,10 +331,14 @@ pub(super) async fn run_round(
     let Some(execution) = client.active() else {
         return Ok(true);
     };
+    let execution_id = ExecutionId::new(execution.clone())?;
+    if can_steer && !ui.has_execution_input(&execution_id) {
+        restore_invocations(ui, client, &execution_id).await;
+    }
     let mut stopping = false;
     loop {
         if remote && client.active().as_deref() != Some(execution.as_str()) && !client.replaying() {
-            recover_finished(ui, client, &execution).await?;
+            recover_finished(ui, client, &execution_id).await?;
             return Ok(true);
         }
         tokio::select! {
@@ -350,9 +357,9 @@ pub(super) async fn run_round(
                     }
                 }
                 UiAction::Steer(text) => {
-                    if let Some(active) = client.active() {
-                        match client.request(RequestPayload::SessionExecutionSteer(ExecutionSteerRequest { execution_id: ExecutionId::new(active)?, input: text_content(text.clone()) })).await {
-                            Ok(_) => ui.push_steer(text), Err(error) => ui.push_error(format!("{error:#}")),
+                    if client.active().as_deref() == Some(execution.as_str()) {
+                        match client.request(RequestPayload::SessionExecutionSteer(ExecutionSteerRequest { execution_id: execution_id.clone(), input: text_content(text.clone()) })).await {
+                            Ok(_) => ui.push_steer(&execution_id, text), Err(error) => ui.push_error(format!("{error:#}")),
                         }
                     }
                 }
@@ -365,10 +372,16 @@ pub(super) async fn run_round(
                             Ok(()) if remote => {
                                 if client.take_replay_gap() {
                                     ui.push_notice("Some output was missed while disconnected");
+                                    restore_invocations(ui, client, &execution_id).await;
                                 }
                                 continue;
                             }
-                            Ok(()) if client.active().as_deref() == Some(execution.as_str()) => continue,
+                            Ok(()) if client.active().as_deref() == Some(execution.as_str()) => {
+                                if can_steer {
+                                    restore_invocations(ui, client, &execution_id).await;
+                                }
+                                continue;
+                            }
                             Ok(()) => {}
                             Err(error) if session_expired(&error) && !remote => {
                                     ui.finish_execution();
@@ -417,11 +430,11 @@ fn session_expired(error: &anyhow::Error) -> bool {
 async fn recover_finished(
     ui: &mut TerminalUi,
     client: &mut Client,
-    execution: &str,
+    execution_id: &ExecutionId,
 ) -> anyhow::Result<()> {
     let ResponsePayload::SessionExecutionGet(result) = client
         .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
-            execution_id: Some(ExecutionId::new(execution)?),
+            execution_id: Some(execution_id.clone()),
             input_request_id: None,
         }))
         .await?
@@ -430,13 +443,33 @@ async fn recover_finished(
     };
     if let Some(outcome) = result.execution.and_then(|execution| execution.outcome) {
         match outcome_result(outcome) {
-            Ok(serde_json::Value::String(text)) => ui.recover_agent_result(text),
-            Ok(value) => ui.recover_agent_result(value.to_string()),
+            Ok(serde_json::Value::String(text)) => ui.recover_agent_result(execution_id, text),
+            Ok(value) => ui.recover_agent_result(execution_id, value.to_string()),
             Err(error) => ui.push_error(format!("{error:#}")),
         }
     }
     ui.finish_execution();
     Ok(())
+}
+
+async fn restore_invocations(ui: &mut TerminalUi, client: &mut Client, execution_id: &ExecutionId) {
+    if let Ok(Ok(ResponsePayload::SessionExecutionGet(result))) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(execution_id.clone()),
+            input_request_id: None,
+        })),
+    )
+    .await
+        && let Some(execution) = result.execution
+    {
+        for invocation in execution.invocations {
+            ui.apply_invocation_changed(&InvocationChanged {
+                execution_id: execution_id.clone(),
+                invocation,
+            });
+        }
+    }
 }
 #[cfg(test)]
 mod tests {

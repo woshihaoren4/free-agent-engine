@@ -299,6 +299,75 @@ async fn lose_first_cloud_start_reply(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_agent_tool_carries_the_task_id_owning_child_output() {
+    use fae_agent::protocol::OutputSource;
+    use std::collections::HashMap;
+    let (base, _requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    service.init("worker").await;
+    let path = service.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["sub_agents"] = json!([{"type":"local","id":"worker"}]);
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let mut client = agent(&service).await;
+    start_agent(&mut client, "local:delegate:child input").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut invocations = HashMap::new();
+        let mut task = None;
+        let mut found_child_output = false;
+        loop {
+            match client.next().await.unwrap().payload {
+                MessagePayload::Event(EventPayload::InvocationChanged(event)) => {
+                    invocations.insert(event.invocation.invocation_id.clone(), event.invocation);
+                }
+                MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
+                    if let OutputSource::Tool {
+                        tool_name: Some(name),
+                    } = &delta.source
+                        && name == "agent"
+                        && let [ContentBlock::Json { value }] = delta.content.as_slice()
+                        && let fae_agent::SessionEventData::ToolCall { .. } =
+                            serde_json::from_value(value.clone()).unwrap()
+                    {
+                        task = Some(value["data"]["task_id"].as_str().unwrap().to_owned());
+                    }
+                    if delta.source == OutputSource::Model {
+                        let mut parent = Some(&delta.invocation_id);
+                        while let Some(view) = parent.and_then(|id| invocations.get(id)) {
+                            if let Some(task) = &task
+                                && view.task_id.as_ref().is_some_and(|id| id.as_str() == task)
+                            {
+                                found_child_output = true;
+                                break;
+                            }
+                            parent = view.parent_invocation_id.as_ref();
+                        }
+                    }
+                }
+                MessagePayload::Event(EventPayload::ExecutionFinished(event)) => {
+                    assert_eq!(
+                        client::outcome_result(event.outcome).unwrap(),
+                        "mock answer"
+                    );
+                    assert!(
+                        found_child_output,
+                        "the tool task is an ancestor of the child model"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_sub_agent_preserves_session_workspace_result_and_cancellation() {
     let (parent_base, _parent_requests, parent_model) = model().await;
     let (remote_base, mut remote_requests, remote_model) = model().await;
@@ -864,6 +933,133 @@ async fn workflow_create_subscribe_and_get_never_launch_execution() {
             .is_err()
     );
     service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_thinking_subscription_replays_without_changing_legacy_cursors() {
+    use fae_agent::protocol::{OutputSource, SubscribeResult};
+    use fae_engine::session::transport::Transport;
+
+    async fn open(
+        service: &Service,
+        sid: &SessionId,
+        thinking: bool,
+        cursor: SubscribeRequest,
+    ) -> (Transport, SubscribeResult) {
+        let route = if thinking {
+            "/api/0.1.0/session?thinking=1"
+        } else {
+            "/api/0.1.0/session"
+        };
+        let mut socket = Transport::new(
+            client::connect(&service.home, &service.config, route)
+                .await
+                .unwrap(),
+        );
+        let request = ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            Some(sid.clone()),
+            RequestPayload::SessionSubscribe(cursor),
+        )
+        .unwrap();
+        socket.send(&request).await.unwrap();
+        let ServerFrame::Response(response) = socket.receive().await.unwrap() else {
+            panic!("expected subscription before stream events");
+        };
+        let Some(ResponsePayload::SessionSubscribe(subscribed)) =
+            response.decode_for(&request).unwrap()
+        else {
+            panic!("expected subscription response");
+        };
+        (socket, subscribed)
+    }
+
+    async fn round_events(socket: &mut Transport, start_seq: u64) -> Vec<ProtocolMessage> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            loop {
+                let ServerFrame::Event(event) = socket.receive().await.unwrap() else {
+                    panic!("expected a stream event");
+                };
+                assert_eq!(event.seq, Some(start_seq + events.len() as u64 + 1));
+                let finished = matches!(
+                    &event.payload,
+                    MessagePayload::Event(EventPayload::ExecutionFinished(_))
+                );
+                events.push(event);
+                if finished {
+                    return events;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let (base, _requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let mut starter = agent(&service).await;
+    let sid = SessionId::new(starter.sid()).unwrap();
+    let (mut legacy, plain_start) = open(&service, &sid, false, SubscribeRequest::default()).await;
+    let (mut tui, tui_start) = open(&service, &sid, true, SubscribeRequest::default()).await;
+    assert_ne!(plain_start.stream_id, tui_start.stream_id);
+    start_agent(&mut starter, "with reasoning").await;
+    let (plain_events, tui_events) = tokio::join!(
+        round_events(&mut legacy, plain_start.snapshot_seq),
+        round_events(&mut tui, tui_start.snapshot_seq),
+    );
+    let model_outputs = |events: &[ProtocolMessage]| {
+        events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                MessagePayload::Event(EventPayload::OutputDelta(delta))
+                    if delta.source == OutputSource::Model =>
+                {
+                    Some(delta.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let plain_output = model_outputs(&plain_events);
+    let tui_output = model_outputs(&tui_events);
+    assert_eq!(tui_events.len(), plain_events.len() + 1);
+    assert_eq!(tui_output.len(), 2);
+    assert_eq!(tui_output[0].reasoning(), Some("mock thought"));
+    assert_eq!(tui_output[0].output_id, tui_output[1].output_id);
+    assert_eq!(tui_output[0].invocation_id, tui_output[1].invocation_id);
+    assert_eq!(plain_output, [tui_output[1].clone()]);
+    assert_eq!(plain_output[0].content, client::text_content("mock answer"));
+    drop(tui);
+    drop(legacy);
+    for (thinking, start, events) in [
+        (false, plain_start, plain_events),
+        (true, tui_start, tui_events),
+    ] {
+        let (mut resumed, resumed_info) = open(
+            &service,
+            &sid,
+            thinking,
+            SubscribeRequest {
+                stream_id: Some(start.stream_id),
+                after_seq: Some(start.snapshot_seq),
+            },
+        )
+        .await;
+        assert_eq!(Some(resumed_info.snapshot_seq), events.last().unwrap().seq);
+        let live = serde_json::to_value(&events).unwrap();
+        let replayed = round_events(&mut resumed, start.snapshot_seq).await;
+        assert_eq!(serde_json::to_value(replayed).unwrap(), live);
+    }
+
+    let (mut tui, start) = open(&service, &sid, true, SubscribeRequest::default()).await;
+    start_agent(&mut starter, "without reasoning").await;
+    let outputs = model_outputs(&round_events(&mut tui, start.snapshot_seq).await);
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].reasoning(), None);
+    service.stop().await;
+    model_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

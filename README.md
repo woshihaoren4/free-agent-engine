@@ -18,7 +18,7 @@ Windows x64（PowerShell，默认安装到 `%LOCALAPPDATA%\fae\bin` 并添加到
 Invoke-RestMethod https://woshihaoren4.github.io/free-agent-engine/bin/install.ps1 | Invoke-Expression
 ```
 
-先设置模型凭据，再初始化并启动。使用 OpenAI 兼容服务时，按需设置 `OPENAI_BASE_URL`，并用 `fae init --model <模型名>` 选择该服务提供的模型。
+先设置模型凭据，再初始化并启动。使用 OpenAI 兼容服务时，按需设置 `OPENAI_BASE_URL`，并用 `fae init --model <模型名>` 选择该服务提供的模型。FAE 内置的 OpenAI 后端要求服务支持 Responses API；仅兼容 Chat Completions API 的服务无法直接接入。
 
 ```bash
 export OPENAI_API_KEY="你的 API Key"

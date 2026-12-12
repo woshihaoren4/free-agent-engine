@@ -252,7 +252,7 @@ async fn model_with_gate(
                         }
                         if text.contains("slow") { tokio::time::sleep(Duration::from_secs(30)).await; }
                         let tool_result = messages.last().is_some_and(|m| m["role"] == "tool");
-                        let (delta, reason) = if let Some(input) = text.strip_prefix("cloud:delegate:") {
+                        let (delta, reason) = if let Some(input) = text.strip_prefix("cloud:delegate:").or_else(|| text.strip_prefix("local:delegate:")) {
                             if tool_result {
                                 (json!({"role":"assistant","content":messages.last().unwrap()["content"]}), "stop")
                             } else {
@@ -288,6 +288,8 @@ async fn model_with_gate(
                             (json!({"role":"assistant","content":json!({"prompt":prompt,"query":text}).to_string()}), "stop")
                         } else if text == "delegate" {
                             (json!({"role":"assistant","tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"agent","arguments":"{\"agent_id\":\"worker\",\"input\":\"slow child\"}"}}]}), "tool_calls")
+                        } else if text == "with reasoning" {
+                            (json!({"role":"assistant","content":"mock answer","reasoning":"mock thought"}), "stop")
                         } else { (json!({"role":"assistant","content":"mock answer"}), "stop") };
                         let _ = reason;
                         let (start, end) = responses_events(&delta);
@@ -425,14 +427,25 @@ fn responses_events(delta: &Value) -> (String, String) {
             "content":[{"type":"output_text", "text":text, "annotations":[]}]}]),
         )
     };
+    let mut start = String::new();
+    if let Some(text) = delta["reasoning"].as_str() {
+        let reasoning = json!({
+            "type": "response.reasoning_summary_text.delta", "sequence_number": 0,
+            "item_id": "reasoning", "output_index": 0, "summary_index": 0, "delta": text
+        });
+        start.push_str(&format!(
+            "event: response.reasoning_summary_text.delta\ndata: {reasoning}\n\n"
+        ));
+    }
     let complete = json!({"type":"response.completed", "sequence_number":2,
         "response":{"id":"mock", "object":"response", "created_at":1, "model":"mock",
             "status":"completed", "output":output}});
+    start.push_str(&format!(
+        "event: {}\ndata: {event}\n\n",
+        event["type"].as_str().unwrap()
+    ));
     (
-        format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap()
-        ),
+        start,
         format!("event: response.completed\ndata: {complete}\n\n"),
     )
 }

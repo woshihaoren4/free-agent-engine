@@ -290,6 +290,15 @@ impl SingleAgentPlan {
     }
 
     async fn emit(&self, source: impl Into<String>, data: SessionEventData) -> anyhow::Result<()> {
+        self.emit_with_task(source, data, None).await
+    }
+
+    async fn emit_with_task(
+        &self,
+        source: impl Into<String>,
+        data: SessionEventData,
+        task_id: Option<&str>,
+    ) -> anyhow::Result<()> {
         let source = source.into();
         if let Some(binding) = self
             .ctx
@@ -297,7 +306,11 @@ impl SingleAgentPlan {
             .ok()
             .and_then(|scope| scope.execution.clone())
         {
-            let output_ctx = if matches!(data, SessionEventData::ModelOutput { .. }) {
+            let is_model = matches!(
+                data,
+                SessionEventData::ModelOutput { .. } | SessionEventData::ModelReasoning { .. }
+            );
+            let output_ctx = if is_model {
                 self.model_output_ctx.as_ref().unwrap_or(&self.ctx)
             } else {
                 &self.ctx
@@ -319,13 +332,23 @@ impl SingleAgentPlan {
                         .clone()
                         .unwrap_or_else(|| self.response_id.clone()),
                 ),
-                SessionEventData::ToolCall { call_id, .. }
-                | SessionEventData::ToolOutput { call_id, .. } => (
+                SessionEventData::ModelReasoning { content } => (
                     vec![crate::protocol::ContentBlock::Json {
-                        value: serde_json::to_value(&data)?,
+                        value: serde_json::json!({"kind": "reasoning", "text": content}),
                     }],
-                    call_id.clone(),
+                    self.response_id.clone(),
                 ),
+                SessionEventData::ToolCall { call_id, .. }
+                | SessionEventData::ToolOutput { call_id, .. } => {
+                    let mut value = serde_json::to_value(&data)?;
+                    if let Some(task_id) = task_id {
+                        value["data"]["task_id"] = serde_json::Value::String(task_id.into());
+                    }
+                    (
+                        vec![crate::protocol::ContentBlock::Json { value }],
+                        call_id.clone(),
+                    )
+                }
                 _ => return Ok(()),
             };
             binding.session.report(
@@ -333,7 +356,7 @@ impl SingleAgentPlan {
                 crate::ExecutionReport::Output {
                     invocation_id: output_binding.invocation_id,
                     output_id,
-                    source: if matches!(data, SessionEventData::ModelOutput { .. }) {
+                    source: if is_model {
                         crate::protocol::OutputSource::Model
                     } else {
                         crate::protocol::OutputSource::Tool {

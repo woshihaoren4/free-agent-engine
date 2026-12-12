@@ -5,6 +5,7 @@ mod log_capture;
 mod render;
 mod state;
 mod terminal;
+mod tool_display;
 
 pub use state::Mode;
 pub use terminal::{PromptAction, TerminalUi, UiAction};
