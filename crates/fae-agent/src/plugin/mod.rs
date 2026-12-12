@@ -10,6 +10,7 @@ pub mod config;
 pub mod leases;
 pub mod manager;
 pub mod provider;
+mod routing;
 pub use manager::{PluginExecutionBinding, PluginManager, PluginSnapshot};
 
 pub enum PluginValue {
@@ -60,13 +61,14 @@ pub trait PluginExecutor: std::fmt::Debug + Send + Sync {
         point: &str,
         method: &str,
         location: Option<&str>,
-        metadata: serde_json::Value,
+        selected_members: &[String],
         argument: PluginValue,
     ) -> anyhow::Result<PluginValue>;
 }
 
 pub const API_VERSION: &str = "0.2.0";
 pub const PLAN_RUNTIME_API_VERSION: &str = "0.3.0";
+pub const NAME_ROUTING_API_VERSION: &str = "0.4.0";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,14 +114,13 @@ pub enum PluginMount {
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
     },
-    ToolsHook {
+    Tools {
         implementation: String,
-        #[serde(default)]
-        #[serde(skip_serializing_if = "Option::is_none")]
-        channel: Option<String>,
+        name: String,
     },
-    ModelHook {
+    Models {
         implementation: String,
+        name: String,
     },
 }
 
@@ -127,10 +128,10 @@ impl PluginMount {
     pub fn implementation(&self) -> &str {
         match self {
             Self::SingleAgentHook { implementation, .. }
-            | Self::ToolsHook { implementation, .. }
+            | Self::Tools { implementation, .. }
             | Self::Plan { implementation, .. }
             | Self::Runtime { implementation, .. }
-            | Self::ModelHook { implementation, .. } => implementation,
+            | Self::Models { implementation, .. } => implementation,
         }
     }
 
@@ -139,8 +140,8 @@ impl PluginMount {
             Self::Plan { .. } => "Plan",
             Self::Runtime { .. } => "Runtime",
             Self::SingleAgentHook { .. } => "SingleAgentHook",
-            Self::ToolsHook { .. } => "ToolsHook",
-            Self::ModelHook { .. } => "ModelHook",
+            Self::Tools { .. } => "Tools",
+            Self::Models { .. } => "Models",
         }
     }
 
@@ -148,8 +149,7 @@ impl PluginMount {
         match self {
             Self::Plan { id, .. } | Self::Runtime { id, .. } => Some(id),
             Self::SingleAgentHook { agent_id, .. } => agent_id.as_deref(),
-            Self::ToolsHook { channel, .. } => channel.as_deref(),
-            Self::ModelHook { .. } => None,
+            Self::Tools { name, .. } | Self::Models { name, .. } => Some(name),
         }
     }
 }
@@ -188,6 +188,36 @@ pub fn validate_id(id: &str) -> anyhow::Result<()> {
 }
 
 impl PluginDeclaration {
+    pub(crate) fn read_directory(source: &Path, id: &str) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(source.join("plugin.config"))?;
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(mounts) = raw["mounts"].as_array() {
+            for mount in mounts {
+                let point = mount["point"].as_str().unwrap_or_default();
+                match point {
+                    "ToolsHook" => anyhow::bail!(
+                        "plugin {id}: migrate ToolsHook to Tools, replace channel with name and remove channel()"
+                    ),
+                    "ModelHook" => anyhow::bail!(
+                        "plugin {id}: migrate ModelHook to Models, declare name and remove match_model"
+                    ),
+                    "Tools" | "Models" => anyhow::ensure!(
+                        mount["name"].is_string(),
+                        "plugin {id}: {point}.name must be a nonempty regex"
+                    ),
+                    "SingleAgentHook" => anyhow::ensure!(
+                        mount
+                            .get("agent_id")
+                            .is_none_or(serde_json::Value::is_string),
+                        "plugin {id}: SingleAgentHook.agent_id must be a nonempty string"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        serde_json::from_slice::<Self>(&bytes)?.normalize(id, None)
+    }
+
     pub fn normalize(
         mut self,
         id: &str,
@@ -204,7 +234,8 @@ impl PluginDeclaration {
         semver::Version::parse(&self.plugin_version)?;
         anyhow::ensure!(
             self.fae_plugin_api_version == API_VERSION
-                || self.fae_plugin_api_version == PLAN_RUNTIME_API_VERSION,
+                || self.fae_plugin_api_version == PLAN_RUNTIME_API_VERSION
+                || self.fae_plugin_api_version == NAME_ROUTING_API_VERSION,
             "incompatible plugin API version: {}",
             self.fae_plugin_api_version
         );
@@ -227,14 +258,14 @@ impl PluginDeclaration {
             engine == PluginEngine::Py || self.registration_mode != RegistrationMode::Chain,
             "chain mode requires the Python engine"
         );
-        for mount in &mut self.mounts {
+        for mount in &self.mounts {
             match mount {
                 PluginMount::Plan {
                     id, next_plan_id, ..
                 } => {
                     anyhow::ensure!(
-                        self.fae_plugin_api_version == PLAN_RUNTIME_API_VERSION,
-                        "Plan mount requires plugin API 0.3.0"
+                        self.fae_plugin_api_version != API_VERSION,
+                        "Plan mount requires plugin API 0.3.0 or 0.4.0"
                     );
                     anyhow::ensure!(
                         self.registration_mode == RegistrationMode::Chain,
@@ -253,8 +284,8 @@ impl PluginDeclaration {
                     ..
                 } => {
                     anyhow::ensure!(
-                        self.fae_plugin_api_version == PLAN_RUNTIME_API_VERSION,
-                        "Runtime mount requires plugin API 0.3.0"
+                        self.fae_plugin_api_version != API_VERSION,
+                        "Runtime mount requires plugin API 0.3.0 or 0.4.0"
                     );
                     anyhow::ensure!(
                         engine == PluginEngine::Py,
@@ -271,14 +302,16 @@ impl PluginDeclaration {
                         }
                     }
                 }
-                PluginMount::ToolsHook { channel, .. } => {
-                    channel.get_or_insert_with(|| format!("fae_{id}"));
+                PluginMount::Tools { .. } | PluginMount::Models { .. } => {
+                    anyhow::ensure!(
+                        self.fae_plugin_api_version == NAME_ROUTING_API_VERSION,
+                        "plugin {id}: {} mount requires plugin API 0.4.0",
+                        mount.point()
+                    );
                 }
                 _ => {}
             }
-            if let Some(location) = mount.location() {
-                anyhow::ensure!(!location.trim().is_empty(), "empty mount location");
-            }
+            routing::Matcher::compile(id, &self, mount)?;
             let entry = mount.implementation();
             let class = if single_file_engine.is_some() {
                 anyhow::ensure!(
@@ -323,14 +356,6 @@ impl PluginDeclaration {
                 {
                     anyhow::bail!("duplicate {} ID in plugin", left.point());
                 }
-                if left.point() != right.point() || left.implementation() != right.implementation()
-                {
-                    continue;
-                }
-                let overlap = left.location() == right.location()
-                    || (left.point() == "SingleAgentHook"
-                        && (left.location().is_none() || right.location().is_none()));
-                anyhow::ensure!(!overlap, "duplicate or overlapping class mount");
             }
         }
         Ok(self)
@@ -377,12 +402,15 @@ mod tests {
         invalid["mounts"][0]["channel"] = "wrong".into();
         assert!(serde_json::from_value::<PluginDeclaration>(invalid).is_err());
         let mut model = config();
-        model["mounts"][0]["point"] = "ModelHook".into();
+        model["fae_plugin_api_version"] = NAME_ROUTING_API_VERSION.into();
+        model["mounts"][0]["point"] = "Models".into();
+        assert!(serde_json::from_value::<PluginDeclaration>(model.clone()).is_err());
+        model["mounts"][0]["name"] = r"vendor/model\.v2".into();
         let declaration = serde_json::from_value::<PluginDeclaration>(model.clone())
             .unwrap()
             .normalize("example", Some(PluginEngine::Py))
             .unwrap();
-        assert!(declaration.mounts[0].location().is_none());
+        assert_eq!(declaration.mounts[0].location(), Some(r"vendor/model\.v2"));
         assert!(
             serde_json::to_value(&declaration).unwrap()["mounts"][0]
                 .get("model")
@@ -390,6 +418,31 @@ mod tests {
         );
         model["mounts"][0]["model"] = "legacy-model".into();
         assert!(serde_json::from_value::<PluginDeclaration>(model).is_err());
+    }
+
+    #[test]
+    fn name_routing_validates_patterns_in_rust() {
+        for (point, field) in [
+            ("Tools", "name"),
+            ("Models", "name"),
+            ("SingleAgentHook", "agent_id"),
+        ] {
+            for pattern in ["", "  ", "[", "a)|(?:b", r"(?=unsupported)", r"(a)\1"] {
+                let raw = serde_json::json!({"plugin_version":"1.0.0","description":"Example",
+                    "fae_plugin_api_version":NAME_ROUTING_API_VERSION,
+                    "mounts":[{"point":point,"implementation":"Hook",(field):pattern}]});
+                let error = serde_json::from_value::<PluginDeclaration>(raw)
+                    .unwrap()
+                    .normalize("example", Some(PluginEngine::Py))
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("plugin example: {point}.{field}")),
+                    "{error:#}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -411,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_entries_versions_and_overlap() {
+    fn rejects_invalid_entries_and_versions() {
         for (field, value) in [
             ("plugin_version", "bad"),
             ("fae_plugin_api_version", "0.1.0"),
@@ -431,16 +484,6 @@ mod tests {
         invalid["mounts"][0]["implementation"] = "../outside.py:Hook".into();
         let declaration: PluginDeclaration = serde_json::from_value(invalid).unwrap();
         assert!(declaration.normalize("example", None).is_err());
-        let mut invalid = config();
-        invalid["mounts"].as_array_mut().unwrap().push(
-            serde_json::json!({"point":"SingleAgentHook","implementation":"Hook","agent_id":"fae"}),
-        );
-        let declaration: PluginDeclaration = serde_json::from_value(invalid).unwrap();
-        assert!(
-            declaration
-                .normalize("example", Some(PluginEngine::Py))
-                .is_err()
-        );
         assert!(validate_id("../example").is_err());
     }
 }

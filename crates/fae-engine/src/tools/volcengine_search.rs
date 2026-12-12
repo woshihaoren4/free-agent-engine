@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use tokio::time::Duration;
 
 use super::{
-    DEFAULT_CHANNEL, VOLCENGINE_SEARCH, effective_tool_name, ok_json, parse_arguments,
-    request_tool_name, unsupported_tool,
+    VOLCENGINE_SEARCH, effective_tool_name, ok_json, parse_arguments, request_tool_name,
+    unsupported_tool,
 };
 
 const SEARCH_URL: &str = "https://open.feedcoopapi.com/search_api/web_search";
@@ -151,8 +151,8 @@ impl SearchArgs {
 
 #[async_trait::async_trait]
 impl Tools for VolcengineSearchTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![VOLCENGINE_SEARCH]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

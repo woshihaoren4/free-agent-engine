@@ -54,55 +54,44 @@ class PlotTests(unittest.TestCase):
                     CHART["chart_data"]({**ARGUMENTS, "x": x, "y": y})
 
 
-class ChainTests(unittest.IsolatedAsyncioTestCase):
-    async def test_routes_each_tool_in_either_chain_order(self):
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_selected_member_describes_and_renders_its_tool(self):
         with tempfile.TemporaryDirectory() as directory:
             session = SimpleNamespace(send=AsyncMock())
             ctx = SimpleNamespace(export_context=AsyncMock(return_value=SimpleNamespace(
                                       latest_execution_view=SimpleNamespace(
                                           effective=SimpleNamespace(workspace=directory)))),
                                   session=session)
-            chart, table = CHART["Table2Tool"](), TABLE["TableImageTool"]()
-            chart._channel = table._channel = "fae_table_image"
-            for outer, inner in ((chart, table), (table, chart)):
-                for suffix, field, y_type in (("generate", "rows", ["string", "number"]),
-                                              ("line_chart", "points", "number")):
-                    with self.subTest(outer=type(outer).__name__, tool=suffix):
-                        terminal = AsyncMock(side_effect=AssertionError("No matching tool"))
-
-                        async def describe(name):
-                            return await inner.desc(ctx, name, next=terminal)
-
-                        name = f"fae_table_image__{suffix}"
-                        description = await outer.desc(
-                            ctx, name, next=HookNext(describe, lambda value: None))
-                        self.assertEqual(description["name"], name)
-                        self.assertEqual(description["parameters"]["properties"]["y"]["items"],
-                                         {"type": y_type})
-
-                        async def execute(request):
-                            return await inner.exec(ctx, request, next=terminal)
-
-                        arguments = {**ARGUMENTS, "path": f"{suffix}.png"}
-                        if suffix == "generate":
-                            arguments["y"] = ["low", "high", "medium"]
-                        response = await outer.exec(
-                            ctx, ToolRequest({"tool_name": name, "arguments": json.dumps(arguments)}),
-                            next=HookNext(execute, lambda value: None))
-                        result = json.loads(response.result)
-                        self.assertEqual(result["path"], str(Path(directory) / f"{suffix}.png"))
-                        self.assertEqual(result[field], 3)
-                        self.assertNotIn("chart_path", result)
-                        with Image.open(result["path"]) as image:
-                            image.verify()
-                        terminal.assert_not_awaited()
-            self.assertEqual(session.send.await_count, 4)
+            for tool, suffix, field, y_type in (
+                (TABLE["TableImageTool"](), "generate", "rows", ["string", "number"]),
+                (CHART["Table2Tool"](), "line_chart", "points", "number"),
+            ):
+                with self.subTest(tool=suffix):
+                    terminal = AsyncMock(side_effect=AssertionError("unexpected chain continuation"))
+                    name = f"fae_table_image__{suffix}"
+                    description = await tool.desc(ctx, name, next=terminal)
+                    self.assertEqual(description["name"], name)
+                    self.assertEqual(description["parameters"]["properties"]["y"]["items"],
+                                     {"type": y_type})
+                    arguments = {**ARGUMENTS, "path": f"{suffix}.png"}
+                    if suffix == "generate":
+                        arguments["y"] = ["low", "high", "medium"]
+                    response = await tool.exec(
+                        ctx, ToolRequest({"tool_name": name, "arguments": json.dumps(arguments)}),
+                        next=terminal)
+                    result = json.loads(response.result)
+                    self.assertEqual(result["path"], str(Path(directory) / f"{suffix}.png"))
+                    self.assertEqual(result[field], 3)
+                    self.assertNotIn("chart_path", result)
+                    with Image.open(result["path"]) as image:
+                        image.verify()
+                    terminal.assert_not_awaited()
+            self.assertEqual(session.send.await_count, 2)
             self.assertEqual({path.name for path in Path(directory).iterdir()},
                              {"generate.png", "line_chart.png"})
 
     async def test_invalid_y_does_not_call_inner_plugin(self):
         tool = CHART["Table2Tool"]()
-        tool._channel = "fae_table_image"
         inner = AsyncMock()
         with self.assertRaises(ValueError):
             await tool.exec(SimpleNamespace(session=None,

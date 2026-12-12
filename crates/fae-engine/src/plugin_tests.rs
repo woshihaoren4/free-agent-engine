@@ -9,13 +9,60 @@ use std::{path::Path, sync::Arc};
 use tokio_stream::StreamExt;
 
 fn write(root: &Path, id: &str, mode: &str, point: &str, body: &str) {
-    std::fs::create_dir_all(root.join("plugins")).unwrap();
     let config = serde_json::json!({"plugin_version":"1.0.0","description":id,"registration_mode":mode,
         "mounts":[{"point":point,"implementation":"Demo"}]});
+    write_configured(root, id, config, body);
+}
+fn write_routed(root: &Path, id: &str, mode: &str, mounts: serde_json::Value, body: &str) {
+    write_configured(
+        root,
+        id,
+        serde_json::json!({
+            "plugin_version":"1.0.0","description":id,"registration_mode":mode,
+            "fae_plugin_api_version":"0.4.0","mounts":mounts,
+        }),
+        body,
+    );
+}
+fn write_model(root: &Path, id: &str, name: &str, body: &str) {
+    write_routed(
+        root,
+        id,
+        "direct",
+        serde_json::json!([{"point":"Models","name":name,"implementation":"Demo"}]),
+        body,
+    );
+}
+fn write_configured(root: &Path, id: &str, config: serde_json::Value, body: &str) {
+    std::fs::create_dir_all(root.join("plugins")).unwrap();
     std::fs::write(root.join(format!("plugins/{id}.py")),format!(
-        "from fae_plugin import *\nimport asyncio\ndef plugin_config():\n    return {}\n{body}\n",
-        config.to_string().replace("true","True").replace("false","False").replace("null","None"))).unwrap();
-    fae_agent::plugin::config::install(root, &root.join(format!("plugins/{id}.py"))).unwrap();
+        "from fae_plugin import *\nimport asyncio, json\ndef plugin_config():\n    return json.loads({:?})\n{body}\n",
+        config.to_string())).unwrap();
+    register_fixture(root, id);
+}
+
+// Seed installation metadata for startup tests, including deliberately invalid sources.
+fn register_fixture(root: &Path, id: &str) {
+    use plugin::config::{InstalledPlugin, PluginsConfig};
+    let mut config = PluginsConfig::read(root).unwrap();
+    let entry = InstalledPlugin {
+        id: id.into(),
+        source: format!("{id}.py"),
+        directory_path: String::new(),
+        installed: true,
+        enabled: true,
+    };
+    if let Some(existing) = config
+        .plugins
+        .iter_mut()
+        .find(|entry| entry.id == id && entry.installed)
+    {
+        *existing = entry;
+    } else {
+        config.plugins.retain(|entry| entry.id != id);
+        config.plugins.push(entry);
+    }
+    config.write(root).unwrap();
 }
 async fn setup(root: &Path) -> (Arc<PluginManager>, Engine, PluginAdapter) {
     let manager = Arc::new(PluginManager::new(root));
@@ -111,8 +158,16 @@ fn root(engine: &Engine, manager: &PluginManager, user: &str) -> (Ctx, SessionPr
     )
 }
 async fn prompt(adapter: &PluginAdapter, ctx: &Ctx, value: &str) -> anyhow::Result<String> {
+    agent_prompt(adapter, ctx, "fae", value).await
+}
+async fn agent_prompt(
+    adapter: &PluginAdapter,
+    ctx: &Ctx,
+    id: &str,
+    value: &str,
+) -> anyhow::Result<String> {
     let agent = SingleAgentInfo {
-        name: "fae".into(),
+        name: id.into(),
         desc: "".into(),
         user_id: ctx.scope()?.user.user_id.clone(),
         session_id: "s".into(),
@@ -383,16 +438,21 @@ async fn install_overwrites_files_and_directories_and_uninstall_records_lifecycl
     let dir = tempfile::tempdir().unwrap();
     let sources = tempfile::tempdir().unwrap();
     let file = sources.path().join("demo.py");
-    std::fs::write(&file, "old").unwrap();
-    install(dir.path(), &file).unwrap();
+    let code = r#"def plugin_config():
+    return {"plugin_version":"1.0.0","description":"Test",
+            "mounts":[{"point":"SingleAgentHook","implementation":"Demo"}]}
+"#;
+    std::fs::write(&file, format!("{code}# old\n")).unwrap();
+    install(dir.path(), &file).await.unwrap();
     let other = sources.path().join("other.py");
-    std::fs::write(&other, "other").unwrap();
-    install(dir.path(), &other).unwrap();
-    std::fs::write(&file, "new").unwrap();
-    install(dir.path(), &file).unwrap();
+    std::fs::write(&other, code).unwrap();
+    install(dir.path(), &other).await.unwrap();
+    let replacement = format!("{code}# new\n");
+    std::fs::write(&file, &replacement).unwrap();
+    install(dir.path(), &file).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("plugins/demo.py")).unwrap(),
-        "new"
+        replacement
     );
     assert_eq!(
         PluginsConfig::read(dir.path()).unwrap().plugins[0].id,
@@ -400,17 +460,17 @@ async fn install_overwrites_files_and_directories_and_uninstall_records_lifecycl
     );
     let directory = sources.path().join("demo");
     std::fs::create_dir(&directory).unwrap();
-    std::fs::write(directory.join("plugin.config"), r#"{"id":"demo"}"#).unwrap();
+    std::fs::write(directory.join("plugin.config"), r#"{"id":"demo","engine":"py","plugin_version":"1.0.0","description":"Test","mounts":[{"point":"SingleAgentHook","implementation":"plugin.py:Demo"}]}"#).unwrap();
     std::fs::write(directory.join("data.txt"), "directory").unwrap();
-    install(dir.path(), &directory).unwrap();
+    install(dir.path(), &directory).await.unwrap();
     assert!(!dir.path().join("plugins/demo.py").exists());
     assert!(dir.path().join("plugins/demo/data.txt").exists());
     std::fs::remove_file(directory.join("data.txt")).unwrap();
     std::fs::write(directory.join("new.txt"), "replacement").unwrap();
-    install(dir.path(), &directory).unwrap();
+    install(dir.path(), &directory).await.unwrap();
     assert!(!dir.path().join("plugins/demo/data.txt").exists());
     assert!(dir.path().join("plugins/demo/new.txt").exists());
-    install(dir.path(), &file).unwrap();
+    install(dir.path(), &file).await.unwrap();
     assert!(!dir.path().join("plugins/demo").exists());
     uninstall(dir.path(), "demo").unwrap();
     assert!(dir.path().join("plugins/demo.py").exists());
@@ -418,7 +478,7 @@ async fn install_overwrites_files_and_directories_and_uninstall_records_lifecycl
     assert!(!config.plugins[0].installed);
     assert!(!config.plugins[0].enabled);
     assert!(uninstall(dir.path(), "demo").is_err());
-    install(dir.path(), &file).unwrap();
+    install(dir.path(), &file).await.unwrap();
     let config = PluginsConfig::read(dir.path()).unwrap();
     assert_eq!(
         config
@@ -449,22 +509,10 @@ async fn startup_skips_disabled_plugins_and_rejects_invalid_config_and_mounts() 
     let manager = PluginManager::new(dir.path());
     manager.load_all().await.unwrap();
     assert!(manager.snapshot().nodes.is_empty());
-    write(
-        dir.path(),
-        "tools",
-        "direct",
-        "ToolsHook",
-        "class Demo(ToolsHook):\n    async def desc(self,ctx,tool_name): return {}\n    async def exec(self,ctx,request): return ToolResponse.text('test')",
-    );
-    let source = dir.path().join("plugins/tools.py");
-    let code = std::fs::read_to_string(&source).unwrap().replace(
-        "\"implementation\":\"Demo\"",
-        "\"implementation\":\"Demo\",\"channel\":\"default\"",
-    );
-    std::fs::write(&source, code).unwrap();
+    write(dir.path(), "tools", "direct", "ToolsHook", "");
     let error = manager.load_all().await.unwrap_err();
     assert!(
-        format!("{error:#}").contains("plugin_mount_conflict"),
+        format!("{error:#}").contains("migrate ToolsHook to Tools"),
         "{error:#}"
     );
     std::fs::write(dir.path().join("plugins/plugins.config"), "{bad config").unwrap();
@@ -522,7 +570,9 @@ async fn startup_loads_only_configured_plugins_and_propagates_failures() {
         .to_string(),
     )
     .unwrap();
-    fae_agent::plugin::config::install(dir.path(), &directory).unwrap();
+    fae_agent::plugin::config::install(dir.path(), &directory)
+        .await
+        .unwrap();
     std::fs::write(
         dir.path().join("plugins/broken.py"),
         "raise RuntimeError('broken plugin')",
@@ -601,7 +651,7 @@ async fn startup_loads_only_configured_plugins_and_propagates_failures() {
     config.plugins[1].directory_path = "directory".into();
     config.write(dir.path()).unwrap();
     assert!(manager.status("*").unwrap().get("broken").is_none());
-    fae_agent::plugin::config::install(dir.path(), &dir.path().join("plugins/broken.py")).unwrap();
+    register_fixture(dir.path(), "broken");
     let restarted = PluginManager::new(dir.path());
     assert!(restarted.load_all().await.is_err());
     assert!(restarted.snapshot().nodes.is_empty());
@@ -877,7 +927,7 @@ async fn offline_show_never_imports_unloaded_sources() {
     let marker = dir.path().join("imported");
     std::fs::write(dir.path().join("plugins/offline.py"),
         format!("from pathlib import Path\nPath({:?}).touch()\ndef plugin_config(): raise RuntimeError()\n", marker)).unwrap();
-    fae_agent::plugin::config::install(dir.path(), &dir.path().join("plugins/offline.py")).unwrap();
+    register_fixture(dir.path(), "offline");
     let status = PluginManager::show(dir.path(), "offline").unwrap();
     assert_eq!(status["offline"]["host"], "offline");
     assert!(status["offline"]["declaration"].is_null());
@@ -923,63 +973,268 @@ async fn cancellation_acknowledges_before_release_and_does_not_cancel_other_sess
     assert_eq!(session.outputs().await.len(), 2);
 }
 #[tokio::test]
-async fn tools_route_from_same_instance_and_reject_native_or_direct_conflicts() {
+async fn tools_route_by_full_name_with_plugin_priority_and_no_failure_fallback() {
+    use fae_agent::RuntimeSelectExec;
+    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let body = r#"class Demo(ToolsHook):
+    let body = r#"class Demo(Tools):
     async def desc(self,ctx,name):
-        return {'name':name,'description':self.channel(),'parameters':{'type':'object'}}
+        return {'name':name,'description':'plugin','parameters':{'type':'object'}}
     async def exec(self,ctx,request):
-        return ToolResponse.completed(self.channel()+':'+request.arguments_json()['text'])
+        if request.arguments_json().get('fail'): raise RuntimeError('selected plugin failed')
+        return ToolResponse.completed('plugin:'+request.tool_name)
 "#;
-    write(dir.path(), "echo", "direct", "ToolsHook", body);
+    write_routed(
+        dir.path(),
+        "echo",
+        "direct",
+        json!([{"point":"Tools","name":"(read_file|default__read_file|fae_echo__echo)","implementation":"Demo"}]),
+        body,
+    );
     let (manager, engine, adapter) = setup(dir.path()).await;
     manager.load("echo").await.unwrap();
     let (ctx, _) = root(&engine, &manager, "alice");
-    let tool = adapter.tool(&ctx, "fae_echo__echo").unwrap();
-    let desc = tool.desc(&ctx, "fae_echo__echo").await.unwrap();
-    assert_eq!(desc["description"], "fae_echo");
-    let request = ToolRequest::new("fae_echo__echo".into(), r#"{"text":"hello"}"#.into());
-    let mut response = tool.exec(&ctx, request).await.unwrap();
+    let mut runtime = crate::ToolsRuntime::new().with_plugins(manager.clone());
+    crate::tools::register_default_tools(&mut runtime);
+    let task = |ctx: &Ctx, name: &str, args: &str| TaskReq {
+        ctx: ctx.clone(),
+        meta: TaskMeta::default(),
+        req: ToolRequest::new(name.into(), args.into()),
+    };
+    for name in ["fae_echo__echo", "read_file", "default__read_file"] {
+        let desc = runtime
+            .select_with_context(&ctx, TaskType::Tool, name.into())
+            .await
+            .unwrap();
+        assert_eq!(desc["description"], "plugin");
+        let mut response = runtime.exec(task(&ctx, name, "{}")).await.unwrap().resp;
+        assert!(
+            matches!(response.next().await.unwrap(),ToolRespItem::Completed(text) if text==format!("plugin:{name}"))
+        );
+    }
     assert!(
-        matches!(response.next().await.unwrap(),ToolRespItem::Completed(text) if text=="fae_echo:hello")
+        runtime
+            .exec(task(&ctx, "read_file", r#"{"fail":true}"#))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("selected plugin failed")
     );
+    assert_eq!(
+        runtime
+            .select_with_context(&ctx, TaskType::Tool, "default__list_directory".into())
+            .await
+            .unwrap()["readiness"]["status"],
+        "available"
+    );
+    let mut native = runtime
+        .exec(task(&ctx, "default__list_directory", r#"{"path":"."}"#))
+        .await
+        .unwrap()
+        .resp;
+    assert!(
+        matches!(native.next().await.unwrap(), ToolRespItem::Completed(text) if !text.contains("plugin:"))
+    );
+    for name in ["fae_echo__echo_more", "other__read_file"] {
+        assert!(
+            runtime
+                .select_with_context(&ctx, TaskType::Tool, name.into())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(name)
+        );
+        assert!(
+            runtime
+                .exec(task(&ctx, name, "{}"))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(name)
+        );
+    }
     std::fs::create_dir_all(dir.path().join("plugins/conflict")).unwrap();
     std::fs::write(
         dir.path().join("plugins/conflict/plugin.py"),
         format!("from fae_plugin import *\n{body}"),
     )
     .unwrap();
-    let mut config = serde_json::json!({"engine":"py","plugin_version":"1.0.0","description":"Conflict",
-        "mounts":[{"point":"ToolsHook","implementation":"plugin.py:Demo","channel":"fae_echo"}]});
+    let config = json!({"engine":"py","plugin_version":"1.0.0","description":"Conflict","fae_plugin_api_version":"0.4.0",
+        "mounts":[{"point":"Tools","implementation":"plugin.py:Demo","name":"fae_echo__.*"}]});
     std::fs::write(
         dir.path().join("plugins/conflict/plugin.config"),
         config.to_string(),
     )
     .unwrap();
-    assert!(
-        manager
-            .load("conflict")
+    manager.load("conflict").await.unwrap();
+    assert!(adapter.tool(&ctx, "fae_echo__echo").unwrap().is_some());
+    let (new, _) = root(&engine, &manager, "bob");
+    let error = runtime
+        .exec(task(&new, "fae_echo__echo", "{}"))
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "plugin_mount_conflict",
+        "fae_echo__echo",
+        "echo:0",
+        "conflict:0",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(
+        runtime
+            .select_with_context(&new, TaskType::Tool, "fae_echo__echo".into())
             .await
             .unwrap_err()
-            .to_string()
-            .contains("conflict")
+            .to_string(),
+        error
     );
-    config["mounts"][0]["channel"] = "default".into();
-    std::fs::write(
-        dir.path().join("plugins/conflict/plugin.config"),
-        config.to_string(),
-    )
-    .unwrap();
-    assert!(
-        manager
-            .load("conflict")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("native")
-    );
-    assert_eq!(manager.snapshot().nodes.len(), 1);
 }
+
+#[tokio::test]
+async fn tool_chain_runs_only_selected_members_and_does_not_fall_through_to_native() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    write_routed(
+        dir.path(),
+        "chain",
+        "chain",
+        json!([
+            {"point":"Tools","name":"(shared|read_file)","implementation":"Outer"},
+            {"point":"Tools","name":"unmatched","implementation":"Skipped"},
+            {"point":"Tools","name":"shared","implementation":"Terminal"},
+            {"point":"Tools","name":"no_handler","implementation":"Empty"},
+        ]),
+        r#"class Outer(ChainTools):
+    async def desc(self,ctx,name,*,next):
+        value = await next(name)
+        value['description'] += ':outer'
+        return value
+    async def exec(self,ctx,request,*,next):
+        response = await next(request)
+        return ToolResponse.completed(response.result+':outer')
+class Skipped(ChainTools):
+    async def desc(self,ctx,name,*,next): raise AssertionError('unmatched')
+    async def exec(self,ctx,request,*,next): raise AssertionError('unmatched')
+class Terminal(ChainTools):
+    async def desc(self,ctx,name,*,next): return {'description':'terminal'}
+    async def exec(self,ctx,request,*,next): return ToolResponse.completed('terminal')
+class Empty(ChainTools): pass
+"#,
+    );
+    let (manager, engine, adapter) = setup(dir.path()).await;
+    manager.load_all().await.unwrap();
+    let (ctx, _) = root(&engine, &manager, "alice");
+    let tool = adapter.tool(&ctx, "shared").unwrap().unwrap();
+    assert_eq!(
+        tool.desc(&ctx, "shared").await.unwrap()["description"],
+        "terminal:outer"
+    );
+    let mut output = tool
+        .exec(&ctx, ToolRequest::new("shared".into(), "{}".into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(output.next().await.unwrap(), ToolRespItem::Completed(text) if text == "terminal:outer")
+    );
+    let mut runtime = crate::ToolsRuntime::new().with_plugins(manager);
+    crate::tools::register_default_tools(&mut runtime);
+    let describe = |name: &str| runtime.select_with_context(&ctx, TaskType::Tool, name.to_owned());
+    assert!(
+        describe("read_file")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("No terminal Tools.desc handler")
+    );
+    assert!(
+        describe("no_handler")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("No selected Tools.desc implementation")
+    );
+}
+
+#[tokio::test]
+async fn agent_hook_routes_actual_id_and_deduplicates_the_first_matching_class() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    write_routed(
+        dir.path(),
+        "agent_hooks",
+        "direct",
+        json!([
+            {"point":"SingleAgentHook","agent_id":"fae-[a-z]+","implementation":"Scoped"},
+            {"point":"SingleAgentHook","implementation":"Global"},
+            {"point":"SingleAgentHook","agent_id":"fae-child","implementation":"Scoped"},
+        ]),
+        r#"class Scoped(SingleAgentHook):
+    async def on_prompt(self,ctx,value): return value+'S'
+class Global(SingleAgentHook):
+    async def on_prompt(self,ctx,value): return value+'G'
+"#,
+    );
+    for (id, api) in [("legacy_two", "0.2.0"), ("legacy_three", "0.3.0")] {
+        write_configured(
+            dir.path(),
+            id,
+            json!({
+                "plugin_version":"1.0.0","description":id,"fae_plugin_api_version":api,
+                "mounts":[{"point":"SingleAgentHook","agent_id":"fae-.*","implementation":"Demo"}]
+            }),
+            "class Demo(SingleAgentHook):\n    async def on_prompt(self,ctx,value): return value+'L'",
+        );
+    }
+    let (manager, engine, adapter) = setup(dir.path()).await;
+    manager.load_all().await.unwrap();
+    let (ctx, _) = root(&engine, &manager, "alice");
+    for (id, expected) in [
+        ("fae", "G"),
+        ("fae-child", "SG"),
+        ("fae-child2", "G"),
+        ("fae-.*", "GLL"),
+    ] {
+        assert_eq!(
+            agent_prompt(&adapter, &ctx, id, "").await.unwrap(),
+            expected,
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_direct_node_cannot_claim_the_same_model_twice() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    write_routed(
+        dir.path(),
+        "models",
+        "direct",
+        json!([
+            {"point":"Models","name":"plugin:vendor/.+","implementation":"Demo"},
+            {"point":"Models","name":r"plugin:vendor/model\.v2","implementation":"Demo"},
+        ]),
+        "class Demo(Models):\n    async def exec(self,ctx,request): raise AssertionError('conflicting model executed')",
+    );
+    let (manager, engine, adapter) = setup(dir.path()).await;
+    manager.load_all().await.unwrap();
+    let (ctx, _) = root(&engine, &manager, "alice");
+    let request = serde_json::from_value(json!({
+        "model":"plugin:vendor/model.v2","messages":[{"role":"user","content":"hi"}],
+    }))
+    .unwrap();
+    assert!(
+        adapter
+            .model(&ctx, request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("plugin:vendor/model.v2: models:0, models:1")
+    );
+}
+
 #[tokio::test]
 async fn context_bridge_public_facts_output_and_local_child_cancel() {
     let dir = tempfile::tempdir().unwrap();
@@ -1062,34 +1317,26 @@ async fn concurrent_sessions_use_one_worker_without_serializing() {
     assert_eq!(b.unwrap(), "bob");
 }
 #[tokio::test]
-async fn model_predicates_route_aliases_once_and_detect_conflicts_before_exec() {
+async fn model_patterns_route_aliases_and_keep_running_execution_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let executions = dir.path().join("executions");
     let body = format!(
-        r#"class Demo(ModelHook):
-    def __init__(self):
-        self.matches = {{}}
-    async def match_model(self,ctx,model):
-        assert (await ctx.read_summary()).user_info.user_id in ('alice', 'bob')
-        if model == 'bad-result': return 'invalid'
-        self.matches[model] = self.matches.get(model,0)+1
-        return model.startswith('family-')
+        r#"class Demo(Models):
     async def exec(self,ctx,request):
         from pathlib import Path
         with Path({executions:?}).open('a') as output:
             output.write(request.model+'\n')
         return ModelResponse.completed({{'id':'r','object':'chat.completion','created':0,
             'model':request.model,'choices':[{{'index':0,'message':{{'role':'assistant',
-            'content':request.model+':'+str(self.matches[request.model])}},'finish_reason':'stop'}}]}})
+            'content':request.model}},'finish_reason':'stop'}}]}})
 "#
     );
-    write(dir.path(), "alpha", "direct", "ModelHook", &body);
-    write(
+    write_model(dir.path(), "alpha", "family-.+", &body);
+    write_model(
         dir.path(),
         "beta",
-        "direct",
-        "ModelHook",
-        "class Demo(ModelHook):\n    async def match_model(self,ctx,model): return False\n    async def exec(self,ctx,request): raise AssertionError('unmatched model executed')",
+        "other",
+        "class Demo(Models):\n    async def exec(self,ctx,request): raise AssertionError('unmatched model executed')",
     );
     let (manager, engine, adapter) = setup(dir.path()).await;
     manager.load("alpha").await.unwrap();
@@ -1104,7 +1351,7 @@ async fn model_predicates_route_aliases_once_and_detect_conflicts_before_exec() 
     for model in ["family-one", "family-two"] {
         let response = adapter.model(&old, request(model)).await.unwrap();
         assert!(matches!(response,ModelResponse::Completed(response)
-            if response.choices[0].message.content.as_deref()==Some(&format!("{model}:1"))));
+            if response.choices[0].message.content.as_deref()==Some(model)));
     }
     assert!(
         adapter
@@ -1119,9 +1366,22 @@ async fn model_predicates_route_aliases_once_and_detect_conflicts_before_exec() 
             .await
             .unwrap_err()
             .to_string()
-            .contains("must return bool")
+            .contains("plugin_model_not_found")
     );
-    write(dir.path(), "beta", "direct", "ModelHook", &body);
+    let before = manager.snapshot();
+    let candidate = dir.path().join("beta.py");
+    std::fs::write(&candidate, format!(
+        "from fae_plugin import *\ndef plugin_config():\n    return {{'plugin_version':'1.0.0','description':'invalid','fae_plugin_api_version':'0.4.0','mounts':[{{'point':'Models','name':'[','implementation':'Demo'}}]}}\n{body}"
+    )).unwrap();
+    let error = manager.install(&candidate).await.unwrap_err();
+    assert!(format!("{error:#}").contains("plugin beta: Models.name has invalid regex"));
+    assert!(Arc::ptr_eq(&before, &manager.snapshot()));
+    assert!(
+        std::fs::read_to_string(dir.path().join("plugins/beta.py"))
+            .unwrap()
+            .contains("other")
+    );
+    write_model(dir.path(), "beta", "family-one", &body);
     manager.load("beta").await.unwrap();
     let (new, _) = root(&engine, &manager, "bob");
     assert!(
@@ -1130,7 +1390,7 @@ async fn model_predicates_route_aliases_once_and_detect_conflicts_before_exec() 
             .await
             .unwrap_err()
             .to_string()
-            .contains("plugin_model_conflict")
+            .contains("plugin_model_conflict: Models family-one: alpha:0, beta:0")
     );
     assert_eq!(
         std::fs::read_to_string(&executions)
@@ -1139,31 +1399,27 @@ async fn model_predicates_route_aliases_once_and_detect_conflicts_before_exec() 
             .count(),
         2
     );
-    // Existing runs keep the old selection predicates and worker instances.
+    // Existing runs keep their matchers and Worker instances.
     let response = adapter.model(&old, request("family-one")).await.unwrap();
     assert!(matches!(response,ModelResponse::Completed(response)
-        if response.choices[0].message.content.as_deref()==Some("family-one:3")));
+        if response.choices[0].message.content.as_deref()==Some("family-one")));
     let restored = PluginManager::new(dir.path());
     restored.load_all().await.unwrap();
     assert_eq!(restored.snapshot().nodes.len(), 2);
-    assert!(
-        restored.status("alpha").unwrap()["alpha"]["declaration"]["mounts"][0]
-            .get("model")
-            .is_none()
+    assert_eq!(
+        restored.status("alpha").unwrap()["alpha"]["declaration"]["mounts"][0]["name"],
+        "family-.+"
     );
 }
 
 #[tokio::test]
 async fn model_stream_and_python_wrapper_pull_host_chunks() {
     let dir = tempfile::tempdir().unwrap();
-    write(
+    write_model(
         dir.path(),
         "model",
-        "direct",
-        "ModelHook",
-        r#"class Demo(ModelHook):
-    async def match_model(self,ctx,model):
-        return model == 'plugin:model/default'
+        "plugin:model/default",
+        r#"class Demo(Models):
     async def exec(self,ctx,request):
         return ModelResponse.streaming(self.chunks(ctx,request))
     async def chunks(self,ctx,request):
@@ -1238,14 +1494,11 @@ async fn model_stream_and_python_wrapper_pull_host_chunks() {
 #[tokio::test]
 async fn cancelling_an_idle_stream_closes_generator_without_another_poll() {
     let dir = tempfile::tempdir().unwrap();
-    write(
+    write_model(
         dir.path(),
         "idle",
-        "direct",
-        "ModelHook",
-        r#"class Demo(ModelHook):
-    async def match_model(self,ctx,model):
-        return model == 'plugin:idle/default'
+        "plugin:idle/default",
+        r#"class Demo(Models):
     def __init__(self):
         self.closed = asyncio.Event()
     async def exec(self,ctx,request):
@@ -1517,14 +1770,11 @@ async fn plugin_completion_uses_hook_return_and_exposes_no_terminal_write_api() 
         return 'plugin result'
 "#,
     );
-    write(
+    write_model(
         dir.path(),
         "typed",
-        "direct",
-        "ModelHook",
-        r#"class Demo(ModelHook):
-    async def match_model(self,ctx,model):
-        return model == 'plugin:typed/default'
+        "plugin:typed/default",
+        r#"class Demo(Models):
     async def exec(self,ctx,request):
         assert not hasattr(ctx, 'set_state')
         return ModelResponse.completed({'id':'r','object':'chat.completion','created':0,

@@ -26,11 +26,12 @@ class TypesTest(unittest.TestCase):
             source = Path(directory)
             (source / "plugin.py").write_text("class Demo: pass\n")
             raw = {"id": "demo", "plugin_version": "1.0.0", "description": "Demo",
-                   "engine": "py", "mounts": [{"point": "ToolsHook",
+                   "engine": "py", "fae_plugin_api_version": "0.4.0",
+                   "mounts": [{"point": "Tools", "name": "fae_demo__echo",
                                               "implementation": "plugin.py:Demo"}]}
             result = normalize(raw, "demo", source)
             self.assertEqual(result["id"], "demo")
-            self.assertEqual(result["mounts"][0]["channel"], "fae_demo")
+            self.assertEqual(result["mounts"][0]["name"], "fae_demo__echo")
             with self.assertRaisesRegex(ValueError, "ID does not match"):
                 normalize(raw, "other", source)
 
@@ -117,22 +118,27 @@ class TypesTest(unittest.TestCase):
             module = ModuleLoader("fresh", root).load(source)
             self.assertEqual(module.VALUE, "newnew")
 
-    def test_model_mount_has_no_location_and_requires_match_method(self):
+    def test_model_mount_requires_name_and_only_exec(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "model.py"
-            source.write_text("""from fae_plugin import ModelHook
-class Demo(ModelHook):
+            source.write_text("""from fae_plugin import Models
+class Demo(Models):
     async def exec(self, ctx, request):
         raise AssertionError()
 """)
-            raw = {"plugin_version": "1.0.0", "description": "Model",
-                   "mounts": [{"point": "ModelHook", "implementation": "Demo"}]}
+            raw = {"plugin_version": "1.0.0", "description": "Model", "fae_plugin_api_version": "0.4.0",
+                   "mounts": [{"point": "Models", "implementation": "Demo"}]}
+            with self.assertRaisesRegex(ValueError, "model: Models.name"):
+                normalize(raw, "model", source)
+            # Rust regex syntax is forwarded as declared, including Rust-specific escapes.
+            raw["mounts"][0]["name"] = r"plugin:demo/\p{Greek}+"
             declaration = normalize(raw, "model", source)
-            self.assertNotIn("model", declaration["mounts"][0])
-            with self.assertRaisesRegex(ValueError, "match_model must be implemented"):
-                register([{"id": "model", "source": str(source), "declaration": declaration}])
-            raw["mounts"][0]["model"] = "old-model"
-            with self.assertRaises(ValueError):
+            records = register([{"id": "model", "source": str(source), "declaration": declaration}])
+            self.assertFalse(hasattr(records[0].object, "match_model"))
+            with self.assertRaisesRegex(ValueError, "Unregistered hook method"):
+                hook_value("Models", "match_model", "demo")
+            raw["mounts"][0]["point"] = "ModelHook"
+            with self.assertRaisesRegex(ValueError, "migrate ModelHook to Models"):
                 normalize(raw, "model", source)
 
     def test_member_modules_isolate_plain_relative_and_package_imports(self):
@@ -234,7 +240,10 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
             source.write_text(code)
             config = normalize({
                 "plugin_version": "1.0.0", "description": plugin_id, "registration_mode": mode,
-                "mounts": [{"point": point, "implementation": name} for name in classes],
+                "fae_plugin_api_version": "0.4.0",
+                "mounts": [{"point": point, "implementation": name,
+                            **({"name": "declared-name"} if point in ("Tools", "Models") else {})}
+                           for name in classes],
             }, plugin_id, source)
             members.append({"id": plugin_id, "source": str(source), "declaration": config})
             for index in range(len(classes)):
@@ -250,7 +259,7 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         self.processes.append(process)
         ready = await self.receive(process)
         self.assertEqual(ready["event"], "/request/plugin/worker/hello", ready)
-        self.assertEqual(ready["payload"]["plugin_api_version"], "0.2.0")
+        self.assertEqual(ready["payload"]["plugin_api_version"], "0.4.0")
         await self.send(process, response(ready, {}, msg="ready"))
         return process
 
@@ -278,13 +287,13 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(read(), 5)
 
     async def call(self, process, id, value, *, method="on_prompt", point="SingleAgentHook",
-                   group=None, location="demo", model_members=None):
-        if point == "ModelHook" and method == "exec":
+                   group=None, location="demo", selected_members=None):
+        if point == "Models" and method == "exec":
             value = {"messages": [], **value}
         await self.send(process, request(id, "/request/plugin/invoke", {
             "point": point, "method": method, "location": location, "argument": value,
             "contexts": self.contexts, "group": group or id, "timeout_ms": 3000,
-            "model_members": model_members}))
+            "selected_members": list(self.contexts) if selected_members is None else selected_members}))
 
     async def data(self, process):
         frame = await self.receive(process)
@@ -301,83 +310,77 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         await self.send(process, request(id, "/request/plugin/stream/next",
             {"call_id": call_id, "stream_id": stream_id, "access": None}))
 
-    async def test_model_match_is_strict_bool_with_creator_details(self):
+    async def test_invalid_selected_members_are_rejected(self):
         process = await self.start([("bad", """
-from fae_plugin import ModelHook
-class Demo(ModelHook):
-    def match_model(self, ctx, model):
-        return 1
+from fae_plugin import Models
+class Demo(Models):
     async def exec(self, ctx, request):
         raise AssertionError("must not execute")
-""")], point="ModelHook")
-        await self.call(process, "select", "native", point="ModelHook", method="match_model")
-        error = await self.error(process)
-        self.assertIn("must return bool", error["msg"])
+""")], point="Models")
+        self.contexts["unknown:0"] = {
+            **self.contexts["bad:0"],
+            "binding": {**self.contexts["bad:0"]["binding"], "handle": "unknown:0"},
+        }
+        for index, selected in enumerate(([], ["bad:0", "bad:0"], ["unknown:0"])):
+            await self.call(process, f"bad-{index}", {"model": "demo"}, point="Models", method="exec",
+                            selected_members=selected)
+            self.assertIn("Invalid selected members", (await self.error(process))["msg"])
+        await self.call(process, "wrong-point", "demo", selected_members=["bad:0"])
+        self.assertIn("Invalid selected members", (await self.error(process))["msg"])
+        self.contexts["other:0"] = self.contexts.pop("bad:0")
+        await self.call(process, "missing-context", {"model": "demo"}, point="Models", method="exec",
+                        selected_members=["bad:0"])
+        self.assertIn("Invalid selected members", (await self.error(process))["msg"])
 
-    async def test_chain_model_predicates_skip_layers_and_selection_is_not_repeated(self):
+    async def test_chain_models_use_only_selected_members_in_supplied_order(self):
         process = await self.start([
             ("a", """
-from fae_plugin import ChainModelHook, ModelResponse
-class Demo(ChainModelHook):
-    def __init__(self):
-        self.matches = 0
-    async def match_model(self, ctx, model):
-        self.matches += 1
-        return model.startswith("family-")
+from fae_plugin import ChainModels
+class Demo(ChainModels):
     async def exec(self, ctx, request, *, next):
-        if request.model == "family-one":
-            assert self.matches == 1, "predicate was repeated before execution"
         response = await next(request)
         response.value["choices"][0]["message"]["content"] += ":a"
         return response
 """),
             ("b", """
-from fae_plugin import ChainModelHook
-class Demo(ChainModelHook):
-    async def match_model(self, ctx, model):
-        return False
+from fae_plugin import ChainModels
+class Demo(ChainModels):
     async def exec(self, ctx, request, *, next):
         raise AssertionError("unmatched chain layer executed")
 """),
             ("c", """
-from fae_plugin import ChainModelHook, ModelResponse
-class Demo(ChainModelHook):
-    async def match_model(self, ctx, model):
-        return model == "family-one"
+from fae_plugin import ChainModels, ModelResponse
+class Demo(ChainModels):
     async def exec(self, ctx, request, *, next):
         return ModelResponse.completed({"id":"r","object":"chat.completion","created":0,
             "model":request.model,"choices":[{"index":0,"message":{"role":"assistant","content":"c"},
             "finish_reason":"stop"}]})
-""")], mode="chain", point="ModelHook")
-        await self.call(process, "select", "family-one", point="ModelHook", method="match_model")
-        members = await self.data(process)
-        self.assertEqual(members, ["a:0", "c:0"])
-        await self.call(process, "exec", {"model": "family-one"}, point="ModelHook", method="exec",
-                        model_members=members)
+""")], mode="chain", point="Models")
+        await self.call(process, "exec", {"model": "family-one"}, point="Models", method="exec",
+                        selected_members=["a:0", "c:0"])
         response = await self.data(process)
         self.assertEqual(response["response"]["choices"][0]["message"]["content"], "c:a")
-        await self.call(process, "miss", "unmatched", point="ModelHook", method="match_model")
-        self.assertEqual(await self.data(process), [])
-        # A matches this alias, but its terminal handler C does not.
+        await self.call(process, "reversed", {"model": "family-one"}, point="Models", method="exec",
+                        selected_members=["c:0", "a:0"])
+        response = await self.data(process)
+        self.assertEqual(response["response"]["choices"][0]["message"]["content"], "c")
         await self.call(process, "no-terminal", {"model": "family-two"},
-                        point="ModelHook", method="exec")
+                        point="Models", method="exec", selected_members=["a:0"])
         error = await self.error(process)
-        self.assertIn("No terminal ModelHook.exec handler", error["msg"])
+        self.assertIn("No terminal Models.exec handler", error["msg"])
 
     async def test_direct_model_classes_conflict_before_exec(self):
         process = await self.start([("models", """
-from fae_plugin import ModelHook
-class First(ModelHook):
-    async def match_model(self, ctx, model):
-        return model == "shared"
+from fae_plugin import Models
+class First(Models):
     async def exec(self, ctx, request):
         raise AssertionError("conflicting implementation executed")
 class Second(First):
     pass
-""")], point="ModelHook", classes=("First", "Second"))
-        await self.call(process, "conflict", {"model": "shared"}, point="ModelHook", method="exec")
+""")], point="Models", classes=("First", "Second"))
+        await self.call(process, "conflict", {"model": "shared"}, point="Models", method="exec")
         error = await self.error(process)
-        self.assertEqual(error["code"], 409)
+        self.assertIn("Multiple selected implementations", error["msg"])
 
     async def test_async_sessions_overlap_and_respond_by_id(self):
         process = await self.start([("demo", """
@@ -444,10 +447,8 @@ class Demo(ChainSingleAgentHook):
 
     async def test_model_is_pulled_and_usage_survives(self):
         process = await self.start([("demo", """
-from fae_plugin import ModelHook, ModelResponse
-class Demo(ModelHook):
-    async def match_model(self, ctx, model):
-        return model == "plugin:demo/default"
+from fae_plugin import Models, ModelResponse
+class Demo(Models):
     async def exec(self, ctx, request):
         return ModelResponse.streaming(self.chunks())
     async def chunks(self):
@@ -457,9 +458,9 @@ class Demo(ModelHook):
                "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
         yield {"id":"demo","object":"chat.completion.chunk","model":"demo","created":0,
                "choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
-""")], point="ModelHook")
+""")], point="Models")
         await self.call(process, "model", {"model": "plugin:demo/default", "stream": True},
-                        point="ModelHook", method="exec", location="plugin:demo/default")
+                        point="Models", method="exec", location="plugin:demo/default")
         stream_id = (await self.data(process))["stream_id"]
         chunks = []
         for n in range(4):
@@ -474,18 +475,16 @@ class Demo(ModelHook):
 
     async def test_premature_stream_eof_preserves_first_chunk_and_reports_error(self):
         process = await self.start([("broken", """
-from fae_plugin import ModelHook, ModelResponse
-class Demo(ModelHook):
-    async def match_model(self, ctx, model):
-        return model == "plugin:broken/default"
+from fae_plugin import Models, ModelResponse
+class Demo(Models):
     async def exec(self, ctx, request):
         return ModelResponse.streaming(self.chunks())
     async def chunks(self):
         yield {"id":"demo","object":"chat.completion.chunk","model":"demo","created":0,
                "choices":[{"index":0,"delta":{"content":"visible"},"finish_reason":None}]}
-""")], point="ModelHook")
+""")], point="Models")
         await self.call(process, "model", {"model": "plugin:broken/default", "stream": True},
-                        point="ModelHook", method="exec", location="plugin:broken/default")
+                        point="Models", method="exec", location="plugin:broken/default")
         stream_id = (await self.data(process))["stream_id"]
         for index in range(2):
             await self.next_stream(process, f"next-{index}", stream_id)
@@ -498,12 +497,10 @@ class Demo(ModelHook):
     async def test_chain_stream_preserves_inner_outer_identity_and_error_creator(self):
         process = await self.start([
             ("a", """
-from fae_plugin import ChainModelHook, ModelResponse
+from fae_plugin import ChainModels, ModelResponse
 import sys
 CURRENT_MEMBER = sys.modules["__main__"].CURRENT_MEMBER
-class Demo(ChainModelHook):
-    async def match_model(self, ctx, model):
-        return model == "plugin:shared/default"
+class Demo(ChainModels):
     async def exec(self, ctx, request, *, next):
         response = await next(request)
         async def wrap():
@@ -514,12 +511,10 @@ class Demo(ChainModelHook):
         return ModelResponse.streaming(wrap())
 """),
             ("b", """
-from fae_plugin import ChainModelHook, ModelResponse
+from fae_plugin import ChainModels, ModelResponse
 import sys
 CURRENT_MEMBER = sys.modules["__main__"].CURRENT_MEMBER
-class Demo(ChainModelHook):
-    async def match_model(self, ctx, model):
-        return model == "plugin:shared/default"
+class Demo(ChainModels):
     async def exec(self, ctx, request, *, next):
         async def chunks():
             assert CURRENT_MEMBER.get() == "b:0", CURRENT_MEMBER.get()
@@ -528,9 +523,9 @@ class Demo(ChainModelHook):
             assert CURRENT_MEMBER.get() == "b:0", CURRENT_MEMBER.get()
             raise RuntimeError("inner generator failed")
         return ModelResponse.streaming(chunks())
-""")], mode="chain", point="ModelHook")
+""")], mode="chain", point="Models")
         await self.call(process, "model", {"model": "plugin:shared/default", "stream": True},
-                        point="ModelHook", method="exec", location="plugin:shared/default")
+                        point="Models", method="exec", location="plugin:shared/default")
         stream_id = (await self.data(process))["stream_id"]
         await self.next_stream(process, "first", stream_id)
         first = await self.data(process)
@@ -582,10 +577,10 @@ class Demo(ChainModelHook):
             for key, value in (("URL", url), ("NAME", "upstream"), ("KEY", "test")):
                 sample = sample.replace(f'os.environ["FAE_PLUGIN_MODEL_{key}"]', repr(value))
                 sample = sample.replace(f"os.environ['FAE_PLUGIN_MODEL_{key}']", repr(value))
-            process = await self.start([("http", sample)], point="ModelHook")
+            process = await self.start([("http", sample)], point="Models")
             await self.call(process, "stream", {"model": "plugin:http_model/default", "stream": True,
                                                 "messages": []},
-                            point="ModelHook", method="exec", location="plugin:http_model/default")
+                            point="Models", method="exec", location="plugin:http_model/default")
             stream_id = (await self.data(process))["stream_id"]
             await self.next_stream(process, "first", stream_id, "stream")
             first = await self.data(process)
@@ -601,7 +596,7 @@ class Demo(ChainModelHook):
                     self.assertTrue(result["eof"])
             await self.call(process, "completed", {"model": "plugin:http_model/default", "stream": False,
                                                    "messages": []},
-                            point="ModelHook", method="exec", location="plugin:http_model/default")
+                            point="Models", method="exec", location="plugin:http_model/default")
             result = await self.data(process)
             self.assertEqual(result["kind"], "completed")
             self.assertEqual(result["response"]["choices"][0]["message"]["content"], "done")

@@ -16,8 +16,8 @@ from .types import (
 from .context import Context
 from .session import Session
 from .engine import Engine
-from .hooks import SingleAgentHook, ToolsHook, ModelHook
-from .chain import ChainSingleAgentHook, ChainToolsHook, ChainModelHook, HookNext
+from .hooks import SingleAgentHook, Tools, Models
+from .chain import ChainSingleAgentHook, ChainTools, ChainModels, HookNext
 from .providers import Plan, ChainPlan, Runtime, ChainRuntime, RuntimeNoSupport, MissingPlanHandler
 from .tasks import TaskRequest, TaskResponse, TaskMetadata, TaskType, PlanNext
 from .errors import (

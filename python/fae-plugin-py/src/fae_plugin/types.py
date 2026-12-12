@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, AsyncIterator, TypeAlias
 from .data import *
 
-API_VERSION = "0.2.0"
+API_VERSION = "0.4.0"
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 

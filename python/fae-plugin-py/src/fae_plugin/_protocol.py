@@ -39,22 +39,19 @@ def hook_value(point: str, method: str, value: Any, *, output: bool = False) -> 
     from .data import SessionMessage, UserMemory
     methods = {"SingleAgentHook": {"on_query", "on_prompt", "on_memory", "on_history", "on_compression",
                 "on_model_req", "on_model_resp", "on_tools_req", "on_tools_resp", "on_save"},
-               "ToolsHook": {"desc", "exec"}, "ModelHook": {"match_model", "exec"}}
+               "Tools": {"desc", "exec"}, "Models": {"exec"}}
     if method not in methods.get(point, set()):
         raise ValueError("Unregistered hook method")
-    if method in {"on_query", "on_prompt"} or (method in {"match_model", "desc"} and not output):
+    if method in {"on_query", "on_prompt"} or (method == "desc" and not output):
         if not isinstance(value, str):
             raise ValueError("Hook requires text")
-    elif method == "match_model":
-        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise ValueError("Model selection requires member ids")
     elif method in {"on_memory", "on_history", "on_save"}:
         if not isinstance(value, list):
             raise ValueError("Hook requires an array")
         cls = UserMemory if method == "on_memory" else SessionMessage
         for item in value:
             cls.from_dict(item)
-    elif method == "on_model_resp" or (point == "ModelHook" and output):
+    elif method == "on_model_resp" or (point == "Models" and output):
         if not isinstance(value, dict):
             raise ValueError("Model result requires an object")
         if value.get("kind") == "completed":
@@ -69,7 +66,7 @@ def hook_value(point: str, method: str, value: Any, *, output: bool = False) -> 
                 raise ValueError("Invalid stream reference")
         else:
             raise ValueError("Invalid model response variant")
-    elif method == "on_tools_resp" or (point == "ToolsHook" and method == "exec" and output):
+    elif method == "on_tools_resp" or (point == "Tools" and method == "exec" and output):
         if not isinstance(value, dict) or set(value) not in ({"result"}, {"reference"}, {"result", "reference"}):
             raise ValueError("Invalid tool result")
         if "reference" in value:
@@ -79,10 +76,10 @@ def hook_value(point: str, method: str, value: Any, *, output: bool = False) -> 
                 raise ValueError("Invalid tool input")
         elif not isinstance(value["result"], str):
             raise ValueError("Tool result requires text")
-    elif point == "ToolsHook" and method == "desc":
+    elif point == "Tools" and method == "desc":
         if not isinstance(value, dict):
             raise ValueError("Tool description requires an object")
-    elif method == "on_tools_req" or point == "ToolsHook":
+    elif method == "on_tools_req" or point == "Tools":
         _object(value, {"tool_name", "arguments"})
         if not all(isinstance(value[k], str) for k in ("tool_name", "arguments")):
             raise ValueError("Invalid tool request")
@@ -96,7 +93,7 @@ def _payload(suffix: str, payload: dict[str, Any]) -> None:
     schemas = {
         "plugin/worker/hello": ({"plugin_api_version", "instances"}, set()),
         "plugin/inspect": ({"id", "source"}, set()),
-        "plugin/invoke": ({"point", "method", "contexts", "argument", "group", "timeout_ms"}, {"location", "model_members"}),
+        "plugin/invoke": ({"point", "method", "contexts", "argument", "group", "timeout_ms", "selected_members"}, {"location"}),
         "plugin/next": ({"access", "point", "method", "argument"}, set()),
         "plugin/context/stacks": ({"access", "query"}, set()),
         "plugin/context/fork": ({"access", "spec"}, set()),
@@ -132,7 +129,7 @@ def _payload(suffix: str, payload: dict[str, Any]) -> None:
     if suffix == "plugin/invoke":
         methods = {"SingleAgentHook": {"on_query", "on_prompt", "on_memory", "on_history", "on_compression",
                     "on_model_req", "on_model_resp", "on_tools_req", "on_tools_resp", "on_save"},
-                   "ToolsHook": {"desc", "exec"}, "ModelHook": {"match_model", "exec"}}
+                   "Tools": {"desc", "exec"}, "Models": {"exec"}}
         if payload["method"] not in methods.get(payload["point"], set()):
             raise ValueError("Unregistered hook method")
         if type(payload["timeout_ms"]) is not int or not 0 < payload["timeout_ms"] <= 120000:

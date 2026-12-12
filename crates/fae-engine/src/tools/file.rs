@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    DEFAULT_CHANNEL, LIST_DIRECTORY, READ_FILE, WRITE_FILE, effective_tool_name, ok_json,
-    parse_arguments, request_tool_name, resolve_execution_path, unsupported_tool,
+    LIST_DIRECTORY, READ_FILE, WRITE_FILE, effective_tool_name, ok_json, parse_arguments,
+    request_tool_name, resolve_execution_path, unsupported_tool,
 };
 
 #[derive(Debug, Default)]
@@ -31,8 +31,8 @@ struct ReadFileResult {
 
 #[async_trait::async_trait]
 impl Tools for ReadFileTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![READ_FILE]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
@@ -116,8 +116,8 @@ struct WriteFileResult {
 
 #[async_trait::async_trait]
 impl Tools for WriteFileTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![WRITE_FILE]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
@@ -210,8 +210,8 @@ struct ListDirectoryResult {
 
 #[async_trait::async_trait]
 impl Tools for ListDirectoryTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![LIST_DIRECTORY]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

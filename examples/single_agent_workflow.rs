@@ -101,8 +101,14 @@ struct AgentWorkflowTools;
 
 #[async_trait::async_trait]
 impl Tools for AgentWorkflowTools {
-    fn channel(&self) -> &str {
-        AGENT_WORKFLOW_TOOL_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![
+            "agent_workflow__prepare_agent",
+            "agent_workflow__initial_model",
+            "agent_workflow__execute_tools",
+            "agent_workflow__call_model",
+            "agent_workflow__finalize",
+        ]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

@@ -3,8 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    DEFAULT_CHANNEL, WORKFLOW, effective_tool_name, ok_json, parse_arguments, request_tool_name,
-    unsupported_tool,
+    WORKFLOW, effective_tool_name, ok_json, parse_arguments, request_tool_name, unsupported_tool,
 };
 
 #[derive(Debug, Default)]
@@ -19,8 +18,8 @@ struct WorkflowArgs {
 
 #[async_trait::async_trait]
 impl Tools for WorkflowTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![WORKFLOW]
     }
 
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {

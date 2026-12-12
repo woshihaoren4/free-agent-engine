@@ -1,11 +1,9 @@
 from typing import Any
-from fae_plugin import Context, ToolsHook, ToolRequest, ToolResponse
+from fae_plugin import Context, Tools, ToolRequest, ToolResponse
 
 
-class Echo(ToolsHook):
+class Echo(Tools):
     async def desc(self, ctx: Context, tool_name: str) -> dict[str, Any]:
-        if tool_name != f"{self.channel()}__echo":
-            raise ValueError(f"Unknown tool: {tool_name}")
         return {
             "name": tool_name,
             "description": "返回输入文本",
@@ -17,8 +15,6 @@ class Echo(ToolsHook):
         }
 
     async def exec(self, ctx: Context, request: ToolRequest) -> ToolResponse:
-        if request.tool_name != f"{self.channel()}__echo":
-            raise ValueError(f"Unknown tool: {request.tool_name}")
         arguments = request.arguments_json()
         if not isinstance(arguments, dict):
             raise ValueError("arguments must be an object")

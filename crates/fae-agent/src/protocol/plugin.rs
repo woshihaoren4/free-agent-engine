@@ -65,8 +65,8 @@ impl super::RequestPayload {
                         "on_tools_resp",
                         "on_save",
                     ],
-                    "ModelHook" => &["match_model", "exec"],
-                    "ToolsHook" => &["desc", "exec"],
+                    "Models" => &["exec"],
+                    "Tools" => &["desc", "exec"],
                     _ => return Err(ProtocolError::InvalidField("plugin hook point")),
                 };
                 if !methods.contains(&invoke.method.as_str())
@@ -75,6 +75,15 @@ impl super::RequestPayload {
                     || invoke.timeout_ms > 120_000
                 {
                     return Err(ProtocolError::InvalidField("plugin hook method/budget"));
+                }
+                let mut seen = std::collections::HashSet::new();
+                if invoke.selected_members.is_empty()
+                    || invoke
+                        .selected_members
+                        .iter()
+                        .any(|key| !seen.insert(key) || !invoke.contexts.contains_key(key))
+                {
+                    return Err(ProtocolError::InvalidField("plugin selected members"));
                 }
                 for context in invoke.contexts.values() {
                     context.binding.validate()?;
@@ -117,28 +126,21 @@ pub fn validate_hook_value(
             decodes::<CreateChatCompletionRequest>(value)
         }
         ("SingleAgentHook", "on_tools_req") => decodes::<crate::ToolRequest>(value),
-        ("SingleAgentHook", "on_tools_resp") | ("ToolsHook", "exec")
+        ("SingleAgentHook", "on_tools_resp") | ("Tools", "exec")
             if output || method == "on_tools_resp" =>
         {
             decodes::<PluginToolValue>(value)
         }
-        ("ToolsHook", "exec") => decodes::<crate::ToolRequest>(value),
-        ("ToolsHook", "desc") => {
+        ("Tools", "exec") => decodes::<crate::ToolRequest>(value),
+        ("Tools", "desc") => {
             if output {
                 value.is_object()
             } else {
                 value.is_string()
             }
         }
-        ("ModelHook", "match_model") => {
-            if output {
-                decodes::<Vec<String>>(value)
-            } else {
-                value.is_string()
-            }
-        }
-        ("ModelHook", "exec") if !output => decodes::<CreateChatCompletionRequest>(value),
-        ("ModelHook", "exec") | ("SingleAgentHook", "on_model_resp") => {
+        ("Models", "exec") if !output => decodes::<CreateChatCompletionRequest>(value),
+        ("Models", "exec") | ("SingleAgentHook", "on_model_resp") => {
             match serde_json::from_value::<PluginModelValue>(value.clone()) {
                 Ok(PluginModelValue::Completed { response }) => {
                     decodes::<CreateChatCompletionResponse>(&response)
@@ -230,7 +232,7 @@ pub struct PluginInvoke {
     pub argument: Value,
     pub group: String,
     pub timeout_ms: u64,
-    pub model_members: Option<Vec<String>>,
+    pub selected_members: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ import json
 import struct
 from pathlib import Path
 from ._protocol import MAX_FRAME, validate, response, reject_constant
-from .config import inspect_config, normalize
+from .config import LEGACY_MOUNTS, inspect_config, normalize
 from .registration import ModuleLoader
 
 
@@ -30,7 +30,16 @@ def main() -> None:
                                payload["id"], source)
         result = response(message, config)
     except Exception as error:
-        result = response(message, code=400, msg=str(error))
+        msg = str(error)
+        for old, hint in LEGACY_MOUNTS.items():
+            names = (old, f"Chain{old}")
+            if (isinstance(error, ImportError)
+                    and error.name in ("fae_plugin", "fae_plugin.hooks", "fae_plugin.chain")
+                    and any(f"'{name}'" in msg for name in names)) or (
+                    getattr(error, "name", None) in names):
+                msg = f"plugin {payload['id']}: {hint}"
+                break
+        result = response(message, code=400, msg=msg)
     data = json.dumps(result, allow_nan=False).encode()
     if len(data) > MAX_FRAME:
         raise ValueError("Inspect response exceeds frame limit")

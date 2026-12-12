@@ -277,6 +277,90 @@ async fn coordinated_sub_agent_reuses_its_registered_definition() -> anyhow::Res
     Ok(())
 }
 
+#[cfg(feature = "python")]
+#[tokio::test]
+async fn plugin_hook_uses_the_delegated_agents_id() -> anyhow::Result<()> {
+    use fae_agent::plugin::{PluginManager, adapter::PluginAdapter};
+
+    let plugins = tempfile::tempdir()?;
+    let source = plugins.path().join("scope.py");
+    tokio::fs::write(
+        &source,
+        r#"
+from fae_plugin import SingleAgentHook
+def plugin_config():
+    return {"plugin_version":"1.0.0", "description":"Hook scopes", "fae_plugin_api_version":"0.4.0",
+            "mounts":[{"point":"SingleAgentHook","implementation":"Global"},
+                      {"point":"SingleAgentHook","agent_id":"par(ent)?","implementation":"Parent"},
+                      {"point":"SingleAgentHook","agent_id":"work(er)?","implementation":"Child"}]}
+class Global(SingleAgentHook):
+    async def on_prompt(self, ctx, value): return value + "\nROUTE_ALL"
+class Parent(SingleAgentHook):
+    async def on_prompt(self, ctx, value): return value + "\nROUTE_PARENT"
+class Child(SingleAgentHook):
+    async def on_prompt(self, ctx, value): return value + "\nROUTE_CHILD"
+"#,
+    )
+    .await?;
+    let manager = Arc::new(PluginManager::new(plugins.path()));
+    manager.install(&source).await?;
+    let hook = Arc::new(PluginAdapter::new(manager.clone()));
+    let (engine, home, _, calls) = fixture_with_hook(Some(hook)).await?;
+    let engine = engine.with_plugins(manager);
+    let (session, execution) = prepare_coordinated_agent(&engine, &home, "parent")?;
+    let execution_id = execution.execution_id.clone();
+    let mut events = session.subscribe();
+    let (env, _) = SingleAgentEnv::from_agent_id_with_user_id("parent", "delegate", "alice");
+    tokio::time::timeout(
+        Duration::from_secs(6),
+        crate::execute_session(&engine, execution, env.with_session_id("chat")),
+    )
+    .await??;
+    let finished = tokio::time::timeout(Duration::from_secs(6), async {
+        while let Some(event) = events.recv().await {
+            if let SessionControlEvent::Finished { outcome, .. } = event {
+                return Some(outcome);
+            }
+        }
+        None
+    })
+    .await?;
+    assert!(
+        matches!(finished, Some(ExecutionOutcome::Succeeded { .. })),
+        "{finished:?}"
+    );
+    assert_eq!(
+        session.execution(Some(&execution_id))?.status,
+        ExecutionStatus::Succeeded
+    );
+    let messages: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| {
+            (
+                call.ctx.scope().unwrap().agent_id.clone().unwrap(),
+                call.messages.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["parent", "worker", "parent"]
+    );
+    for (id, prompt) in messages {
+        assert!(prompt.contains("ROUTE_ALL"));
+        assert_eq!(prompt.contains("ROUTE_PARENT"), id == "parent");
+        assert_eq!(prompt.contains("ROUTE_CHILD"), id == "worker");
+    }
+    engine.exit().await?;
+    tokio::fs::remove_dir_all(home).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn coordinated_agent_steer_records_application_and_rejection() -> anyhow::Result<()> {
     for (query, expected) in [

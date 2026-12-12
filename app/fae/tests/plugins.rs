@@ -1,6 +1,12 @@
 use serde_json::Value;
 use std::{path::PathBuf, process::Output, time::Duration};
 
+const SINGLE_FILE: &str = r#"
+def plugin_config():
+    return {"plugin_version":"1.0.0","description":"CLI fixture",
+            "mounts":[{"point":"SingleAgentHook","implementation":"Demo"}]}
+"#;
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -33,10 +39,15 @@ impl Drop for Fixture {
 async fn plugin_cli_installs_shows_overwrites_and_uninstalls_without_starting_service() {
     let fixture = Fixture::new();
     let source = fixture.0.join("demo.py");
-    std::fs::write(&source, "raise RuntimeError('show must not import')").unwrap();
+    std::fs::write(&source, SINGLE_FILE).unwrap();
     let path = source.to_str().unwrap();
     let installed = fixture.run(&["plugin", "install", path]).await;
     assert!(installed.status.success(), "{installed:?}");
+    std::fs::write(
+        fixture.0.join("home/plugins/demo.py"),
+        "raise RuntimeError('show must not import')",
+    )
+    .unwrap();
     let shown = fixture.run(&["plugin", "show", "demo"]).await;
     assert!(shown.status.success(), "{shown:?}");
     let details: Value = serde_json::from_slice(&shown.stdout).unwrap();
@@ -50,7 +61,8 @@ async fn plugin_cli_installs_shows_overwrites_and_uninstalls_without_starting_se
     let default_shown = fixture.run(&["plugin", "show"]).await;
     assert!(default_shown.status.success(), "{default_shown:?}");
     assert_eq!(String::from_utf8(default_shown.stdout).unwrap(), text);
-    std::fs::write(&source, "replacement").unwrap();
+    let replacement = format!("{SINGLE_FILE}\n# replacement\n");
+    std::fs::write(&source, &replacement).unwrap();
     assert!(
         fixture
             .run(&["plugin", "install", path])
@@ -60,7 +72,7 @@ async fn plugin_cli_installs_shows_overwrites_and_uninstalls_without_starting_se
     );
     assert_eq!(
         std::fs::read_to_string(fixture.0.join("home/plugins/demo.py")).unwrap(),
-        "replacement"
+        replacement
     );
     let removed = fixture.run(&["plugin", "uninstall", "demo"]).await;
     assert!(removed.status.success(), "{removed:?}");
@@ -90,7 +102,8 @@ async fn directory_install_uses_declared_id_and_preserves_directory_name() {
     std::fs::create_dir(&source).unwrap();
     let declaration = serde_json::json!({
         "id":"demo", "plugin_version":"1.0.0", "description":"directory",
-        "engine":"py", "mounts":[{"point":"ToolsHook","implementation":"plugin.py:Demo"}]
+        "engine":"py", "fae_plugin_api_version":"0.4.0",
+        "mounts":[{"point":"Tools","name":"fae_demo__echo","implementation":"plugin.py:Demo"}]
     });
     std::fs::write(source.join("plugin.config"), declaration.to_string()).unwrap();
     std::fs::write(
@@ -111,8 +124,8 @@ async fn directory_install_uses_declared_id_and_preserves_directory_name() {
     let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown["demo"]["declaration"]["id"], "demo");
     assert_eq!(
-        shown["demo"]["declaration"]["mounts"][0]["channel"],
-        "fae_demo"
+        shown["demo"]["declaration"]["mounts"][0]["name"],
+        "fae_demo__echo"
     );
 
     // Reinstalling the same ID from another directory removes its former source.
@@ -135,6 +148,41 @@ async fn directory_install_uses_declared_id_and_preserves_directory_name() {
     assert!(installed.status.success(), "{installed:?}");
 
     let before = std::fs::read(&manifest).unwrap();
+    for (point, pattern, expected) in [
+        (
+            "Tools",
+            Some("["),
+            "plugin demo: Tools.name has invalid regex",
+        ),
+        ("Tools", None, "plugin demo: Tools.name"),
+        ("ModelHook", None, "migrate ModelHook to Models"),
+    ] {
+        let mut invalid = declaration.clone();
+        let mount = invalid["mounts"][0].as_object_mut().unwrap();
+        mount.insert("point".into(), point.into());
+        if let Some(pattern) = pattern {
+            mount.insert("name".into(), pattern.into());
+        } else {
+            mount.remove("name");
+        }
+        std::fs::write(replacement.join("plugin.config"), invalid.to_string()).unwrap();
+        let rejected = fixture
+            .run(&["plugin", "install", replacement.to_str().unwrap()])
+            .await;
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(expected),
+            "{rejected:?}"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &std::fs::read(fixture.0.join("home/plugins/Release-v2/plugin.config")).unwrap()
+            )
+            .unwrap(),
+            declaration,
+        );
+    }
     // A different ID must not overwrite another plugin's directory.
     let mut other = declaration.clone();
     other["id"] = "other".into();
@@ -165,7 +213,7 @@ async fn directory_install_uses_declared_id_and_preserves_directory_name() {
     assert_eq!(std::fs::read(&manifest).unwrap(), before);
     // Switching the same ID between directory and file sources replaces the old path.
     let file = fixture.0.join("demo.py");
-    std::fs::write(&file, "replacement").unwrap();
+    std::fs::write(&file, SINGLE_FILE).unwrap();
     let installed = fixture
         .run(&["plugin", "install", file.to_str().unwrap()])
         .await;
@@ -182,6 +230,23 @@ async fn directory_install_uses_declared_id_and_preserves_directory_name() {
     let removed = fixture.run(&["plugin", "uninstall", "demo"]).await;
     assert!(removed.status.success(), "{removed:?}");
     assert!(fixture.0.join("home/plugins/Release-v2/plugin.py").exists());
+}
+
+#[tokio::test]
+async fn single_file_install_explains_removed_python_base() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join("legacy.py");
+    std::fs::write(&source, "from fae_plugin import ChainToolsHook\n").unwrap();
+    let rejected = fixture
+        .run(&["plugin", "install", source.to_str().unwrap()])
+        .await;
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("plugin legacy: migrate ToolsHook to Tools"),
+        "{rejected:?}"
+    );
+    assert!(!fixture.0.join("home/plugins/legacy.py").exists());
 }
 
 #[tokio::test]
@@ -288,11 +353,22 @@ async fn invalid_installed_plugin_fails_foreground_and_background_service_start(
     let fixture = Fixture::new();
     let source = fixture.0.join("broken");
     std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(source.join("plugin.config"), r#"{"id":"broken"}"#).unwrap();
+    let mut declaration = serde_json::json!({
+        "id":"broken", "engine":"py", "plugin_version":"1.0.0", "description":"Startup test",
+        "fae_plugin_api_version":"0.4.0",
+        "mounts":[{"point":"Tools","name":"demo","implementation":"plugin.py:Demo"}],
+    });
+    std::fs::write(source.join("plugin.config"), declaration.to_string()).unwrap();
     let installed = fixture
         .run(&["plugin", "install", source.to_str().unwrap()])
         .await;
     assert!(installed.status.success(), "{installed:?}");
+    declaration["mounts"][0]["name"] = "[".into();
+    std::fs::write(
+        fixture.0.join("home/plugins/broken/plugin.config"),
+        declaration.to_string(),
+    )
+    .unwrap();
     // Old state is irrelevant, even if it contains invalid data.
     std::fs::create_dir_all(fixture.0.join("home/plugin-state")).unwrap();
     std::fs::write(

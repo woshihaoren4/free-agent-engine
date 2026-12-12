@@ -4,9 +4,8 @@ FAE Agent Engine 的类型化 Python 插件 SDK，支持 Plan、Runtime，以及
 以及执行上下文读取、Session 输出和子调用。
 
 需要 Python 3.10 或更新版本。SDK 的发行版本与插件 API 版本分别管理；
-SDK 版本为 `0.5.0`；Plan/Runtime 声明插件 API `0.3.0`，
-既有 Hook 声明 `0.2.0`。传输协议固定为 `api_version: "0.1.0"`，
-需要对应版本的 FAE 宿主。
+SDK 版本为 `0.6.0`；`Tools`、`Models` 和按正则匹配的 `SingleAgentHook` 使用插件 API `0.4.0`。
+Plan/Runtime 可继续使用 `0.3.0`。传输协议仍为 `api_version: "0.1.0"`，宿主需与 SDK 一起升级。
 
 ## 安装
 
@@ -34,12 +33,12 @@ from fae_plugin import Context, SingleAgentHook, TextContent
 def plugin_config() -> dict:
     return {
         "plugin_version": "1.0.0",
-        "fae_plugin_api_version": "0.2.0",
+        "fae_plugin_api_version": "0.4.0",
         "description": "清理输入并补充项目规范",
         "mounts": [{
             "point": "SingleAgentHook",
             "implementation": "ProjectContext",
-            "agent_id": "fae",
+            "agent_id": "fae(-[a-z0-9]+)?",
         }],
     }
 
@@ -63,6 +62,10 @@ fae agent --agent-id fae
 
 目录插件通过 `plugin.config` 声明挂载点，`implementation` 使用
 `plugin.py:ClassName` 格式；单文件插件通过同步的 `plugin_config()` 返回配置。
+工具和模型分别在挂载声明中填写 `name`，例如 `"fae_echo_tools__echo"` 或
+`"plugin:http_model/(default|fast)"`。宿主按 Rust 正则匹配完整名称，插件接收选中的调用。
+Agent 配置填写可调用的具体名称；可直接参考 [回显工具](examples/echo_tools/) 和
+[HTTP 模型](examples/http_model/)。
 
 ## 主要接口
 
@@ -77,9 +80,9 @@ fae agent --agent-id fae
   `stream_next(id)` 消费、`stream_close(id)` 关闭。Plan 发布流结果时使用
   `await self.ctx.complete(result, streams=[id])`，将租约转交接收方。
 - `SingleAgentHook`：处理输入、提示词、记忆、历史、模型请求与响应、工具请求与响应。
-- `ToolsHook`：实现 `desc` 和 `exec`，提供工具描述和执行结果。
-- `ModelHook`：实现 `match_model` 和 `exec`，提供模型响应。
-- `ChainSingleAgentHook`、`ChainToolsHook`、`ChainModelHook`：通过 `HookNext`
+- `Tools`：实现 `desc` 和 `exec`，提供工具描述和执行结果。
+- `Models`：实现 `exec`，返回完整模型结果或流。
+- `ChainSingleAgentHook`、`ChainTools`、`ChainModels`：通过 `HookNext`
   将调用传给后续插件，配置 `registration_mode: "chain"`。
 - `Context`：通过 `read_summary()` 和 `export_context()` 读取公共上下文；
   `execution_id` 和 `invocation_id` 标识当前调用。

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
-from fae_plugin import ChainToolsHook, Context, HookNext, TextContent, ToolRequest, ToolResponse
+from fae_plugin import ChainTools, Context, HookNext, TextContent, ToolRequest, ToolResponse
 
 
 def chart_data(arguments: dict[str, Any]) -> tuple[list[str | int | float], list[float]]:
@@ -108,11 +108,9 @@ def render_line_chart(arguments: dict[str, Any], workspace: str | None) -> dict[
     return {"path": str(output), "points": len(x), "width": width, "height": height}
 
 
-class Table2Tool(ChainToolsHook):
+class Table2Tool(ChainTools):
     async def desc(self, ctx: Context, tool_name: str, *,
                    next: HookNext[str, dict[str, Any]]) -> dict[str, Any]:
-        if tool_name != f"{self.channel()}__line_chart":
-            return await next(tool_name)
         return {
             "name": tool_name,
             "description": (
@@ -139,8 +137,6 @@ class Table2Tool(ChainToolsHook):
 
     async def exec(self, ctx: Context, request: ToolRequest, *,
                    next: HookNext[ToolRequest, ToolResponse]) -> ToolResponse:
-        if request.tool_name != f"{self.channel()}__line_chart":
-            return await next(request)
         arguments = request.arguments_json()
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be an object")

@@ -483,8 +483,11 @@ fae --workspace /absolute/path/to/workspace agent --agent-id reviewer --session-
 finished 在子调用、插件流与 Worker 资源完成清理后发布。多个客户端可订阅同一
 Session，断开连接不取消任务；完成结果可重复读取，服务重启不会恢复执行或自动重跑。
 
-Python SDK 发行版本为 `0.4.0`。Hook 的插件声明 API 为 `0.2.0`，Plan/Runtime 为 `0.3.0`，
-与公共协议版本分别管理。`fae plugin install/show/uninstall` 管理同一 home 的插件；
+Python SDK 发行版本为 `0.6.0`。`Tools`、`Models` 和使用正则的 `SingleAgentHook` 声明
+插件 API `0.4.0`；既有 Plan/Runtime 仍可用 `0.3.0`。`Tools.name` 匹配完整工具名，
+`Agent.tools` 仍列具体名称。MCP 的 `<server>__<tool>` 是独立的工具命名规则。
+`model.model` 填具体模型名，由宿主与 `Models.name` 匹配。公共协议版本仍为 `0.1.0`。
+`fae plugin install/show/uninstall` 管理同一 home 的插件；
 安装、覆盖和卸载在服务运行时生效，当前执行继续使用原插件快照。
 插件 `session.send(content)` 输出独立 Content 通知，不写入模型历史或输入邮箱；
 输出携带 execution/invocation/output ID，客户端按来源及分支区分。

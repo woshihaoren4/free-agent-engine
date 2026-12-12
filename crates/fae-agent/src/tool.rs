@@ -245,7 +245,8 @@ impl ToolResponse {
 
 #[async_trait::async_trait]
 pub trait Tools: std::fmt::Debug + Send + Sync + 'static {
-    fn channel(&self) -> &str;
+    /// The nonempty, unique, complete names implemented by this provider.
+    fn toolsets(&self) -> Vec<&str>;
     async fn desc(&self, ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value>;
     async fn exec(&self, ctx: &Ctx, req: ToolRequest) -> anyhow::Result<ToolResponse>;
 }

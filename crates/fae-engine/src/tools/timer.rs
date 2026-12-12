@@ -1,6 +1,4 @@
-use super::{
-    DEFAULT_CHANNEL, TIMER, effective_tool_name, ok_json, request_tool_name, unsupported_tool,
-};
+use super::{TIMER, effective_tool_name, ok_json, request_tool_name, unsupported_tool};
 use fae_agent::{
     Ctx, TaskMeta, TaskReq, TaskType, TimerRequest, TimerResponse, ToolRequest, ToolResponse, Tools,
 };
@@ -10,8 +8,8 @@ use serde_json::{Value, json};
 pub struct TimerTool;
 #[async_trait::async_trait]
 impl Tools for TimerTool {
-    fn channel(&self) -> &str {
-        DEFAULT_CHANNEL
+    fn toolsets(&self) -> Vec<&str> {
+        vec![TIMER]
     }
     async fn desc(&self, _ctx: &Ctx, tool_name: &str) -> anyhow::Result<Value> {
         if effective_tool_name(tool_name) != TIMER {
