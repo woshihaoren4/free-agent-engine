@@ -292,6 +292,8 @@ fae server show
 `service_ready`、`active`、`undelivered` 和 `last_error`。
 `queued` 是尚处于接收状态的持久化记录数，不代表存在等待执行队列。
 
+网关异常退出时，按 PID 和内部收件记录 ID 对照 `topic_create` 的 `start`、`returned`、`failed` 阶段。`returned` 表示 SDK 调用已返回，话题仍要通过网关校验。Unix 上的 `lark fatal ... signal=SIGABRT` 标记进程异常终止，具体原因看前面的运行时诊断。前台模式直接查看标准错误。
+
 | 现象 | 检查与处理 |
 | --- | --- |
 | 配置校验失败 | 检查 JSON、`version`、占位符、未知字段、数值范围、Agent config/prompt 和引用依赖 |

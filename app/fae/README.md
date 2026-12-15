@@ -168,6 +168,11 @@ fae lark status
 fae lark stop           # Leaves the shared Agent service running
 ```
 
+For unexpected exits, check `<FAE_HOME>/lark/gateway.log` (stderr in foreground
+mode). Match `topic_create` lines by PID and receipt ID to see whether a Feishu
+request returned. On Unix, `lark fatal ... signal=SIGABRT` marks an abort; check
+the preceding runtime diagnostics for the cause.
+
 The JSON configuration is private (0600 on Unix). `app_key` is accepted as
 an alias for `app_id`. `workspace` must resolve to an existing absolute
 directory. Use `--fae-home`/`FAE_HOST` to change the home. Edit the configuration

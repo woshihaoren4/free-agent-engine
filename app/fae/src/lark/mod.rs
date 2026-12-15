@@ -1,6 +1,8 @@
 mod card;
 pub mod config;
 mod content;
+#[cfg(unix)]
+mod crash;
 pub mod hook;
 pub mod identity;
 mod inbound;
@@ -26,6 +28,11 @@ pub async fn run(home: PathBuf) -> anyhow::Result<()> {
     lifecycle::prepare(&home)?;
     let _lock = FileLock::try_acquire(&home.join("lark/gateway.lock"))?
         .ok_or_else(|| anyhow::anyhow!("Lark gateway already running"))?;
+    #[cfg(unix)]
+    if let Err(error) = crash::install() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "Lark crash log unavailable: {error}");
+    }
     let config = config::Config::load(&home)?;
     config.check_agent(&home).await?;
     crate::app::daemon::ensure(&home).await?;
