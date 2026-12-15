@@ -70,7 +70,13 @@ mod tests {
                     .build()
                     .unwrap();
                 runtime.block_on(async {
-                    tokio::spawn(async { exhaust_stack(0) }).await.unwrap();
+                    tokio::spawn(async {
+                        crate::lark::thread::TopicCreateAttempt::new("synthetic", 1)
+                            .log(format_args!("reply_request_start"));
+                        exhaust_stack(0);
+                    })
+                    .await
+                    .unwrap();
                 });
             }
             _ => panic!("unknown crash test mode"),
@@ -121,8 +127,22 @@ mod tests {
     #[test]
     fn tokio_stack_overflow_preserves_rust_diagnostics_and_adds_marker() {
         let stderr = crash_output("stack");
+        let stage = stderr.find("lark topic_create").expect(&stderr);
         let overflow = stderr.find("stack overflow, aborting").expect(&stderr);
         let marker = stderr.find("lark fatal").expect(&stderr);
-        assert!(overflow < marker, "{stderr}");
+        assert!(stage < overflow && overflow < marker, "{stderr}");
+        let stage_line = stderr[stage..].lines().next().unwrap();
+        assert!(
+            stage_line.ends_with("phase=reply_request_start"),
+            "{stderr}"
+        );
+        let tid = stage_line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("tid="))
+            .expect(&stderr);
+        assert!(
+            stderr.contains(&format!("({tid}) has overflowed its stack")),
+            "{stderr}"
+        );
     }
 }

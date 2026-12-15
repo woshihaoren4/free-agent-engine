@@ -292,7 +292,18 @@ fae server show
 `service_ready`、`active`、`undelivered` 和 `last_error`。
 `queued` 是尚处于接收状态的持久化记录数，不代表存在等待执行队列。
 
-网关异常退出时，按 PID 和内部收件记录 ID 对照 `topic_create` 的 `start`、`returned`、`failed` 阶段。`returned` 表示 SDK 调用已返回，话题仍要通过网关校验。Unix 上的 `lark fatal ... signal=SIGABRT` 标记进程异常终止，具体原因看前面的运行时诊断。前台模式直接查看标准错误。
+网关异常退出时，按 `pid`、内部收件记录 `receipt` 和尝试次数 `attempt` 串联 `topic_create` 日志。Linux 的 `tid` 可与 Rust 栈溢出诊断里的线程号对照；异步任务前后可能由不同线程执行。
+
+| 阶段 | 含义 |
+| --- | --- |
+| `start` | 开始创建话题。 |
+| `reply_request_start` | 即将调用飞书 SDK；若没有后续响应日志，不能据此判断飞书是否收到了请求。 |
+| `reply_response_received` | SDK 已返回 HTTP 响应，`http_status` 是状态码，响应体尚未解析。 |
+| `reply_result_parsed` | 已解析成功回复，`metadata_missing` 表示是否需要补查话题元数据。 |
+| `metadata_lookup_start` / `metadata_lookup_returned` / `metadata_lookup_failed` | 元数据补查开始、返回或失败。 |
+| `returned` / `failed` | 话题创建调用返回成功或错误；`returned` 不代表绑定已通过校验或写入。 |
+
+Unix 上的 `lark fatal ... signal=SIGABRT` 标记进程异常终止，具体原因看前面的运行时诊断。日志只记录阶段，不包含调用栈。前台模式直接查看标准错误。
 
 | 现象 | 检查与处理 |
 | --- | --- |

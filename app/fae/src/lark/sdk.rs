@@ -1,4 +1,4 @@
-use super::config::Config;
+use super::{config::Config, thread::TopicCreateAttempt};
 use larksuite_oapi_sdk_rs::service::im::v1::{
     CreateMessageReactionReqBody, CreateMessageReqBody, Emoji, GetMessageResourceDownloadQuery,
     ReplyMessageReqBody,
@@ -105,20 +105,38 @@ impl Sdk {
         tokio::time::sleep_until(*next).await;
         *next = Instant::now() + Duration::from_millis(220);
     }
-    pub async fn raw(
+    pub fn raw<'a>(
+        &'a self,
+        method: http::Method,
+        path: &'a str,
+        body: Option<Value>,
+    ) -> impl Future<Output = anyhow::Result<Value>> + 'a {
+        self.raw_with_topic(method, path, body, None)
+    }
+    async fn raw_with_topic(
         &self,
         method: http::Method,
         path: &str,
         body: Option<Value>,
+        topic: Option<TopicCreateAttempt<'_>>,
     ) -> anyhow::Result<Value> {
         let mut req = ApiReq::new(method, path);
         req.supported_access_token_types = vec![AccessTokenType::Tenant];
         req.body = body.as_ref().map(ReqBody::json).transpose()?;
         self.pace().await;
+        if let Some(topic) = topic {
+            topic.log(format_args!("reply_request_start"));
+        }
         let response = self
             .client
             .raw_request(&req, &RequestOption::default())
             .await?;
+        if let Some(topic) = topic {
+            topic.log(format_args!(
+                "reply_response_received http_status={}",
+                response.status_code
+            ));
+        }
         let value: Value = serde_json::from_slice(&response.raw_body)?;
         if let Some(delay) = response
             .header
@@ -341,13 +359,14 @@ impl Sdk {
             name: None,
         })
     }
-    pub async fn thread_reply(
+    pub(super) async fn thread_reply(
         &self,
         message: &str,
         chat: &str,
         kind: &str,
         content: String,
         uuid: &str,
+        topic: Option<TopicCreateAttempt<'_>>,
     ) -> anyhow::Result<MessageResource> {
         anyhow::ensure!(
             super::identity::valid_thread(message),
@@ -355,16 +374,35 @@ impl Sdk {
         );
         self.chat_pace(chat).await;
         let value = self
-            .raw(
+            .raw_with_topic(
                 http::Method::POST,
                 &format!("/open-apis/im/v1/messages/{message}/reply"),
                 Some(json!({"content":content,"msg_type":kind,"reply_in_thread":true,"uuid":uuid})),
+                topic,
             )
             .await?;
         let mut result = MessageResource::parse(&value["data"])?;
-        if result.thread_id.is_empty() || result.chat_id.is_empty() || result.root_id.is_empty() {
+        let metadata_missing =
+            result.thread_id.is_empty() || result.chat_id.is_empty() || result.root_id.is_empty();
+        if let Some(topic) = topic {
+            topic.log(format_args!(
+                "reply_result_parsed metadata_missing={metadata_missing}"
+            ));
+        }
+        if metadata_missing {
             // Preserve the returned ID even if metadata lookup is temporarily unavailable.
-            if let Ok(queried) = self.message(&result.message_id).await {
+            if let Some(topic) = topic {
+                topic.log(format_args!("metadata_lookup_start"));
+            }
+            let queried = self.message(&result.message_id).await;
+            if let Some(topic) = topic {
+                if queried.is_ok() {
+                    topic.log(format_args!("metadata_lookup_returned"));
+                } else {
+                    topic.log(format_args!("metadata_lookup_failed"));
+                }
+            }
+            if let Ok(queried) = queried {
                 result = queried;
             }
         }
@@ -406,7 +444,14 @@ impl Sdk {
             &record.reply_anchor_message_id
         };
         let result = self
-            .thread_reply(anchor, &record.binding.chat_id, kind, content.clone(), uuid)
+            .thread_reply(
+                anchor,
+                &record.binding.chat_id,
+                kind,
+                content.clone(),
+                uuid,
+                None,
+            )
             .await;
         let mut reply = match result {
             Ok(reply) => reply,
@@ -438,8 +483,15 @@ impl Sdk {
                 let replacement = replacement
                     .ok_or_else(|| anyhow::anyhow!("No live anchor in the bound thread"))?;
                 store.update(id, |r| r.reply_anchor_message_id = replacement.clone())?;
-                self.thread_reply(&replacement, &record.binding.chat_id, kind, content, uuid)
-                    .await?
+                self.thread_reply(
+                    &replacement,
+                    &record.binding.chat_id,
+                    kind,
+                    content,
+                    uuid,
+                    None,
+                )
+                .await?
             }
             Err(error) => return Err(error),
         };

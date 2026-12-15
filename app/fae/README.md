@@ -169,9 +169,11 @@ fae lark stop           # Leaves the shared Agent service running
 ```
 
 For unexpected exits, check `<FAE_HOME>/lark/gateway.log` (stderr in foreground
-mode). Match `topic_create` lines by PID and receipt ID to see whether a Feishu
-request returned. On Unix, `lark fatal ... signal=SIGABRT` marks an abort; check
-the preceding runtime diagnostics for the cause.
+mode). Group `topic_create` lines by PID, receipt ID, and attempt to see how far
+the request progressed: entering the SDK, receiving an HTTP response, parsing
+the reply, or looking up missing thread metadata. On Linux, `tid` is the system
+thread ID at each log point. On Unix, `lark fatal ... signal=SIGABRT` marks an
+abort; check the preceding runtime diagnostics for the cause.
 
 The JSON configuration is private (0600 on Unix). `app_key` is accepted as
 an alias for `app_id`. `workspace` must resolve to an existing absolute

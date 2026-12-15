@@ -6,7 +6,7 @@
 
 `fae lark init` 创建 `<home>/lark.config`；填写 `app_id`、`app_secret`、`tenant_key`、`agent_id`，并确认 `workspace` 是可用目录（默认 `~`）。用 `fae lark check` 检查配置及 Agent 依赖，`check --online` 额外检查机器人凭据，`show` 隐去密钥。通过 `start`、`status`、`stop` 管理进程。完整命令见 [CLI 文档](../../app/fae/README.md#feishu-gateway)。
 
-后台日志写入 `<home>/lark/gateway.log`，前台日志写入标准错误。`topic_create` 记录话题创建请求的时间、PID、内部收件记录 ID、尝试次数和阶段，不含消息正文或凭据。Unix 上收到 `SIGABRT` 时，网关会尝试写入 `lark fatal` 标记；具体原因看此前的运行时诊断，例如 `stack overflow, aborting`。`SIGKILL` 无法由进程记录。
+后台日志写入 `<home>/lark/gateway.log`，前台日志写入标准错误。`topic_create` 记录话题创建请求的时间、PID、内部收件记录 ID、尝试次数和阶段；Linux 额外记录当前系统线程号 `tid`。按 PID、收件记录 ID 和尝试次数串联日志，可区分进入 SDK、收到 HTTP 响应、解析回复和补查话题元数据。日志不含消息正文或凭据。Unix 上收到 `SIGABRT` 时，网关会尝试写入 `lark fatal` 标记；具体原因看此前的运行时诊断，例如 `stack overflow, aborting`。`SIGKILL` 无法由进程记录。
 
 `user_id_whitelist` 采用发送者的 `open_id`；省略或 `null` 表示不限，空数组表示全部拒绝。`fae lark whitelist add/remove/set/reload` 可在线更新后续准入。其他租户和机器人消息被忽略，群聊中无论是否在话题内都必须真实 @ 当前机器人。
 

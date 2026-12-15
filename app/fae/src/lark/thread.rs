@@ -4,17 +4,38 @@ use super::{
     store::{Record, ThreadState},
 };
 use serde_json::json;
-use std::{io::Write, time::Duration};
+use std::{fmt, io::Write, time::Duration};
 
 const DEDUP_WINDOW_MS: i64 = 3_600_000;
 
-fn log_create_attempt(id: &str, attempt: usize, phase: &str) {
-    let _ = writeln!(
-        std::io::stderr(),
-        "{} lark topic_create pid={} receipt={id} attempt={attempt} phase={phase}",
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        std::process::id(),
-    );
+#[derive(Clone, Copy)]
+pub(super) struct TopicCreateAttempt<'a> {
+    receipt: &'a str,
+    attempt: usize,
+}
+
+impl<'a> TopicCreateAttempt<'a> {
+    pub(super) fn new(receipt: &'a str, attempt: usize) -> Self {
+        Self { receipt, attempt }
+    }
+
+    pub(super) fn log(self, phase: fmt::Arguments<'_>) {
+        // A future can resume on a different worker; sample the TID here.
+        #[cfg(target_os = "linux")]
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        #[cfg(target_os = "linux")]
+        let tid_field = format_args!(" tid={tid}");
+        #[cfg(not(target_os = "linux"))]
+        let tid_field = "";
+        let line = format!(
+            "{} lark topic_create pid={} receipt={} attempt={}{tid_field} phase={phase}\n",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            std::process::id(),
+            self.receipt,
+            self.attempt,
+        );
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
 }
 
 fn ready(gateway: &Gateway, id: &str, message: MessageResource) -> anyhow::Result<Record> {
@@ -119,7 +140,8 @@ pub async fn resolve(gateway: &Gateway, id: &str) -> anyhow::Result<Record> {
     let mut last_error = None;
     let mut uncertain = had_attempt;
     for attempt in 0..3 {
-        log_create_attempt(id, attempt + 1, "start");
+        let topic = TopicCreateAttempt::new(id, attempt + 1);
+        topic.log(format_args!("start"));
         let result = gateway
             .sdk
             .thread_reply(
@@ -129,13 +151,14 @@ pub async fn resolve(gateway: &Gateway, id: &str) -> anyhow::Result<Record> {
                 json!({"zh_cn":{"title":"","content":[[{"tag":"emotion","emoji_type":"Typing"}]]}})
                     .to_string(),
                 &record.thread_create_uuid,
+                Some(topic),
             )
             .await;
-        log_create_attempt(
-            id,
-            attempt + 1,
-            if result.is_ok() { "returned" } else { "failed" },
-        );
+        if result.is_ok() {
+            topic.log(format_args!("returned"));
+        } else {
+            topic.log(format_args!("failed"));
+        }
         match result {
             Ok(message) => {
                 uncertain = true;
