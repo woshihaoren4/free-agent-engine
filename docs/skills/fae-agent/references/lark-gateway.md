@@ -292,6 +292,8 @@ fae server show
 `service_ready`、`active`、`undelivered` 和 `last_error`。
 `queued` 是尚处于接收状态的持久化记录数，不代表存在等待执行队列。
 
+前台和后台网关进程均使用 4 MiB 的 Tokio 工作线程栈，为飞书 SDK 新建连接留出空间；该设置无需配置，也不影响共享服务。
+
 网关异常退出时，按 `pid`、内部收件记录 `receipt` 和尝试次数 `attempt` 串联 `topic_create` 日志。Linux 的 `tid` 可与 Rust 栈溢出诊断里的线程号对照；异步任务前后可能由不同线程执行。
 
 | 阶段 | 含义 |

@@ -168,6 +168,11 @@ fae lark status
 fae lark stop           # Leaves the shared Agent service running
 ```
 
+The gateway uses a 4 MiB Tokio worker stack to allow for the SDK's connection
+setup, including when it refreshes a tenant token. The same setting applies
+to foreground mode and the child launched in the background. The shared Agent
+service and other CLI commands keep the default stack.
+
 For unexpected exits, check `<FAE_HOST>/lark/gateway.log` (stderr in foreground
 mode). Group `topic_create` lines by PID, receipt ID, and attempt to see how far
 the request progressed: entering the SDK, receiving an HTTP response, parsing
