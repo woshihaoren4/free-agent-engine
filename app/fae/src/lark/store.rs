@@ -2,7 +2,7 @@ use super::card::Card;
 use crate::session_host::LarkPrincipal as SessionBinding;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -370,14 +370,15 @@ impl Store {
         Ok(())
     }
     pub async fn admission(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.admissions
+        let receipt = self
+            .admissions
             .lock()
             .await
             .entry(id.to_owned())
             .or_default()
-            .clone()
-            .lock_owned()
-            .await
+            .clone();
+        // A waiter for this receipt must not block admission of its predecessors.
+        receipt.lock_owned().await
     }
     pub fn pending(&self) -> Vec<Record> {
         let mut records: Vec<_> = self
@@ -415,9 +416,12 @@ impl Store {
         })
     }
     /// Root admission precedes followups even if the creation response is still in flight.
-    pub fn predecessors(&self, record: &Record) -> Vec<Record> {
-        let mut result: Vec<_> = self
-            .records
+    pub fn next_predecessor(&self, record: &Record, admitted: &HashSet<String>) -> Option<String> {
+        if record.session_mapping_version != 2 || record.inbound_thread_id.is_empty() {
+            return None;
+        }
+        let is_root = |r: &Record| r.message_id == record.root_id && r.inbound_thread_id.is_empty();
+        self.records
             .lock()
             .unwrap()
             .values()
@@ -429,18 +433,14 @@ impl Store {
                     && r.binding.chat_id == record.binding.chat_id
                     && r.binding.user_id == record.binding.user_id
                     && r.outcome.is_none()
-                    && ((!record.inbound_thread_id.is_empty()
-                        && r.message_id == record.root_id
-                        && r.inbound_thread_id.is_empty())
-                        || (!record.inbound_thread_id.is_empty()
-                            && !record.binding.thread_id.is_empty()
+                    && !admitted.contains(&r.id)
+                    && (is_root(r)
+                        || (!record.binding.thread_id.is_empty()
                             && r.binding.thread_id == record.binding.thread_id
                             && r.received_seq < record.received_seq))
             })
-            .cloned()
-            .collect();
-        result.sort_by_key(|r| (r.received_seq, r.created, r.id.clone()));
-        result
+            .min_by_key(|r| (!is_root(r), r.received_seq, r.created, r.id.as_str()))
+            .map(|r| r.id.clone())
     }
 
     pub fn bind_thread(

@@ -8,6 +8,8 @@
 
 后台日志写入 `<home>/lark/gateway.log`，前台日志写入标准错误。`topic_create` 记录话题创建请求的时间、PID、内部收件记录 ID、尝试次数和阶段；Linux 额外记录当前系统线程号 `tid`。按 PID、收件记录 ID 和尝试次数串联日志，可区分进入 SDK、收到 HTTP 响应、解析回复和补查话题元数据。日志不含消息正文或凭据。Unix 上收到 `SIGABRT` 时，网关会尝试写入 `lark fatal` 标记；具体原因看此前的运行时诊断，例如 `stack overflow, aborting`。`SIGKILL` 无法由进程记录。
 
+`fae lark start` 与 `fae restart` 启动后台网关时，仅在调用者未设置 `RUST_BACKTRACE` 的情况下为网关子进程设为 `1`；显式值（如 `0` 或 `full`）原样保留。普通 panic 的回溯通过 stderr 写入 `<FAE_HOST>/lark/gateway.log`。栈溢出会直接 abort，不经过 panic hook，因此该设置不会为栈溢出生成回溯。不会自动启用 core dump，避免将进程内的密钥写入磁盘。
+
 `user_id_whitelist` 采用发送者的 `open_id`；省略或 `null` 表示不限，空数组表示全部拒绝。`fae lark whitelist add/remove/set/reload` 可在线更新后续准入。其他租户和机器人消息被忽略，群聊中无论是否在话题内都必须真实 @ 当前机器人。
 
 ## 输入与话题
