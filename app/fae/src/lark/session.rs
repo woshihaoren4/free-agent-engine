@@ -2,11 +2,16 @@ use super::{
     config::Config,
     identity, output,
     sdk::Sdk,
-    store::{State, Store},
+    store::{Record, State, Store},
 };
 use crate::{app::client::Client, session_command::mode_request};
 use fae_agent::{AgentMode, ExecutionOptions, PlanTarget, RequestId, protocol::*};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 
 struct Owner {
@@ -138,16 +143,96 @@ impl Gateway {
         Ok(())
     }
     async fn process(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
-        let _admission = self.store.admission(id).await;
-        let mut record = self.store.get(id);
-        if record.outcome.is_some() {
+        let mut admission = self.store.admission(id).await;
+        let Some(mut record) = self.prepare_admission(id).await? else {
             return Ok(());
+        };
+        // Both live dispatch and recovery order admission, not execution completion.
+        // Keep suspended receipts and their guards on the heap.
+        let mut parents = Vec::new();
+        let mut admitted = HashSet::new();
+        let mut blocked = false;
+        loop {
+            let receipt = record.id.clone();
+            let result = if blocked {
+                self.store
+                    .update(&record.id, |r| {
+                        r.last_error = Some("话题首条消息仍待确认；本次暂不提交".into())
+                    })
+                    .map(|_| ())
+            } else if let Some(previous) = self.store.next_predecessor(&record, &admitted) {
+                // Edges lead to an older receipt or to a root with no predecessors.
+                let previous_admission = self.store.admission(&previous).await;
+                let predecessor = self.store.get(&previous);
+                let confirmation = if predecessor.message_id == record.root_id
+                    && !record.binding.thread_id.is_empty()
+                {
+                    super::thread::confirm_root_event(self, &previous, &record)
+                } else {
+                    Ok(())
+                };
+                match confirmation {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        match self.prepare_admission(&previous).await {
+                            Ok(Some(prepared)) => {
+                                parents.push((record, admission));
+                                record = prepared;
+                                admission = previous_admission;
+                            }
+                            result => {
+                                blocked = self.complete_predecessor(
+                                    &previous,
+                                    result.map(|_| ()),
+                                    &mut admitted,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                self.admit(&receipt, record).await
+            };
+            let Some((parent, parent_admission)) = parents.pop() else {
+                return result;
+            };
+            blocked = self.complete_predecessor(&receipt, result, &mut admitted);
+            record = parent;
+            admission = parent_admission;
+        }
+    }
+
+    fn complete_predecessor(
+        &self,
+        id: &str,
+        result: anyhow::Result<()>,
+        admitted: &mut HashSet<String>,
+    ) -> bool {
+        if let Err(error) = result {
+            self.fail(id, &format!("{error:#}"));
+        }
+        let record = self.store.get(id);
+        let blocked = record.outcome.is_none() && record.state == State::Received;
+        if !blocked {
+            // In particular a running receipt may still have no outcome. Do not
+            // recover it again while admitting the rest of this traversal.
+            admitted.insert(id.to_owned());
+        }
+        blocked
+    }
+
+    async fn prepare_admission(&self, id: &str) -> anyhow::Result<Option<Record>> {
+        let record = self.store.get(id);
+        if record.outcome.is_some() {
+            return Ok(None);
         }
         anyhow::ensure!(!*self.stopping.borrow(), "网关已停止");
         // Apply the current policy to both live input and recovered receipts,
         // before creating a thread, opening a session, or executing commands.
         if !self.whitelist.allows_user(&record.binding.user_id) {
-            return self.notice(id, "权限不足".into());
+            self.notice(id, "权限不足".into())?;
+            return Ok(None);
         }
         if let Some(error) = &record.rejection {
             anyhow::bail!("{error}");
@@ -157,7 +242,10 @@ impl Gateway {
         {
             let query = match query {
                 Ok(query) => query,
-                Err(error) => return self.notice(id, error.to_string()),
+                Err(error) => {
+                    self.notice(id, error.to_string())?;
+                    return Ok(None);
+                }
             };
             let server = crate::app::daemon::discover(&self.home)
                 .await?
@@ -170,45 +258,34 @@ impl Gateway {
                     &self.config.agent_id,
                 )
                 .await?;
-            return self.notice(id, text);
+            self.notice(id, text)?;
+            return Ok(None);
         }
+        if record.session_mapping_version == 2
+            && record.inbound_thread_id.is_empty()
+            && record.thread_create_attempt.is_none()
+        {
+            let command = record.text.trim();
+            if matches!(command, "/help" | "/session -h" | "/session --help") {
+                self.notice(id, thread_help().into())?;
+                return Ok(None);
+            }
+            if let Some(Err(error)) = mode_request(command) {
+                self.notice(id, error.to_string())?;
+                return Ok(None);
+            }
+            if command.starts_with('/') && mode_request(command).is_none() {
+                self.notice(id, "请在对应话题中发送命令；在话题外发送普通消息会开始新会话。使用 /help 查看帮助。".into())?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(record))
+    }
+
+    async fn admit(self: &Arc<Self>, id: &str, mut record: Record) -> anyhow::Result<()> {
         let thread_mode = record.session_mapping_version == 2;
         if thread_mode {
             let command = record.text.trim().to_owned();
-            if record.inbound_thread_id.is_empty() && record.thread_create_attempt.is_none() {
-                if matches!(
-                    command.as_str(),
-                    "/help" | "/session -h" | "/session --help"
-                ) {
-                    return self.notice(id, thread_help().into());
-                }
-                if let Some(Err(error)) = mode_request(&command) {
-                    return self.notice(id, error.to_string());
-                }
-                if command.starts_with('/') && mode_request(&command).is_none() {
-                    return self.notice(id, "请在对应话题中发送命令；在话题外发送普通消息会开始新会话。使用 /help 查看帮助。".into());
-                }
-            }
-            // Only admission is ordered; each predecessor returns once input has
-            // been accepted, rather than waiting for its agent round to finish.
-            for predecessor in self.store.predecessors(&record) {
-                if predecessor.message_id == record.root_id && !record.binding.thread_id.is_empty()
-                {
-                    let _root_admission = self.store.admission(&predecessor.id).await;
-                    super::thread::confirm_root_event(self, &predecessor.id, &record)?;
-                }
-                if let Err(error) = Box::pin(self.process(&predecessor.id)).await {
-                    self.fail(&predecessor.id, &format!("{error:#}"));
-                }
-                if self.store.get(&predecessor.id).outcome.is_none()
-                    && self.store.get(&predecessor.id).state == State::Received
-                {
-                    self.store.update(id, |r| {
-                        r.last_error = Some("话题首条消息仍待确认；本次暂不提交".into())
-                    })?;
-                    return Ok(());
-                }
-            }
             record = super::thread::resolve(self, id).await?;
             if command == "/session new" {
                 return self.notice(id, "请在话题外发送消息以开始新会话".into());
@@ -716,7 +793,6 @@ async fn accepted_execution(
 
 #[cfg(test)]
 mod tests {
-    use super::super::store::Record;
     use super::*;
     use crate::session_host::LarkPrincipal as SessionBinding;
     use serde_json::json;
@@ -761,6 +837,118 @@ mod tests {
         record.service_instance = Some("service".into());
         record.stream_id = Some("stream".into());
         record
+    }
+
+    #[tokio::test]
+    async fn recovery_drains_backlog_with_a_late_root_and_live_dispatch() {
+        let gateway = feedback_gateway("http://127.0.0.1:1".into());
+        // A live owner has no outcome yet; walking the backlog must not
+        // resubmit it or keep choosing it as the oldest predecessor.
+        let mut running = feedback_record("om_running");
+        running.state = State::Running;
+        running.round_id = Some("running".into());
+        let running_id = running.id.clone();
+        let key = identity::worker_key(&running.binding, &gateway.config.agent_id);
+        assert!(gateway.store.insert(running).unwrap());
+        gateway.sessions.lock().await.insert(
+            key,
+            Arc::new(Mutex::new(LiveSession {
+                owners: HashMap::from([(
+                    "running".into(),
+                    Owner {
+                        receipt: running_id.clone(),
+                        _permit: gateway.slots.clone().try_acquire_owned().unwrap(),
+                        terminal_only: false,
+                    },
+                )]),
+                ..Default::default()
+            })),
+        );
+        let mut followups = Vec::new();
+        for index in 0..128 {
+            let mut record = feedback_record(&format!("om_followup_{index}"));
+            record.root_id = "om_late_root".into();
+            record.text = "/session new".into();
+            followups.push(record.id.clone());
+            assert!(gateway.store.insert(record).unwrap());
+        }
+        let mut root = feedback_record("om_late_root");
+        root.binding.thread_id.clear();
+        root.inbound_thread_id.clear();
+        root.session_id.clear();
+        root.thread_state = super::super::store::ThreadState::Unresolved;
+        root.text = "/help".into();
+        let root_id = root.id.clone();
+        assert!(gateway.store.insert(root).unwrap());
+
+        let newest = followups.last().unwrap().clone();
+        gateway.dispatch(newest.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            gateway.recover(newest).await;
+            gateway.shutdown().await;
+        })
+        .await
+        .unwrap();
+        let root = gateway.store.get(&root_id);
+        assert_eq!(root.binding.thread_id, "omt_feedback");
+        assert_eq!(root.notice.as_deref(), Some(thread_help()));
+        let running = gateway.store.get(&running_id);
+        assert!(running.state == State::Running && running.outcome.is_none());
+        for id in followups {
+            let record = gateway.store.get(&id);
+            assert_eq!(record.outcome.as_deref(), Some("succeeded"));
+            assert!(record.notice.unwrap().contains("请在话题外"));
+            assert!(record.last_error.is_none());
+        }
+        std::fs::remove_dir_all(&gateway.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn received_predecessor_defers_later_receipts_and_recovery_can_resume() {
+        let gateway = feedback_gateway("http://127.0.0.1:1".into());
+        let mut first = feedback_record("om_first");
+        first.rejection = Some("invalid input".into());
+        let first_id = first.id.clone();
+        assert!(gateway.store.insert(first).unwrap());
+        let first_path = gateway.home.join(format!("lark/records/{first_id}.json"));
+        // Force the predecessor's failure receipt to remain Received until the
+        // store can write it again. Later receipts must not overtake it.
+        let backup = first_path.with_extension("bak");
+        std::fs::rename(&first_path, &backup).unwrap();
+        std::fs::create_dir(&first_path).unwrap();
+        let mut later = Vec::new();
+        for message in ["om_second", "om_third"] {
+            let mut record = feedback_record(message);
+            record.text = "/session new".into();
+            later.push(record.id.clone());
+            assert!(gateway.store.insert(record).unwrap());
+        }
+        gateway.recover(later[1].clone()).await;
+        assert!(gateway.store.get(&first_id).outcome.is_none());
+        for id in &later {
+            let record = gateway.store.get(id);
+            assert!(record.state == State::Received && record.outcome.is_none());
+        }
+        assert!(
+            gateway
+                .store
+                .get(&later[1])
+                .last_error
+                .unwrap()
+                .contains("暂不提交")
+        );
+
+        std::fs::remove_dir(&first_path).unwrap();
+        std::fs::rename(&backup, &first_path).unwrap();
+        gateway.recover(later[1].clone()).await;
+        assert_eq!(
+            gateway.store.get(&first_id).outcome.as_deref(),
+            Some("failed")
+        );
+        for id in later {
+            assert_eq!(gateway.store.get(&id).outcome.as_deref(), Some("succeeded"));
+        }
+        std::fs::remove_dir_all(&gateway.home).unwrap();
     }
 
     #[test]

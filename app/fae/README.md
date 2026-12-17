@@ -168,12 +168,22 @@ fae lark status
 fae lark stop           # Leaves the shared Agent service running
 ```
 
-For unexpected exits, check `<FAE_HOME>/lark/gateway.log` (stderr in foreground
+The gateway uses a 4 MiB Tokio worker stack to allow for the SDK's connection
+setup, including when it refreshes a tenant token. The same setting applies
+to foreground mode and the child launched in the background. The shared Agent
+service and other CLI commands keep the default stack.
+
+For unexpected exits, check `<FAE_HOST>/lark/gateway.log` (stderr in foreground
 mode). Group `topic_create` lines by PID, receipt ID, and attempt to see how far
 the request progressed: entering the SDK, receiving an HTTP response, parsing
 the reply, or looking up missing thread metadata. On Linux, `tid` is the system
 thread ID at each log point. On Unix, `lark fatal ... signal=SIGABRT` marks an
-abort; check the preceding runtime diagnostics for the cause.
+abort; check the preceding runtime diagnostics for the cause. `fae lark start`
+and `fae restart` default the background gateway to `RUST_BACKTRACE=1` only
+when unset; explicit values such as `0` or `full` are preserved. Ordinary
+panic backtraces go to the gateway log. Stack overflow aborts without running
+the panic hook, so this setting does not produce a backtrace for it. Core dumps
+are not enabled automatically; they can contain secrets.
 
 The JSON configuration is private (0600 on Unix). `app_key` is accepted as
 an alias for `app_id`. `workspace` must resolve to an existing absolute

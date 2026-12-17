@@ -394,8 +394,8 @@ mod tests {
         assert!(
             gateway
                 .store
-                .predecessors(&gateway.store.get(&quoted))
-                .is_empty()
+                .next_predecessor(&gateway.store.get(&quoted), &Default::default())
+                .is_none()
         );
         let t3 = resolve(&gateway, &quoted).await.unwrap();
         assert_ne!(t1.session_id, t3.session_id);
@@ -620,22 +620,19 @@ mod tests {
     async fn root_admission_precedes_early_followup_without_cyclic_waits() {
         let gateway = gateway("http://127.0.0.1:1".into());
         let followup = input(&gateway, "om_followup", "omt_T1", "om_root");
+        let later = input(&gateway, "om_later", "omt_T1", "om_root");
         let root = input(&gateway, "om_root", "", "");
-        let earlier = gateway.store.predecessors(&gateway.store.get(&followup));
-        assert_eq!(earlier.len(), 1);
-        assert_eq!(earlier[0].id, root);
-        confirm_root_event(&gateway, &root, &gateway.store.get(&followup)).unwrap();
-        assert_eq!(gateway.store.get(&root).session_id, "omt_T1");
-        assert!(
+        let next = |id: &str| {
             gateway
                 .store
-                .predecessors(&gateway.store.get(&root))
-                .is_empty()
-        );
-        assert_eq!(
-            gateway.store.predecessors(&gateway.store.get(&followup))[0].id,
-            root
-        );
+                .next_predecessor(&gateway.store.get(id), &Default::default())
+        };
+        assert_eq!(next(&followup).as_deref(), Some(root.as_str()));
+        assert_eq!(next(&later).as_deref(), Some(root.as_str()));
+        confirm_root_event(&gateway, &root, &gateway.store.get(&followup)).unwrap();
+        assert_eq!(gateway.store.get(&root).session_id, "omt_T1");
+        assert!(next(&root).is_none());
+        assert_eq!(next(&followup).as_deref(), Some(root.as_str()));
         assert!(
             gateway
                 .store

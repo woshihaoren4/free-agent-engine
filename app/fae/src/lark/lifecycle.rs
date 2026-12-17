@@ -5,6 +5,7 @@ use super::{
 use crate::server::lifecycle::{self, FileLock, atomic_write};
 use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsString,
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -204,6 +205,23 @@ pub async fn start(home: &Path) -> anyhow::Result<serde_json::Value> {
     let _start = FileLock::acquire(home.join("lark/lark.lock")).await?;
     start_locked(home).await
 }
+fn configure_gateway_child(
+    command: &mut Command,
+    log_path: &Path,
+    backtrace: Option<OsString>,
+) -> std::io::Result<()> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    command
+        .env("RUST_BACKTRACE", backtrace.unwrap_or_else(|| "1".into()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    Ok(())
+}
+
 /// Caller must hold lark/lark.lock.
 pub(crate) async fn start_locked(home: &Path) -> anyhow::Result<serde_json::Value> {
     if let Some(status) = status(home).await? {
@@ -215,18 +233,12 @@ pub(crate) async fn start_locked(home: &Path) -> anyhow::Result<serde_json::Valu
     if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 8 * 1024 * 1024) {
         std::fs::rename(&log_path, home.join("lark/gateway.log.1"))?;
     }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("--fae-home")
         .arg(home)
-        .args(["lark", "start", "--foreground"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log));
+        .args(["lark", "start", "--foreground"]);
+    configure_gateway_child(&mut command, &log_path, std::env::var_os("RUST_BACKTRACE"))?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -294,6 +306,43 @@ pub(crate) async fn stop_locked(home: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_child_panic_writes_configured_backtrace_to_log() {
+        const EXPECTED: &str = "FAE_TEST_LARK_EXPECTED_BACKTRACE";
+        const PANIC: &str = "synthetic Lark gateway panic";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(std::env::var("RUST_BACKTRACE").unwrap(), expected);
+            panic!("{PANIC}");
+        }
+
+        let home = std::env::temp_dir().join(format!("fae-lark-panic-{}", wd_tools::uuid::v4()));
+        let log_dir = home.join("lark");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log = log_dir.join("gateway.log");
+        for (configured, expected) in [(None, "1"), (Some("0"), "0"), (Some("full"), "full")] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "lark::lifecycle::tests::gateway_child_panic_writes_configured_backtrace_to_log",
+                    "--nocapture",
+                ])
+                .env(EXPECTED, expected);
+            configure_gateway_child(&mut command, &log, configured.map(OsString::from)).unwrap();
+            let status = command.status().unwrap();
+            let diagnostics = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_file(&log).unwrap();
+            assert!(!status.success(), "{diagnostics}");
+            assert!(diagnostics.contains(PANIC), "{diagnostics}");
+            assert_eq!(
+                diagnostics.contains("stack backtrace:"),
+                expected != "0",
+                "{diagnostics}"
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn old_gateway_response_does_not_report_success_or_change_config() {
