@@ -45,6 +45,22 @@ pub enum Command {
     Agent(AgentArgs),
     /// Run a workflow stored in FAE_HOME/workflows
     Workflow(WorkflowArgs),
+    /// View a local image as plain text
+    Img(ImgArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImgArgs {
+    /// Local image path, absolute or relative to the current directory
+    pub path: PathBuf,
+
+    /// Preview a rectangle in original pixel coordinates
+    #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", value_parser = super::img::parse_region)]
+    pub region: Option<fae_image::Rect>,
+
+    /// Pixels per side of each preview block (auto-fit when omitted)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub shrink: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -240,7 +256,7 @@ fn with_default_agent(args: impl IntoIterator<Item = OsString>) -> Vec<OsString>
         let value = args[index].to_string_lossy();
         match value.as_ref() {
             "init" | "uninstall" | "restart" | "plugin" | "agent" | "workflow" | "server"
-            | "lark" => {
+            | "lark" | "img" => {
                 return args;
             }
             "--fae-home" | "--workspace" | "--color" => index += 2,

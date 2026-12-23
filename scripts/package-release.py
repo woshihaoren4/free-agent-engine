@@ -34,7 +34,7 @@ def main():
         package.write(root / "docs/agents/fae_prompt.txt", "agents/fae_prompt.txt")
         package.write(root / "docs/bin/install.sh", "install.sh")
         package.write(root / "docs/bin/install.ps1", "install.ps1")
-        for skill in ("fae-agent", "fae-workflow", "weather"):
+        for skill in ("fae-agent", "fae-image", "fae-workflow", "weather"):
             directory = root / "docs/skills" / skill
             if not (directory / "SKILL.md").is_file():
                 parser.error(f"missing skill: {directory}")

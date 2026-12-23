@@ -6,9 +6,10 @@
 | --- | --- | --- |
 | FAE CLI `fae` | [`app/fae/Cargo.toml`](../app/fae/Cargo.toml) 的 `[package].version` | GitHub Releases；推送对应的 `v<版本>` 标签触发 [Release workflow](../.github/workflows/release.yml) |
 | Python SDK `fae-plugin-py`（导入名 `fae_plugin`） | [`python/fae-plugin-py/pyproject.toml`](../python/fae-plugin-py/pyproject.toml) 的 `[project].version` | PyPI / TestPyPI；手动运行 [`python/publish.sh`](../python/publish.sh) |
-| Rust 库 | 各库 `Cargo.toml` 的 `[package].version` | crates.io；手动按依赖顺序 `cargo publish --registry crates-io -p ...` |
+| Rust 基础库 | 各库 `Cargo.toml` 的 `[package].version` | crates.io；按第 3 节的依赖顺序发布 |
+| Rust 图片库 `fae-image` | [`crates/fae-image/Cargo.toml`](../crates/fae-image/Cargo.toml) 的 `[package].version` | crates.io；按第 4 节独立发布 |
 
-发布前从干净工作树开始，确认将要发布的提交、版本号、变更说明、目标仓库以及上传权限。更新 Cargo 清单时，保持 `Cargo.lock` 同步并审查其差异；发布 Rust crate 时，按第 3 节进行本地验证。正式上传不要复用已发布版本，不要提交或在命令行中明写令牌。如果变更同时涉及 CLI 与 Python SDK，按实际支持的版本组合做插件联调，必要时在发布说明中标明兼容版本。
+发布前从干净工作树开始，确认将要发布的提交、版本号、变更说明、目标仓库以及上传权限。更新 Cargo 清单时，保持 `Cargo.lock` 同步并审查其差异；发布 Rust crate 时，按第 3 或第 4 节进行本地验证。正式上传不要复用已发布版本，不要提交或在命令行中明写令牌。如果变更同时涉及 CLI 与 Python SDK，按实际支持的版本组合做插件联调，必要时在发布说明中标明兼容版本。
 
 ## 1. 发布 `app/fae`（GitHub Releases）
 
@@ -97,6 +98,35 @@ OUT_DIR="$(mktemp -d)" bash scripts/build-fae-ctl.sh
    ```
 
    **不要并行发布。** 每发布一个包，先确认新版本已进入 crates.io 索引、能被下游 dry run 解析，再继续发布下一个包。索引尚未同步时，等待后重试下游 dry run，不要重复上传上游。任一步失败时，先处理失败原因，不要继续上传后续包。
+
+## 4. 发布 Rust 图片库（crates.io）
+
+`fae-image` 不依赖第 3 节的仓库内 Rust 库，可以独立发布。本节不调整 CLI 自身的版本，也不打 `v*` 标签。
+
+1. **先升 `fae-image` 自身版本** 修改 [`crates/fae-image/Cargo.toml`](../crates/fae-image/Cargo.toml) 的 `[package].version`。未指定升版策略时，补丁版本加 1。
+
+2. **同步锁文件并重新生成 API 文档。** 先运行 `cargo check -p fae-image` 更新 `Cargo.lock`，再运行生成脚本。脚本使用锁定依赖的 Rustdoc 更新 crate 内的 [`API.md`](../crates/fae-image/API.md)，该文件随本次 crate 一起发布。
+
+   ```bash
+   cargo check -p fae-image
+   python3 scripts/generate-fae-image-api.py
+   cargo check -p fae --locked
+   cargo test -p fae-image --locked
+   ```
+
+3. **检查通过后提交 Git。** 审查并暂存本次发布的源码、两个 `Cargo.toml`、`Cargo.lock` 和生成的 `API.md`。确认暂存内容后提交：
+
+   ```bash
+   git diff --cached --check
+   git commit -m "Release fae-image X.Y.Z"
+   ```
+
+4. **从该提交发布到 crates.io。** 确认新版本尚未发布且账号具备上传权限。先运行 dry run，成功后再正式上传；上传后在 [crates.io 的 `fae-image` 页面](https://crates.io/crates/fae-image)确认新版本。
+
+   ```bash
+   cargo publish --registry crates-io -p fae-image --locked --dry-run
+   cargo publish --registry crates-io -p fae-image --locked
+   ```
 
 ## 发布失败怎么处理
 

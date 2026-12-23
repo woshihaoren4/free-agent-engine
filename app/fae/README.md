@@ -12,9 +12,39 @@ authenticated internal worker transport. Python SDK `0.6.0` supports plugin API
 Plan/Runtime declarations can keep `0.3.0`. See the
 [plugin guide](../../docs/faeplan/plugins.md).
 
+## View an image as text
+
+`fae img` reads a local PNG, JPEG, WebP, BMP or single-frame GIF. It recognizes
+the format from the contents and prints an ASCII preview without a service
+or model credentials.
+
+```sh
+fae img ./output.png
+fae img ./output.png --region 80,40,160,80 --shrink 20
+```
+
+```text
+Image: 320×180 | Region: x=80 y=40 width=160 height=80
+Preview: 8×4 | Shrink: 20 | dark -> light: .:-=+*#%@ | ? = transparent | background: white
+??.:-=??
+??-=+#??
+??-+*#??
+??=+%@??
+```
+
+The optional region uses original pixel indices and must fit inside the
+image. If `--shrink` is omitted, `fae img` picks the smallest block size
+that fits within 12,800 preview cells. Both axes use the same block size,
+so wide and tall images produce grids of different proportions without
+fixed column or row caps. `--shrink N` uses exactly `N×N` blocks, including
+partial blocks at the right or bottom edge. If that exceeds the budget,
+increase `N` or select a smaller region.
+To edit images or inspect exact pixels, use the
+[`fae-image` Rust library](../../crates/fae-image/README.md).
+
 ## Background service
 
-The terminal UI and direct CLI commands are WebSocket clients. A separate
+The terminal UI and commands that run agents or workflows are WebSocket clients. A separate
 `fae` process owns engines, workflows, history, todos, memory and cron timers. Business
 commands (including `init`) automatically start it at `127.0.0.1:6666` when
 needed. Closing the client leaves the service and its active tasks running.

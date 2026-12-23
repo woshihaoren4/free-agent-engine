@@ -1,0 +1,20 @@
+[package]
+name = "fae-image"
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Composable image editing, analysis, and text previews"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+gif = "0.14"
+imageproc = { version = "0.25", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+lyon_tessellation = "1"
+ab_glyph = "0.2"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
+palette = { version = "0.7", default-features = false, features = ["std"] }
+nalgebra = { version = "0.32", default-features = false, features = ["std"] }
+thiserror.workspace = true
