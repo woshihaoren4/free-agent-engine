@@ -12,6 +12,7 @@ members = [
     "app/fae",
     "crates/fae-agent",
     "crates/fae-engine",
+    "crates/fae-image",
     "examples",
     "crates/async-openai",
 ]

@@ -3,6 +3,7 @@ mod agent_history;
 pub mod args;
 pub mod client;
 pub mod daemon;
+mod img;
 mod output;
 pub mod paths;
 mod plugin;
@@ -15,6 +16,9 @@ use fae_agent::protocol::{
 };
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Some(Command::Img(args)) = cli.command {
+        return img::run(args);
+    }
     if let Some(Command::Agent(args)) = &cli.command {
         if let Some(server) = &args.server {
             anyhow::ensure!(
@@ -277,6 +281,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             )
             .await
         }
+        Some(Command::Img(_)) => unreachable!("image commands are handled before loading FAE home"),
         None => unreachable!("default agent command is inserted before parsing"),
     }
 }
