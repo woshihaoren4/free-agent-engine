@@ -137,6 +137,19 @@ Session operations; archived sessions remain readable. Workspace paths use the
 existing JSON files, and history remains in the existing target/user/session
 partition.
 
+After each completed Agent turn, the TUI shows `Turn usage` and `Context`
+directly above the `Message` input. Turn usage adds the provider's reported totals for the turn,
+including tool loops, compression, and delegated agents. `≥… (partial)` means
+some calls did not report usage; `N/A` means none did. The latest completed
+turn stays visible while the next one runs. Switching or cleaning a session
+clears its metrics; `/clear` only clears the transcript display.
+
+`Context` estimates the next ordinary chat request's existing input before
+adding a new message or attachments. Set the optional positive integer
+`model.max_context_tokens` in the Agent config to the chat model's actual
+context window to show a percentage. This setting does not affect compression
+or the output limit. Older servers can still be used; they do not send metrics.
+
 ### Connect the TUI to a remote server
 
 ```bash

@@ -644,8 +644,10 @@ impl Context for EngineContext {
                     .map(|_| binding.invocation_id.clone())
                     .or_else(|| binding.parent_invocation_id.clone()),
                 definitions: binding.definitions.clone(),
+                usage: binding.usage.clone(),
             }),
             scope_id: wd_tools::uuid::v4(),
+            prompt_preview: parent.prompt_preview,
             parent_scope_id: Some(parent.scope_id.clone()),
             user: parent.user.clone(),
             session: if parent.execution.is_some() {

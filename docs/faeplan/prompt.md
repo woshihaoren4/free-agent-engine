@@ -26,3 +26,9 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 自动压缩由 [CompressionRuntime](../../crates/fae-engine/src/engine_rt/compression_runtime.rs) 发起独立请求；压缩模板和普通 System 分开，摘要再由 Single Agent 使用。Todo 规划/执行使用不同阶段提示与工具约束，见 [single_agent_todo.rs](../../crates/fae-agent/src/plan/single_agent_todo.rs)。保存阶段把用户输入、回答和可保存摘要写入会话历史；内部工具消息、运行事件和插件通知不会自动成为下一轮历史。
 
 修改 Agent 的角色与行为用实例目录里的 prompt 文件；仓库参考模板的变化不会自动更新已安装文件。每次新的 Execution 重新解析 Agent 定义并固定 workspace，子调用继承该目录。项目正文由 [Workspace Hook](../../app/fae/src/server/workspace.rs) 读取；模型消息排列和压缩衔接见 [Single Agent 执行](../../crates/fae-agent/src/plan/single_agent/execution.rs)。
+
+## 下一轮上下文估算
+
+Agent TUI 的 `Context` 估算下一次普通聊天在加入新输入和附件之前的模型输入。服务使用终态时已保存的根 Agent 历史和摘要、当前记忆、System、工作区提示、已绑定的 Plan 文档指引和普通聊天的工具定义。`/plan` 和 `/todo` 完成后仍按普通聊天口径计算。历史图片按 `FAE_IMAGE_TOKEN_COST` 的固定成本计算；模型的输出上限、温度和路由参数不计入。它与自动压缩的触发计数独立。
+
+预览不启动执行或调用模型，也不运行自定义 Prompt Hook。MCP 和自定义工具描述使用实际组包时已有的描述；缺少描述或预览超时，界面显示 `Context: N/A`。新输入引发的检索或压缩可能改变实际请求。可在 Agent 配置中设置正整数 `model.max_context_tokens`；TUI 用未舍入的估算值除以此上限显示占比，未配置时占比为 `N/A`。

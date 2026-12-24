@@ -6,15 +6,19 @@ use async_openai::{
     error::OpenAIError,
     middleware::{ReqwestService, retry::OpenAIRetryLayer},
     types::chat::CreateChatCompletionRequest,
+    types::responses::CreateResponse,
 };
 use fae_agent::{
-    Event, EventType, ModelResponse, RuntimeSelectExec, TaskError, TaskReq, TaskResp, TaskType,
+    Event, EventType, ExecutionUsageCollector, ModelResponse, RuntimeSelectExec, TaskError,
+    TaskReq, TaskResp, TaskType,
 };
 use tower::Layer;
 use wd_tools::channel::{Channel, Receiver, Sender};
 
 #[path = "model_runtime/responses.rs"]
 mod responses;
+#[path = "model_runtime/usage.rs"]
+mod usage;
 
 const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(10),
@@ -99,13 +103,24 @@ where
         plugins: Option<&fae_agent::plugin::adapter::PluginAdapter>,
         ctx: &fae_agent::Ctx,
     ) -> fae_agent::Result<ModelResponse> {
+        let collector = ctx.scope().ok().and_then(|scope| {
+            scope
+                .execution
+                .as_ref()
+                .map(|binding| binding.usage.clone())
+        });
         if let Some(plugins) = plugins {
+            let attempt = collector.as_ref().map(|collector| collector.begin());
             if let Some(response) = plugins.try_model(ctx, req.clone()).await? {
+                let response = usage::track(response, attempt, None);
                 ctx.invocation_model(fae_agent::ModelRef {
                     provider: "plugin".into(),
                     model: req.model.clone(),
                 })?;
                 return Ok(response);
+            }
+            if let Some(attempt) = attempt {
+                attempt.rejected();
             }
         }
         if req.model.starts_with("plugin:") {
@@ -115,30 +130,61 @@ where
             provider: client.config().api_base().to_string(),
             model: req.model.clone(),
         })?;
-        Self::request(client, req, retry_owner).await
+        let req = responses::request(req).map_err(anyhow::Error::from)?;
+        let attempt = collector.as_ref().map(|collector| collector.begin());
+        let failed_usage = attempt
+            .as_ref()
+            .map(|_| usage::FailedResponseUsage::default());
+        match Self::request(
+            client,
+            req,
+            retry_owner,
+            collector.as_deref(),
+            failed_usage.as_ref(),
+        )
+        .await
+        {
+            Ok(response) => Ok(usage::track(response, attempt, failed_usage)),
+            Err(error) => {
+                if let Some(attempt) = attempt {
+                    attempt.reported(failed_usage.and_then(|usage| usage.get()));
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn request_once(
         client: &Client<C>,
-        req: CreateChatCompletionRequest,
+        req: CreateResponse,
+        failed_usage: Option<&usage::FailedResponseUsage>,
     ) -> Result<ModelResponse, OpenAIError> {
-        let req = responses::request(req)?;
         if req.stream.unwrap_or(false) {
             let stream = client.responses().create_stream(req).await?;
-            return Ok(ModelResponse::Streaming(responses::stream(stream)));
+            return Ok(ModelResponse::Streaming(responses::stream(
+                stream,
+                failed_usage.cloned(),
+            )));
         }
 
         let response = client.responses().create(req).await?;
-        Ok(ModelResponse::Completed(responses::completed(response)?))
+        let response = responses::completed(&response).inspect_err(|_| {
+            if let Some(usage) = failed_usage {
+                usage.observe(&response);
+            }
+        })?;
+        Ok(ModelResponse::Completed(response))
     }
 
     async fn request(
         client: &Client<C>,
-        req: CreateChatCompletionRequest,
+        req: CreateResponse,
         retry_owner: ModelRetryOwner,
+        collector: Option<&ExecutionUsageCollector>,
+        failed_usage: Option<&usage::FailedResponseUsage>,
     ) -> fae_agent::Result<ModelResponse> {
         for (retry_index, delay) in RETRY_DELAYS.iter().enumerate() {
-            match Self::request_once(client, req.clone()).await {
+            match Self::request_once(client, req.clone(), failed_usage).await {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if retry_owner == ModelRetryOwner::Client || !Self::is_retryable(&error) =>
@@ -146,6 +192,14 @@ where
                     return Err(anyhow::Error::from(error).into());
                 }
                 Err(error) => {
+                    let possibly_processed = match &error {
+                        OpenAIError::ApiError(error) => error.status_code.is_server_error(),
+                        OpenAIError::Reqwest(error) => !error.is_connect(),
+                        _ => true,
+                    };
+                    if possibly_processed && let Some(collector) = collector {
+                        collector.missing();
+                    }
                     wd_log::log_warn_ln!(
                         "model request failed, retry {}/{} in {}s: {:?}",
                         retry_index + 1,
@@ -158,7 +212,7 @@ where
             }
         }
 
-        Self::request_once(client, req)
+        Self::request_once(client, req, failed_usage)
             .await
             .map_err(|error| anyhow::Error::from(error).into())
     }
@@ -307,6 +361,10 @@ mod tests {
             .unwrap()
     }
 
+    fn offline_responses_request(stream: bool) -> CreateResponse {
+        responses::request(offline_request(stream)).unwrap()
+    }
+
     fn error_body(error_type: &str) -> String {
         serde_json::json!({
             "error": {"message": "test failure", "type": error_type, "code": error_type}
@@ -385,7 +443,7 @@ mod tests {
                     }
                 },
             ));
-            match ModelRuntime::request_once(&client, offline_request(streaming))
+            match ModelRuntime::request_once(&client, offline_responses_request(streaming), None)
                 .await
                 .unwrap()
             {
@@ -534,9 +592,13 @@ class Demo(Models):
         for stream in [false, true] {
             calls.store(0, Ordering::SeqCst);
             assert!(
-                ModelRuntime::request_once(runtime.client(), offline_request(stream))
-                    .await
-                    .is_err()
+                ModelRuntime::request_once(
+                    runtime.client(),
+                    offline_responses_request(stream),
+                    None
+                )
+                .await
+                .is_err()
             );
             assert_eq!(calls.load(Ordering::SeqCst), 1, "stream={stream}");
         }
@@ -557,8 +619,10 @@ class Demo(Models):
                 assert!(
                     ModelRuntime::request(
                         &client,
-                        offline_request(stream),
-                        ModelRetryOwner::Runtime
+                        offline_responses_request(stream),
+                        ModelRetryOwner::Runtime,
+                        None,
+                        None,
                     )
                     .await
                     .is_err()
@@ -573,18 +637,29 @@ class Demo(Models):
         let calls = Arc::new(AtomicUsize::new(0));
         let client = fake_client(200, error_body("malformed_response"), calls.clone());
         assert!(
-            ModelRuntime::request(&client, offline_request(false), ModelRetryOwner::Runtime)
-                .await
-                .is_err()
+            ModelRuntime::request(
+                &client,
+                offline_responses_request(false),
+                ModelRetryOwner::Runtime,
+                None,
+                None
+            )
+            .await
+            .is_err()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let calls = Arc::new(AtomicUsize::new(0));
         let client = fake_client(200, "data: invalid-json\n\n".into(), calls.clone());
-        let response =
-            ModelRuntime::request(&client, offline_request(true), ModelRetryOwner::Runtime)
-                .await
-                .unwrap();
+        let response = ModelRuntime::request(
+            &client,
+            offline_responses_request(true),
+            ModelRetryOwner::Runtime,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let ModelResponse::Streaming(mut stream) = response else {
             panic!("expected streaming response");
         };

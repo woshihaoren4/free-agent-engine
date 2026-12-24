@@ -11,6 +11,9 @@ use crate::{
 };
 use fae_agent::{ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const METRICS_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn prompt(
     text: String,
@@ -210,6 +213,7 @@ pub(super) async fn run_tui(
     {
         ui.push_error(format!("Could not load conversation history: {error:#}"));
     }
+    restore_latest_metrics(&mut ui, &mut client).await;
     loop {
         if client.active().is_some() {
             match run_round(&mut ui, &mut client, Some((&connection, &id))).await {
@@ -284,6 +288,7 @@ pub(super) async fn run_tui(
                         if let Err(error) = load_history(&mut ui, &mut client, home, &mut history, DEFAULT_LIMIT, false).await {
                             ui.push_error(format!("Could not load conversation history: {error:#}"));
                         }
+                        restore_latest_metrics(&mut ui, &mut client).await;
                     }
                     Err(error) => ui.push_error(format!("{error:#}")),
                 }
@@ -338,7 +343,7 @@ pub(super) async fn run_round(
     let mut stopping = false;
     loop {
         if remote && client.active().as_deref() != Some(execution.as_str()) && !client.replaying() {
-            recover_finished(ui, client, &execution_id).await?;
+            recover_finished(ui, client, &execution_id, can_steer).await?;
             return Ok(true);
         }
         tokio::select! {
@@ -382,6 +387,10 @@ pub(super) async fn run_round(
                                 }
                                 continue;
                             }
+                            Ok(()) if can_steer => {
+                                recover_finished(ui, client, &execution_id, true).await?;
+                                return Ok(true);
+                            }
                             Ok(()) => {}
                             Err(error) if session_expired(&error) && !remote => {
                                     ui.finish_execution();
@@ -405,12 +414,16 @@ pub(super) async fn run_round(
                         ui.finish_execution();
                         if stopping && matches!(finished.outcome, fae_agent::ExecutionOutcome::Cancelled { .. }) {
                             ui.push_notice("Stopped");
-                            return Ok(true);
+                        } else {
+                            match outcome_result(finished.outcome) {
+                                Ok(result) if !can_steer => ui.workflow_result(&result),
+                                Ok(_) => {}
+                                Err(error) => ui.push_error(format!("{error:#}")),
+                            }
                         }
-                        match outcome_result(finished.outcome) {
-                            Ok(result) if !can_steer => ui.workflow_result(&result),
-                            Ok(_) => {}
-                            Err(error) => ui.push_error(format!("{error:#}")),
+                        if can_steer {
+                            ui.refresh()?;
+                            fetch_metrics(ui, client, &execution_id).await;
                         }
                         return Ok(true);
                     }
@@ -431,25 +444,91 @@ async fn recover_finished(
     ui: &mut TerminalUi,
     client: &mut Client,
     execution_id: &ExecutionId,
+    agent: bool,
 ) -> anyhow::Result<()> {
-    let ResponsePayload::SessionExecutionGet(result) = client
-        .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
-            execution_id: Some(execution_id.clone()),
-            input_request_id: None,
-        }))
-        .await?
-    else {
-        anyhow::bail!("Expected execution result");
+    let session = client.sid().to_owned();
+    let result = if agent {
+        tokio::time::timeout(METRICS_TIMEOUT, execution_get(client, execution_id))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+    } else {
+        execution_get(client, execution_id).await
     };
-    if let Some(outcome) = result.execution.and_then(|execution| execution.outcome) {
+    ui.finish_execution();
+    if agent {
+        update_metrics(ui, client, &session, execution_id, result.as_ref().ok());
+    }
+    if let Some(outcome) = result?.execution.and_then(|execution| execution.outcome) {
         match outcome_result(outcome) {
             Ok(serde_json::Value::String(text)) => ui.recover_agent_result(execution_id, text),
             Ok(value) => ui.recover_agent_result(execution_id, value.to_string()),
             Err(error) => ui.push_error(format!("{error:#}")),
         }
     }
-    ui.finish_execution();
     Ok(())
+}
+
+async fn execution_get(
+    client: &mut Client,
+    id: &ExecutionId,
+) -> anyhow::Result<ExecutionGetResult> {
+    match client
+        .request(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(id.clone()),
+            input_request_id: None,
+        }))
+        .await?
+    {
+        ResponsePayload::SessionExecutionGet(result) => Ok(result),
+        _ => anyhow::bail!("Expected execution result"),
+    }
+}
+
+async fn restore_latest_metrics(ui: &mut TerminalUi, client: &mut Client) {
+    if let Some(id) = client
+        .info
+        .context
+        .latest_execution
+        .as_ref()
+        .filter(|execution| execution.status.is_terminal())
+        .map(|execution| execution.execution_id.clone())
+    {
+        fetch_metrics(ui, client, &id).await;
+    }
+}
+
+async fn fetch_metrics(ui: &mut TerminalUi, client: &mut Client, id: &ExecutionId) {
+    let session = client.sid().to_owned();
+    let result = tokio::time::timeout(METRICS_TIMEOUT, execution_get(client, id))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    update_metrics(ui, client, &session, id, result.as_ref());
+}
+
+fn update_metrics(
+    ui: &mut TerminalUi,
+    client: &Client,
+    session: &str,
+    id: &ExecutionId,
+    result: Option<&ExecutionGetResult>,
+) {
+    if client.sid() != session || client.active().is_some_and(|active| active != id.as_str()) {
+        return;
+    }
+    let metrics = match result {
+        Some(result)
+            if result.execution.as_ref().is_some_and(|execution| {
+                &execution.execution_id == id && execution.status.is_terminal()
+            }) =>
+        {
+            result.metrics.clone().unwrap_or_default()
+        }
+        None => ExecutionMetrics::default(),
+        _ => return,
+    };
+    ui.set_turn_metrics(session, metrics);
 }
 
 async fn restore_invocations(ui: &mut TerminalUi, client: &mut Client, execution_id: &ExecutionId) {

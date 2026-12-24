@@ -10,6 +10,7 @@ use crate::Engine;
 #[derive(Debug)]
 struct ActiveExecution {
     ctx: Ctx,
+    usage: Arc<ExecutionUsageCollector>,
     pending_cleanup: HashSet<InvocationId>,
     resources: HashSet<RequestId>,
     mailbox: VecDeque<QueuedInput>,
@@ -19,11 +20,19 @@ struct ActiveExecution {
 }
 
 #[derive(Debug)]
+struct TerminalMetrics {
+    id: ExecutionId,
+    usage: Option<ExecutionUsage>,
+    context_valid: bool,
+}
+
+#[derive(Debug)]
 struct State {
     data: ContextData,
     active: Option<ActiveExecution>,
     reservation: Option<(String, SessionOperation)>,
     revision: u64,
+    terminal_metrics: Option<TerminalMetrics>,
     history_loaded: bool,
     user_memories_loaded: bool,
     project_files_loaded: bool,
@@ -155,6 +164,7 @@ impl SessionCoordinator {
                 active: None,
                 reservation: None,
                 revision: 0,
+                terminal_metrics: None,
                 history_loaded: false,
                 user_memories_loaded: false,
                 project_files_loaded: false,
@@ -167,6 +177,16 @@ impl SessionCoordinator {
 
     pub fn handle(self: &Arc<Self>) -> SessionHandle {
         SessionHandle(self.clone())
+    }
+
+    pub fn terminal_metrics(&self, id: &ExecutionId) -> Option<(Option<ExecutionUsage>, bool)> {
+        self.state
+            .lock()
+            .unwrap()
+            .terminal_metrics
+            .as_ref()
+            .filter(|metrics| &metrics.id == id)
+            .map(|metrics| (metrics.usage, metrics.context_valid))
     }
 
     pub fn set_data_source(&self, source: Arc<dyn SessionDataSource>) {
@@ -250,6 +270,11 @@ impl SessionCoordinator {
             active.candidate.take().unwrap()
         };
         let view = state.data.latest_execution_view.as_mut().unwrap();
+        state.terminal_metrics = Some(TerminalMetrics {
+            id: view.execution_id.clone(),
+            usage: active.usage.freeze(),
+            context_valid: true,
+        });
         let now = Timestamp::now();
         for record in &mut view.inputs {
             if record.status == InputStatus::Queued {
@@ -384,6 +409,9 @@ impl SessionControl for SessionCoordinator {
         }
         if let Some(target) = update.target {
             if target != state.data.session_config.target {
+                if let Some(metrics) = &mut state.terminal_metrics {
+                    metrics.context_valid = false;
+                }
                 state.data.session_config.plan_file_dir = None;
                 state.data.memory_view.history.clear();
                 state.data.memory_view.history_offset = 0;
@@ -394,6 +422,9 @@ impl SessionControl for SessionCoordinator {
         }
         if let Some(workspace) = update.workspace {
             if workspace != state.data.session_config.workspace.root {
+                if let Some(metrics) = &mut state.terminal_metrics {
+                    metrics.context_valid = false;
+                }
                 state.data.session_config.plan_file_dir = None;
             }
             state.data.session_config.workspace.root = workspace;
@@ -419,6 +450,9 @@ impl SessionControl for SessionCoordinator {
     fn commit_clear(&self, token: &str) -> ControlResult<()> {
         let mut state = self.state.lock().unwrap();
         Self::reserved(&state, token, SessionOperation::Clear)?;
+        if let Some(metrics) = &mut state.terminal_metrics {
+            metrics.context_valid = false;
+        }
         state.data.memory_view.history.clear();
         state.data.memory_view.history_offset = 0;
         state.data.memory_view.summary = None;
@@ -510,6 +544,7 @@ impl SessionControl for SessionCoordinator {
         let invocation_id = InvocationId::new(wd_tools::uuid::v4()).unwrap();
         let session = SessionHandle(self.weak.upgrade().unwrap());
         let mut scope = ContextScope::root(state.data.user_info.user_id.to_string());
+        let usage = Arc::<ExecutionUsageCollector>::default();
         scope.workspace = Some(settings.workspace.clone().into());
         scope.execution_origin = environment.origin;
         scope.timer_execution = environment.timer;
@@ -519,6 +554,7 @@ impl SessionControl for SessionCoordinator {
             invocation_id: invocation_id.clone(),
             parent_invocation_id: None,
             definitions: Arc::default(),
+            usage: usage.clone(),
         });
         let (agent_id, workflow_id) = match &settings.target {
             PlanTarget::Agent { agent_id } => (Some(agent_id.clone()), None),
@@ -558,6 +594,7 @@ impl SessionControl for SessionCoordinator {
         });
         state.active = Some(ActiveExecution {
             ctx: ctx.clone(),
+            usage,
             pending_cleanup: HashSet::from([invocation_id.clone()]),
             resources: HashSet::new(),
             mailbox: VecDeque::new(),
@@ -565,6 +602,7 @@ impl SessionControl for SessionCoordinator {
             cancel_reason: None,
             initial_input: None,
         });
+        state.terminal_metrics = None;
         self.publish(&state);
         Ok(ExecutionHandle {
             session,

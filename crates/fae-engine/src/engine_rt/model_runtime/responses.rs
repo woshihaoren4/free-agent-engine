@@ -21,6 +21,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio_stream::Stream;
 
+use super::usage::FailedResponseUsage;
+
 fn invalid(message: impl Into<String>) -> OpenAIError {
     OpenAIError::InvalidArgument(message.into())
 }
@@ -269,8 +271,8 @@ fn usage(response: &Response) -> Result<Value, OpenAIError> {
     }))
 }
 
-pub(super) fn completed(response: Response) -> Result<CreateChatCompletionResponse, OpenAIError> {
-    let finish = finish_reason(&response)?;
+pub(super) fn completed(response: &Response) -> Result<CreateChatCompletionResponse, OpenAIError> {
+    let finish = finish_reason(response)?;
     let mut text = String::new();
     let mut refusal = String::new();
     let mut calls = Vec::new();
@@ -295,7 +297,7 @@ pub(super) fn completed(response: Response) -> Result<CreateChatCompletionRespon
     decode(json!({
         "id": response.id, "created": response.created_at, "model": response.model,
         "object": "chat.completion", "service_tier": response.service_tier,
-        "usage": usage(&response)?,
+        "usage": usage(response)?,
         "choices": [{"index": 0, "finish_reason": finish,
             "message": {"role": "assistant", "content": text,
                 "refusal": (!refusal.is_empty()).then_some(refusal),
@@ -303,13 +305,17 @@ pub(super) fn completed(response: Response) -> Result<CreateChatCompletionRespon
     }))
 }
 
-pub(super) fn stream(inner: ResponseStream) -> ChatCompletionResponseStream {
+pub(super) fn stream(
+    inner: ResponseStream,
+    failed_usage: Option<FailedResponseUsage>,
+) -> ChatCompletionResponseStream {
     Box::pin(ResponsesStream {
         inner,
         id: String::new(),
         model: String::new(),
         created: 0,
         finished: false,
+        failed_usage,
     })
 }
 
@@ -319,6 +325,7 @@ struct ResponsesStream {
     model: String,
     created: u64,
     finished: bool,
+    failed_usage: Option<FailedResponseUsage>,
 }
 
 impl ResponsesStream {
@@ -370,6 +377,9 @@ impl ResponsesStream {
             }
             ResponseStreamEvent::ResponseFailed(event) => {
                 self.finished = true;
+                if let Some(usage) = &self.failed_usage {
+                    usage.observe(&event.response);
+                }
                 return Err(invalid(format!(
                     "Responses API failed: {:?}",
                     event.response.error
@@ -474,7 +484,7 @@ mod tests {
             {"type": "function_call", "id": "item", "call_id": "call",
                 "name": "lookup", "arguments": "{}"}
         ]);
-        let result = completed(response("completed", output)).unwrap();
+        let result = completed(&response("completed", output)).unwrap();
         assert_eq!(result.choices[0].message.content.as_deref(), Some("hello"));
         assert_eq!(
             result.choices[0].finish_reason,
@@ -493,10 +503,10 @@ mod tests {
             reason: "max_output_tokens".into(),
         });
         assert_eq!(
-            completed(incomplete).unwrap().choices[0].finish_reason,
+            completed(&incomplete).unwrap().choices[0].finish_reason,
             Some(FinishReason::Length)
         );
-        assert!(completed(response("failed", json!([]))).is_err());
+        assert!(completed(&response("failed", json!([]))).is_err());
     }
 
     fn event(value: Value) -> Result<ResponseStreamEvent, OpenAIError> {
@@ -529,7 +539,7 @@ mod tests {
             event(json!({"type": "response.completed", "sequence_number": 5,
                 "response": response("completed", output)})),
         ];
-        let chunks = stream(Box::pin(tokio_stream::iter(events)))
+        let chunks = stream(Box::pin(tokio_stream::iter(events)), None)
             .collect::<Vec<_>>()
             .await;
         assert_eq!(chunks.len(), 5);
@@ -571,10 +581,33 @@ mod tests {
                 "response": response("failed", json!([]))}),
             )],
         ] {
-            let mut stream = stream(Box::pin(tokio_stream::iter(events)));
+            let mut stream = stream(Box::pin(tokio_stream::iter(events)), None);
             assert!(stream.next().await.unwrap().is_err());
             assert!(stream.next().await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn provider_failure_keeps_terminal_usage_without_hiding_the_error() {
+        let collector = std::sync::Arc::<fae_agent::ExecutionUsageCollector>::default();
+        let observed = FailedResponseUsage::default();
+        let failed = event(json!({"type": "response.failed", "sequence_number": 0,
+            "response": response("failed", json!([]))}));
+        let source = stream(
+            Box::pin(tokio_stream::iter([failed])),
+            Some(observed.clone()),
+        );
+        let response = super::super::usage::track(
+            fae_agent::ModelResponse::Streaming(source),
+            Some(collector.begin()),
+            Some(observed),
+        );
+        let mut response = response.into_stream().unwrap();
+        assert!(response.next().await.unwrap().is_err());
+        assert!(response.next().await.is_none());
+        let usage = collector.freeze().unwrap();
+        assert_eq!(usage.total_tokens, 5);
+        assert!(usage.complete);
     }
 }
 

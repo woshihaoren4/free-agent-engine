@@ -2,6 +2,7 @@
 mod file_browser;
 mod input;
 mod log_capture;
+mod metrics;
 mod render;
 mod state;
 mod terminal;

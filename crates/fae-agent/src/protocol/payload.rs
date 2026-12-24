@@ -389,6 +389,19 @@ pub struct AcceptanceFact {
 pub struct ExecutionGetResult {
     pub execution: Option<ExecutionView>,
     pub acceptance: Option<AcceptanceFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ExecutionMetrics>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::ExecutionUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

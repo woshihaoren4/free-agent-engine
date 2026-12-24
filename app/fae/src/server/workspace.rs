@@ -96,7 +96,10 @@ impl SingleAgentHook for WorkspaceHook {
     }
 }
 
-async fn append_workspace_prompt(workspace: &Path, prompt: String) -> anyhow::Result<String> {
+pub(super) async fn append_workspace_prompt(
+    workspace: &Path,
+    prompt: String,
+) -> anyhow::Result<String> {
     let fae_dir = workspace.join(".fae");
     let workspace_path = fae_dir.join("workspace.md");
     let workspace_content = read_optional(&workspace_path).await?;

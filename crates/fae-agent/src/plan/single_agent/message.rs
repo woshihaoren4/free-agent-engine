@@ -9,8 +9,29 @@ pub(super) fn estimated_tokens_with_image_cost(
     image_token_cost: usize,
 ) -> usize {
     let mut request = request.clone();
-    let image_count = request
-        .messages
+    let image_count = remove_images(&mut request.messages);
+    let text_tokens = serde_json::to_string(&request)
+        .map(|json| json.chars().count().div_ceil(4).max(1))
+        .unwrap_or(1);
+    text_tokens.saturating_add(image_count.saturating_mul(image_token_cost))
+}
+
+pub(super) fn estimated_input_tokens(
+    mut messages: Vec<ChatCompletionRequestMessage>,
+    tools: &[ChatCompletionTools],
+) -> anyhow::Result<u64> {
+    let image_count = remove_images(&mut messages);
+    let json = serde_json::to_string(&(messages, tools))?;
+    Ok(json
+        .chars()
+        .count()
+        .div_ceil(4)
+        .max(1)
+        .saturating_add(image_count.saturating_mul(image_token_cost())) as u64)
+}
+
+fn remove_images(messages: &mut [ChatCompletionRequestMessage]) -> usize {
+    messages
         .iter_mut()
         .filter_map(|message| match message {
             ChatCompletionRequestMessage::User(message) => match &mut message.content {
@@ -29,12 +50,7 @@ pub(super) fn estimated_tokens_with_image_cost(
             });
             original_len - parts.len()
         })
-        .sum::<usize>();
-
-    let text_tokens = serde_json::to_string(&request)
-        .map(|json| json.chars().count().div_ceil(4).max(1))
-        .unwrap_or(1);
-    text_tokens.saturating_add(image_count.saturating_mul(image_token_cost))
+        .sum()
 }
 
 pub(super) fn image_token_cost() -> usize {
@@ -59,13 +75,29 @@ pub(super) async fn session_message_to_chat(
     message: &SessionMessage,
     image_detail: &ImageDetail,
 ) -> anyhow::Result<ChatCompletionRequestMessage> {
+    history_message(message, image_detail, true).await
+}
+
+pub(super) async fn preview_history_message(
+    message: &SessionMessage,
+    image_detail: &ImageDetail,
+) -> anyhow::Result<ChatCompletionRequestMessage> {
+    history_message(message, image_detail, false).await
+}
+
+async fn history_message(
+    message: &SessionMessage,
+    image_detail: &ImageDetail,
+    load_image: bool,
+) -> anyhow::Result<ChatCompletionRequestMessage> {
     Ok(match &message.role {
         SessionMessageRole::User => {
             ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
-                content: user_message_content(
+                content: user_content(
                     &message.content,
                     message.images.as_deref().unwrap_or_default(),
                     image_detail,
+                    load_image,
                 )
                 .await?,
                 ..Default::default()
@@ -86,6 +118,15 @@ pub(super) async fn user_message_content(
     images: &[String],
     image_detail: &ImageDetail,
 ) -> anyhow::Result<ChatCompletionRequestUserMessageContent> {
+    user_content(text, images, image_detail, true).await
+}
+
+async fn user_content(
+    text: &str,
+    images: &[String],
+    image_detail: &ImageDetail,
+    load_image: bool,
+) -> anyhow::Result<ChatCompletionRequestUserMessageContent> {
     if images.is_empty() {
         return Ok(ChatCompletionRequestUserMessageContent::Text(
             text.to_string(),
@@ -101,7 +142,11 @@ pub(super) async fn user_message_content(
         ));
     }
     for image in images {
-        let url = resolve_image_url(image).await?;
+        let url = if load_image {
+            resolve_image_url(image).await?
+        } else {
+            String::new()
+        };
         parts.push(ChatCompletionRequestUserMessageContentPart::ImageUrl(
             ChatCompletionRequestMessageContentPartImage {
                 image_url: ImageUrl {

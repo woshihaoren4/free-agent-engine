@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use fae_agent::{
     ContextNull, Ctx, Event, EventType, RuntimeSelectExec, TaskError, TaskReq, TaskResp, TaskType,
@@ -14,7 +15,10 @@ pub struct ToolsRuntime {
     event_sender: Sender<Event>,
     event_receiver: Receiver<Event>,
     plugins: Option<fae_agent::plugin::adapter::PluginAdapter>,
+    descriptions: Mutex<HashMap<ToolDescriptionKey, Value>>,
 }
+
+type ToolDescriptionKey = (String, Option<String>, Option<PathBuf>);
 
 impl std::fmt::Debug for ToolsRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +40,7 @@ impl Default for ToolsRuntime {
             event_sender,
             event_receiver,
             plugins: None,
+            descriptions: Mutex::default(),
         }
     }
 }
@@ -170,8 +175,42 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
             return Err(fae_agent::Error::RuntimeNoSupport);
         }
 
-        let tool = self.build_tool(ctx, &tool_name, false).await?;
-        Ok(tool.desc(ctx, &tool_name).await?)
+        let plugin = self
+            .plugins
+            .as_ref()
+            .map(|plugins| plugins.tool(ctx, &tool_name))
+            .transpose()?
+            .flatten();
+        let custom = plugin.is_some() || !self.tools_hooks.is_empty();
+        let scope = ctx.scope().ok();
+        let key = (
+            tool_name.clone(),
+            scope.as_ref().and_then(|scope| scope.agent_id.clone()),
+            scope.as_ref().and_then(|scope| scope.workspace.clone()),
+        );
+        if custom && scope.as_ref().is_some_and(|scope| scope.prompt_preview) {
+            return self
+                .descriptions
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no cached description for tool `{tool_name}`").into()
+                });
+        }
+        let tool = match plugin {
+            Some(tool) => tool,
+            None => self.build_tool(ctx, &tool_name, true).await?,
+        };
+        let description = tool.desc(ctx, &tool_name).await?;
+        if custom {
+            self.descriptions
+                .lock()
+                .unwrap()
+                .insert(key, description.clone());
+        }
+        Ok(description)
     }
 
     async fn spawn(&self, task: TaskReq<ToolRequest>) -> fae_agent::Result<()> {

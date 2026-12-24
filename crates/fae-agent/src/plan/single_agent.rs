@@ -79,6 +79,8 @@ pub struct SingleAgentModelConfig {
     pub history_turns: usize,
     #[serde(default = "default_max_completion_tokens")]
     pub max_completion_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<std::num::NonZeroU64>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default = "default_max_tool_iterations")]
@@ -386,6 +388,7 @@ impl SingleAgentEnv {
 }
 
 mod builder;
+mod chat_input;
 mod execution;
 mod message;
 mod planning;

@@ -26,6 +26,7 @@ use crossterm::{
         supports_keyboard_enhancement,
     },
 };
+use fae_agent::protocol::ExecutionMetrics;
 use fae_agent::{ExecutionId, SessionEventData, SessionOutput};
 use ratatui::{
     Frame, Terminal, TerminalOptions, Viewport,
@@ -123,6 +124,7 @@ pub struct TerminalUi {
     user_id: Option<String>,
     model: String,
     subject: String,
+    turn_metrics: Option<ExecutionMetrics>,
     cwd: String,
     messages: Vec<Message>,
     child_streams: HashMap<String, Vec<BufferedMessage>>,
@@ -248,6 +250,7 @@ impl TerminalUi {
             user_id,
             model: model.into(),
             subject: subject.into(),
+            turn_metrics: None,
             cwd: display_cwd(),
             messages: Vec::new(),
             child_streams: HashMap::new(),
@@ -313,7 +316,11 @@ impl TerminalUi {
         });
         self.messages.splice(..0, restored);
         if reveal {
-            let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
+            let ([_, area, ..], _) = frame_areas(
+                self.terminal.get_frame().area(),
+                &self.composer,
+                self.turn_metrics.as_ref(),
+            );
             let layout = self.transcript_layout(transcript_inner(area));
             self.scroll_from_bottom = layout.scroll_limit();
             self.transcript_anchor = None;
@@ -401,6 +408,7 @@ impl TerminalUi {
 
     pub fn clear_session_display(&mut self) {
         self.clear_transcript();
+        self.turn_metrics = None;
         self.input_history.remove(&self.subject);
         self.history_index = None;
         self.history_draft.clear();
@@ -408,8 +416,19 @@ impl TerminalUi {
 
     pub fn set_subject(&mut self, subject: impl Into<String>) {
         self.subject = subject.into();
+        self.turn_metrics = None;
         self.history_index = None;
         self.history_draft.clear();
+    }
+
+    pub(crate) fn set_turn_metrics(&mut self, session: &str, metrics: ExecutionMetrics) {
+        if self.mode == Mode::Agent && self.subject == session {
+            self.turn_metrics = Some(metrics);
+        }
+    }
+
+    pub(crate) fn refresh(&mut self) -> anyhow::Result<()> {
+        self.draw()
     }
 
     pub fn set_execution_model(&mut self, model: &fae_agent::ModelRef) {
@@ -1129,8 +1148,8 @@ impl TerminalUi {
             return;
         }
         let frame_area = self.terminal.get_frame().area();
-        let ([_, _, composer_area, attachment_area, _], layout) =
-            frame_areas(frame_area, &self.composer);
+        let ([_, _, _, composer_area, attachment_area, _], layout) =
+            frame_areas(frame_area, &self.composer, self.turn_metrics.as_ref());
         let max_composer_scroll =
             layout.max_vertical_scroll(composer_area.height.saturating_sub(2));
         let composer_is_editable = matches!(self.state, RunState::Idle | RunState::Failed)
@@ -1172,7 +1191,8 @@ impl TerminalUi {
 
     fn toggle_message_at(&mut self, column: u16, row: u16) {
         let frame_area = self.terminal.get_frame().area();
-        let ([_, transcript_area, ..], _) = frame_areas(frame_area, &self.composer);
+        let ([_, transcript_area, ..], _) =
+            frame_areas(frame_area, &self.composer, self.turn_metrics.as_ref());
         let area = transcript_inner(transcript_area);
         let position = Position::new(column, row);
         if self.mode == Mode::Agent {
@@ -1243,7 +1263,11 @@ impl TerminalUi {
 
     fn release_transcript_anchor(&mut self) {
         if let Some(anchor) = self.transcript_anchor.take() {
-            let ([_, area, ..], _) = frame_areas(self.terminal.get_frame().area(), &self.composer);
+            let ([_, area, ..], _) = frame_areas(
+                self.terminal.get_frame().area(),
+                &self.composer,
+                self.turn_metrics.as_ref(),
+            );
             if let Some(scroll) = self
                 .transcript_layout(transcript_inner(area))
                 .anchored_scroll(anchor)
@@ -1295,6 +1319,7 @@ impl TerminalUi {
                     user_id: user_id.as_deref(),
                     model: &model,
                     subject: &subject,
+                    turn_metrics: self.turn_metrics.as_ref(),
                     cwd: &cwd,
                     state,
                     spinner,
@@ -1352,6 +1377,7 @@ struct ViewModel<'a> {
     user_id: Option<&'a str>,
     model: &'a str,
     subject: &'a str,
+    turn_metrics: Option<&'a ExecutionMetrics>,
     cwd: &'a str,
     state: RunState,
     spinner: usize,
@@ -1364,12 +1390,19 @@ struct ViewModel<'a> {
     copy_mode: bool,
 }
 
-fn frame_areas<'a>(area: Rect, composer: &'a Composer) -> ([Rect; 5], ComposerLayout<'a>) {
+fn frame_areas<'a>(
+    area: Rect,
+    composer: &'a Composer,
+    metrics: Option<&ExecutionMetrics>,
+) -> ([Rect; 6], ComposerLayout<'a>) {
     let composer_layout = composer.layout(area.width.saturating_sub(4));
     let composer_height = composer_layout.lines.len().min(6) as u16 + 2;
     let areas = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(if metrics.is_some() { 2 } else { 3 }),
         Constraint::Min(3),
+        Constraint::Length(metrics.map_or(0, |metrics| {
+            super::metrics::lines(metrics, area.width).len() as u16
+        })),
         Constraint::Length(composer_height),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -1379,13 +1412,21 @@ fn frame_areas<'a>(area: Rect, composer: &'a Composer) -> ([Rect; 5], ComposerLa
 }
 
 fn draw_frame(frame: &mut Frame<'_>, view: ViewModel<'_>) {
-    let (areas, composer_layout) = frame_areas(frame.area(), view.composer);
+    let ([header, transcript, metrics, composer, attachments, footer], composer_layout) =
+        frame_areas(frame.area(), view.composer, view.turn_metrics);
 
-    draw_header(frame, areas[0], &view);
-    draw_transcript(frame, areas[1], &view);
-    draw_composer(frame, areas[2], &view, &composer_layout);
-    draw_attachments(frame, areas[3], &view);
-    draw_footer(frame, areas[4], &view);
+    draw_header(frame, header, &view);
+    draw_transcript(frame, transcript, &view);
+    if let Some(values) = view.turn_metrics {
+        let lines: Vec<_> = super::metrics::lines(values, metrics.width)
+            .into_iter()
+            .map(Line::from)
+            .collect();
+        frame.render_widget(Paragraph::new(lines), metrics);
+    }
+    draw_composer(frame, composer, &view, &composer_layout);
+    draw_attachments(frame, attachments, &view);
+    draw_footer(frame, footer, &view);
 }
 
 fn draw_file_browser(frame: &mut Frame<'_>, browser: &FileBrowser, use_color: bool) {
@@ -3320,8 +3361,8 @@ mod tests {
         let mut area = Rect::default();
         terminal
             .draw(|frame| {
-                let (areas, layout) = frame_areas(frame.area(), composer);
-                area = areas[2];
+                let (areas, layout) = frame_areas(frame.area(), composer, None);
+                area = areas[3];
                 draw_composer(
                     frame,
                     area,
@@ -3332,6 +3373,7 @@ mod tests {
                         user_id: Some("user"),
                         model: "model",
                         subject: "session",
+                        turn_metrics: None,
                         cwd: "/workspace",
                         state: RunState::Idle,
                         spinner: 0,
@@ -4081,6 +4123,7 @@ mod tests {
                         user_id: Some("test-user"),
                         model: "test-model",
                         subject: "test-session",
+                        turn_metrics: None,
                         cwd: "/workspace",
                         state: RunState::Idle,
                         spinner: 0,
@@ -4109,7 +4152,7 @@ mod tests {
 
     #[test]
     fn transcript_scrolls_to_last_word_wrapped_line() {
-        let backend = TestBackend::new(20, 10);
+        let backend = TestBackend::new(20, 13);
         let mut terminal = Terminal::new(backend).unwrap();
         let messages = vec![Message::new(
             MessageKind::Assistant,
@@ -4118,6 +4161,15 @@ mod tests {
             None,
         )];
         let composer = Composer::default();
+        let metrics = ExecutionMetrics {
+            usage: Some(fae_agent::ExecutionUsage {
+                total_tokens: 18_420,
+                complete: true,
+                ..Default::default()
+            }),
+            next_context_tokens: Some(6_350),
+            max_context_tokens: Some(128_000),
+        };
 
         terminal
             .draw(|frame| {
@@ -4130,6 +4182,7 @@ mod tests {
                         user_id: Some("user"),
                         model: "model",
                         subject: "session",
+                        turn_metrics: Some(&metrics),
                         cwd: "/workspace",
                         state: RunState::Idle,
                         spinner: 0,
@@ -4145,7 +4198,15 @@ mod tests {
             })
             .unwrap();
 
-        assert!(terminal.backend().to_string().contains("FINAL_END"));
+        let content = terminal.backend().to_string();
+        for text in ["Turn 18.42k", "Ctx ~6.35k (5.0%)", "FINAL_END", "Message"] {
+            assert!(content.contains(text), "{text} missing from {content}");
+        }
+        let lines: Vec<_> = content.lines().collect();
+        let row = |text| lines.iter().position(|line| line.contains(text)).unwrap();
+        assert!(row("FINAL_END") < row("Turn 18.42k"));
+        assert_eq!(row("Turn 18.42k") + 1, row("Ctx ~6.35k (5.0%)"));
+        assert_eq!(row("Ctx ~6.35k (5.0%)") + 1, row("Message"));
     }
 
     #[test]

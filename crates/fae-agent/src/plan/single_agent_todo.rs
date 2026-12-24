@@ -861,6 +861,7 @@ mod tests {
                 model: "test-model".to_string(),
                 image_detail: Default::default(),
                 trigger_compression_size: usize::MAX,
+                max_context_tokens: None,
                 history_turns: 10,
                 max_completion_tokens: Some(1024),
                 temperature: None,

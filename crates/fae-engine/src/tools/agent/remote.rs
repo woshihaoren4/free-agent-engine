@@ -3,9 +3,10 @@ use crate::session::transport::{
 };
 use anyhow::Context;
 use fae_agent::{
-    CloudSubAgent, Ctx, ExecutionId, ExecutionStatus, PlanTarget, RequestId, SessionId, protocol::*,
+    CloudSubAgent, Ctx, ExecutionId, ExecutionStatus, ExecutionUsageCollector, PlanTarget,
+    RequestId, SessionId, protocol::*,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,12 +25,22 @@ pub(super) async fn call(
         endpoint: format!("{}{SESSION_ROUTE}", target.addr),
         token: target.token()?,
         session_id,
+        target: PlanTarget::Agent {
+            agent_id: agent_id.into(),
+        },
     };
+    let collector = ctx.scope().ok().and_then(|scope| {
+        scope
+            .execution
+            .as_ref()
+            .map(|binding| binding.usage.clone())
+    });
     let mut run = RemoteRun::default();
+    run.collector = collector;
     let reason = tokio::select! {
         biased;
         reason = ctx.cancellation() => reason.to_string(),
-        result = timeout(EXECUTION_TIMEOUT, client.execute(agent_id, input, target.workspace.clone(), &mut run)) => {
+        result = timeout(EXECUTION_TIMEOUT, client.execute(input, target.workspace.clone(), &mut run)) => {
             match result {
                 Ok(result) => return result,
                 Err(_) => "Timed out waiting for remote execution".into(),
@@ -37,7 +48,7 @@ pub(super) async fn call(
         }
     };
     if run.start_request.is_some() {
-        match timeout(STOP_TIMEOUT, client.stop(&run, &reason)).await {
+        match timeout(STOP_TIMEOUT, client.stop(&mut run, &reason)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => anyhow::bail!("{reason}; remote execution state is unknown: {error}"),
             Err(_) => anyhow::bail!("{reason}; remote execution state is unknown: stop timed out"),
@@ -50,33 +61,48 @@ struct RemoteSession {
     endpoint: String,
     token: String,
     session_id: SessionId,
+    target: PlanTarget,
 }
 
 #[derive(Default)]
 struct RemoteRun {
     start_request: Option<RequestId>,
     execution_id: Option<ExecutionId>,
+    collector: Option<Arc<ExecutionUsageCollector>>,
+    terminal_observed: bool,
+}
+
+impl Drop for RemoteRun {
+    fn drop(&mut self) {
+        if self.start_request.is_some()
+            && !self.terminal_observed
+            && let Some(collector) = &self.collector
+        {
+            collector.missing();
+        }
+    }
 }
 
 impl RemoteSession {
     async fn connect(&self) -> anyhow::Result<Transport> {
         Ok(Transport::new(
-            connect_socket(&self.endpoint, &self.token, None)
-                .await
-                .context("connect to remote FAE")?,
+            connect_socket(
+                &format!("{}?metrics=usage", self.endpoint),
+                &self.token,
+                None,
+            )
+            .await
+            .context("connect to remote FAE")?,
         ))
     }
 
     async fn execute(
         &self,
-        agent_id: &str,
         input: String,
         workspace: Option<String>,
         run: &mut RemoteRun,
     ) -> anyhow::Result<serde_json::Value> {
-        let target = PlanTarget::Agent {
-            agent_id: agent_id.into(),
-        };
+        let target = &self.target;
         let mut socket = self.connect().await?;
         let response = rpc(
             &mut socket,
@@ -97,7 +123,7 @@ impl RemoteSession {
         };
         anyhow::ensure!(
             summary.session_config.session_id == self.session_id
-                && summary.session_config.target == target,
+                && &summary.session_config.target == target,
             "Remote FAE returned a different session ID or Agent target"
         );
 
@@ -119,19 +145,39 @@ impl RemoteSession {
             Ok(ResponsePayload::SessionExecutionStart(started)) if started.accepted => {
                 started.execution_id
             }
-            Ok(_) => anyhow::bail!("Remote FAE did not accept execution"),
-            Err(error) if error.is::<ResponseError>() => return Err(error),
-            Err(_) => {
+            Ok(ResponsePayload::SessionExecutionStart(_)) => {
+                run.start_request = None;
+                anyhow::bail!("Remote FAE did not accept execution")
+            }
+            Err(error)
+                if error.downcast_ref::<ResponseError>().is_some_and(|error| {
+                    matches!(
+                        error.code,
+                        ResponseCode::BadRequest
+                            | ResponseCode::Forbidden
+                            | ResponseCode::NotFound
+                            | ResponseCode::Conflict
+                            | ResponseCode::Unavailable
+                    )
+                }) =>
+            {
+                run.start_request = None;
+                return Err(error);
+            }
+            _ => {
                 // The start may already have run. Reconnect only for a read.
                 socket = self
                     .connect()
                     .await
                     .context("Remote execution state is unknown")?;
-                let fact = self
+                let (fact, result) = self
                     .acceptance(&mut socket, run)
                     .await
                     .context("Remote execution state is unknown")?;
                 if let Some(outcome) = fact.outcome {
+                    if let Some(id) = &fact.execution_id {
+                        self.observe_terminal(run, id, &result);
+                    }
                     return outcome_result(outcome);
                 }
                 fact.execution_id
@@ -139,52 +185,82 @@ impl RemoteSession {
             }
         };
         run.execution_id = Some(execution_id.clone());
+        let result = self.wait_terminal(&mut socket, &execution_id).await?;
+        self.observe_terminal(run, &execution_id, &result);
+        outcome_result(
+            result
+                .execution
+                .and_then(|execution| execution.outcome)
+                .context("Remote execution has no outcome")?,
+        )
+    }
+
+    async fn wait_terminal(
+        &self,
+        socket: &mut Transport,
+        execution_id: &ExecutionId,
+    ) -> anyhow::Result<ExecutionGetResult> {
         loop {
             let args = ExecutionGetRequest {
                 execution_id: Some(execution_id.clone()),
                 input_request_id: None,
             };
-            let view = match self.get(&mut socket, args.clone()).await {
+            let result = match self.get(socket, args.clone()).await {
                 Ok(view) => view,
                 Err(error) if error.is::<ResponseError>() => {
                     return Err(error.context("Remote execution state is unknown"));
                 }
                 Err(_) => {
-                    socket = self
+                    *socket = self
                         .connect()
                         .await
                         .context("Remote execution state is unknown")?;
-                    self.get(&mut socket, args)
+                    self.get(socket, args)
                         .await
                         .context("Remote execution state is unknown")?
                 }
             };
-            let execution = view
+            let execution = result
                 .execution
-                .filter(|view| view.execution_id == execution_id && view.target == target)
+                .as_ref()
+                .filter(|view| &view.execution_id == execution_id && view.target == self.target)
                 .context("Remote execution state is unknown: execution is missing or mismatched")?;
             if execution.status.is_terminal() {
-                return outcome_result(
-                    execution
-                        .outcome
-                        .context("Remote execution has no outcome")?,
-                );
+                return Ok(result);
             }
             sleep(POLL_INTERVAL).await;
         }
     }
 
-    async fn stop(&self, run: &RemoteRun, reason: &str) -> anyhow::Result<()> {
+    fn observe_terminal(&self, run: &mut RemoteRun, id: &ExecutionId, result: &ExecutionGetResult) {
+        if result.execution.as_ref().is_some_and(|view| {
+            &view.execution_id == id && view.target == self.target && view.status.is_terminal()
+        }) {
+            if let Some(collector) = &run.collector {
+                collector.merge_remote(
+                    (self.endpoint.clone(), self.session_id.clone(), id.clone()),
+                    result.metrics.as_ref().and_then(|metrics| metrics.usage),
+                );
+            }
+            run.terminal_observed = true;
+        }
+    }
+
+    async fn stop(&self, run: &mut RemoteRun, reason: &str) -> anyhow::Result<()> {
         let mut socket = self.connect().await?;
         let execution_id = match &run.execution_id {
             Some(id) => id.clone(),
             None => {
-                let fact = self.acceptance(&mut socket, run).await?;
+                let (fact, result) = self.acceptance(&mut socket, run).await?;
+                let Some(id) = fact.execution_id else {
+                    run.start_request = None;
+                    return Ok(());
+                };
                 if fact.outcome.is_some() {
+                    self.observe_terminal(run, &id, &result);
                     return Ok(());
                 }
-                fact.execution_id
-                    .context("could not confirm which execution was accepted")?
+                id
             }
         };
         let reply = self
@@ -204,6 +280,8 @@ impl RemoteSession {
                         || matches!(stopped.status, ExecutionStatus::Stopping | ExecutionStatus::Finishing))),
             "Remote FAE did not acknowledge stop"
         );
+        let result = self.wait_terminal(&mut socket, &execution_id).await?;
+        self.observe_terminal(run, &execution_id, &result);
         Ok(())
     }
 
@@ -211,14 +289,14 @@ impl RemoteSession {
         &self,
         socket: &mut Transport,
         run: &RemoteRun,
-    ) -> anyhow::Result<AcceptanceFact> {
+    ) -> anyhow::Result<(AcceptanceFact, ExecutionGetResult)> {
         let request = run
             .start_request
             .as_ref()
             .context("No remote start was sent")?;
         timeout(Duration::from_secs(2), async {
             loop {
-                let fact = self
+                let result = self
                     .get(
                         socket,
                         ExecutionGetRequest {
@@ -226,12 +304,14 @@ impl RemoteSession {
                             input_request_id: Some(request.clone()),
                         },
                     )
-                    .await?
+                    .await?;
+                let fact = result
                     .acceptance
+                    .as_ref()
                     .filter(|fact| &fact.request_id == request)
                     .context("Remote FAE returned a mismatched acceptance fact")?;
                 if fact.certainty == AcceptanceCertainty::Known {
-                    return Ok(fact);
+                    return Ok((fact.clone(), result));
                 }
                 sleep(POLL_INTERVAL).await;
             }

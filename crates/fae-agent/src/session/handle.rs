@@ -213,4 +213,5 @@ pub struct ExecutionBinding {
     pub invocation_id: InvocationId,
     pub parent_invocation_id: Option<InvocationId>,
     pub definitions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    pub usage: Arc<super::ExecutionUsageCollector>,
 }

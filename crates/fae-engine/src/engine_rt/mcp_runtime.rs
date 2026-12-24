@@ -2,10 +2,11 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
 };
 
 use fae_agent::{
-    Event, EventType, McpQuery, McpRequest, McpResponse, McpServerConfig, McpToolInfo,
+    Ctx, Event, EventType, McpQuery, McpRequest, McpResponse, McpServerConfig, McpToolInfo,
     RuntimeSelectExec, TaskError, TaskReq, TaskResp, TaskType,
 };
 use reqwest::header::{HeaderName, HeaderValue};
@@ -35,6 +36,7 @@ pub struct McpRuntime {
     mcp_dir: PathBuf,
     event_sender: Sender<Event>,
     event_receiver: Receiver<Event>,
+    descriptions: Mutex<HashMap<String, Vec<McpToolInfo>>>,
 }
 
 impl Default for McpRuntime {
@@ -56,6 +58,7 @@ impl McpRuntime {
             mcp_dir: mcp_dir.into(),
             event_sender,
             event_receiver,
+            descriptions: Mutex::default(),
         }
     }
 
@@ -96,7 +99,32 @@ impl RuntimeSelectExec<McpRequest, McpResponse, McpQuery, Vec<McpToolInfo>> for 
         if ty != TaskType::Mcp {
             return Err(fae_agent::Error::RuntimeNoSupport);
         }
-        self.query(&query.server).await
+        let descriptions = self.query(&query.server).await?;
+        self.descriptions
+            .lock()
+            .unwrap()
+            .insert(query.server, descriptions.clone());
+        Ok(descriptions)
+    }
+
+    async fn select_with_context(
+        &self,
+        ctx: &Ctx,
+        ty: TaskType,
+        query: McpQuery,
+    ) -> fae_agent::Result<Vec<McpToolInfo>> {
+        if ty == TaskType::Mcp && ctx.scope().is_ok_and(|scope| scope.prompt_preview) {
+            return self
+                .descriptions
+                .lock()
+                .unwrap()
+                .get(&query.server)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no cached MCP tool descriptions for `{}`", query.server).into()
+                });
+        }
+        self.select(ty, query).await
     }
 
     async fn spawn(&self, task: TaskReq<McpRequest>) -> fae_agent::Result<()> {

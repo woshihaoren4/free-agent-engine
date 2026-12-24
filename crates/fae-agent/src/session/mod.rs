@@ -10,11 +10,13 @@ mod data;
 mod execution;
 mod handle;
 mod id;
+mod usage;
 
 pub use data::*;
 pub use execution::*;
 pub use handle::*;
 pub use id::*;
+pub use usage::*;
 
 #[cfg(test)]
 mod data_tests;

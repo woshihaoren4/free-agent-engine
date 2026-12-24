@@ -239,7 +239,7 @@ async fn model_with_gate(
                             gate.acquire().await.unwrap().forget();
                         }
                         if matches!(text.as_str(), "stream then wait" | "stream before save") {
-                            let (data, end) = responses_events(&json!({"content":"mock answer"}));
+                            let (data, end) = responses_events(&json!({"content":"mock answer"}), true);
                             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{data}\r\n", data.len());
                             let _ = socket.write_all(response.as_bytes()).await;
                             if text == "stream then wait" {
@@ -252,11 +252,13 @@ async fn model_with_gate(
                         }
                         if text.contains("slow") { tokio::time::sleep(Duration::from_secs(30)).await; }
                         let tool_result = messages.last().is_some_and(|m| m["role"] == "tool");
-                        let (delta, reason) = if let Some(input) = text.strip_prefix("cloud:delegate:").or_else(|| text.strip_prefix("local:delegate:")) {
+                        let (delta, reason) = if let Some((agent_id, input)) = text.strip_prefix("cloud:delegate:")
+                            .or_else(|| text.strip_prefix("local:delegate:")).map(|input| ("worker", input))
+                            .or_else(|| text.strip_prefix("nested:delegate:").map(|input| ("leaf", input))) {
                             if tool_result {
                                 (json!({"role":"assistant","content":messages.last().unwrap()["content"]}), "stop")
                             } else {
-                                let args = json!({"agent_id":"worker","input":input});
+                                let args = json!({"agent_id":agent_id,"input":input});
                                 (json!({"role":"assistant","tool_calls":[{"index":0,"id":"cloud-1","type":"function","function":{"name":"agent","arguments":args.to_string()}}]}), "tool_calls")
                             }
                         } else if matches!(text.as_str(), "Retry timeout handling" | "plan:continue") {
@@ -292,9 +294,15 @@ async fn model_with_gate(
                             (json!({"role":"assistant","content":"mock answer","reasoning":"mock thought"}), "stop")
                         } else { (json!({"role":"assistant","content":"mock answer"}), "stop") };
                         let _ = reason;
-                        let (start, end) = responses_events(&delta);
-                        let data = format!("{start}{end}");
-                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
+                        let (start, end) = responses_events(&delta, text != "omit usage");
+                        let (data, content_type) = if body["stream"] == true {
+                            (format!("{start}{end}"), "text/event-stream")
+                        } else {
+                            let data = end.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+                            let event: Value = serde_json::from_str(data).unwrap();
+                            (event["response"].to_string(), "application/json")
+                        };
+                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len());
                         let _ = socket.write_all(response.as_bytes()).await;
                     });
                 }
@@ -406,7 +414,7 @@ fn plan_model_response(body: &Value, messages: &[Value], text: &str) -> (Value, 
     }
 }
 
-fn responses_events(delta: &Value) -> (String, String) {
+fn responses_events(delta: &Value, include_usage: bool) -> (String, String) {
     let (event, output) = if let Some(call) = delta["tool_calls"]
         .as_array()
         .and_then(|calls| calls.first())
@@ -437,9 +445,16 @@ fn responses_events(delta: &Value) -> (String, String) {
             "event: response.reasoning_summary_text.delta\ndata: {reasoning}\n\n"
         ));
     }
-    let complete = json!({"type":"response.completed", "sequence_number":2,
+    let mut complete = json!({"type":"response.completed", "sequence_number":2,
         "response":{"id":"mock", "object":"response", "created_at":1, "model":"mock",
             "status":"completed", "output":output}});
+    if include_usage {
+        complete["response"]["usage"] = json!({
+            "input_tokens":13,"input_tokens_details":{"cached_tokens":4},
+            "output_tokens":7,"output_tokens_details":{"reasoning_tokens":3},
+            "total_tokens":23
+        });
+    }
     start.push_str(&format!(
         "event: {}\ndata: {event}\n\n",
         event["type"].as_str().unwrap()

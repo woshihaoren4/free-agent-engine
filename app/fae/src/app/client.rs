@@ -559,7 +559,7 @@ impl Client {
 }
 fn subscription_route(route: &str, thinking: bool) -> std::borrow::Cow<'_, str> {
     if thinking {
-        format!("{route}?{}", crate::protocol::THINKING_QUERY).into()
+        format!("{route}?{}&metrics=1", crate::protocol::THINKING_QUERY).into()
     } else {
         route.into()
     }
@@ -632,7 +632,7 @@ mod tests {
                 |request: &Request, response: Response| {
                     // Old services route by path and never inspect the query.
                     assert_eq!(request.uri().path(), SESSION_ROUTE);
-                    assert_eq!(request.uri().query(), Some("thinking=1"));
+                    assert_eq!(request.uri().query(), Some("thinking=1&metrics=1"));
                     Ok(response)
                 },
             )

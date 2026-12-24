@@ -1,5 +1,5 @@
 use super::{
-    connection::Outbound,
+    connection::{MetricsCapability, Outbound},
     planning::SessionPlanningHost,
     registry::{Key, Registry},
     replay::Replay,
@@ -27,6 +27,8 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
+
+mod metrics;
 
 pub enum Command {
     Create {
@@ -929,6 +931,7 @@ impl Actor {
                 Ok(ResponsePayload::SessionExecutionGet(ExecutionGetResult {
                     execution,
                     acceptance,
+                    metrics: None,
                 }))
             }
             RequestPayload::SessionConversationList(args) => {
@@ -1326,7 +1329,8 @@ impl Actor {
                     let rid = request.request_id.as_ref().unwrap().to_string();
                     let result = match requests.get(&rid, &content) {
                         Ok(Some(response)) => {
-                            out.send(ServerFrame::Response(response));
+                            drop(requests);
+                            self.send_response(&request, &out, response).await;
                             continue;
                         }
                         Err(error) => Err(error),
@@ -1369,11 +1373,12 @@ impl Actor {
                         break;
                     }
                     requests.push_for_session(rid, content, response.clone(), Some(session_id));
+                    drop(requests);
                     // Subscribe queues its own response before replay.
                     if request.event != MessageEvent::Request(RequestEvent::SessionSubscribe)
                         || response.code != ResponseCode::Success
                     {
-                        out.send(ServerFrame::Response(response));
+                        self.send_response(&request, &out, response).await;
                     }
                 }
                 Command::InternalStart {

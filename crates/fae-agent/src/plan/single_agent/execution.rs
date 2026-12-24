@@ -440,7 +440,12 @@ impl SingleAgentPlan {
         let mut messages = self.messages.clone();
         let mut tools = self.template.tool_definitions.clone();
         if let Some(planning) = &self.planning {
-            append_planning_prompt(&mut messages, planning)?;
+            append_planning_prompt(
+                &mut messages,
+                planning.explicit,
+                planning.document(),
+                planning.filename_suffix(),
+            )?;
             if planning.can_create_document() {
                 tools.push(PlanningTurn::definition());
             }
@@ -673,43 +678,20 @@ impl SingleAgentPlan {
         history: Vec<SessionMessage>,
         task_id: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.messages.clear();
-        let history_limit = self.template.model.history_turns.saturating_mul(2);
-        let history_start = history.len().saturating_sub(history_limit);
-        let summary_start = history
-            .iter()
-            .rposition(|message| message.role == SessionMessageRole::Summary)
-            .unwrap_or(0);
-        let start = history_start.max(summary_start);
-        let mut prompt = self.template.prompt.clone();
-        if let Some(runtime) = &self.template.runtime_context {
-            let environment =
-                runtime_environment(&self.ctx, &self.template, history.len() - start, start).await;
-            append_prompt_section(
-                &mut prompt,
-                "runtime",
-                priority::RUNTIME,
-                runtime.to_prompt_with_environment(environment)?,
-            )?;
-        }
-        let prompt = prompt_with_user_memory(&prompt, &self.user_memory)?;
-        let prompt = self
-            .template
-            .hook
-            .on_prompt(&self.hook_context(task_id), prompt)
-            .await?;
-        if !prompt.is_empty() {
-            self.messages.push(ChatCompletionRequestMessage::System(
-                ChatCompletionRequestSystemMessage {
-                    content: prompt.into(),
-                    ..Default::default()
-                },
-            ));
-        }
-        for message in &history[start..] {
-            self.messages
-                .push(session_message_to_chat(message, &self.template.model.image_detail).await?);
-        }
+        self.messages = chat_input::baseline(
+            &self.ctx,
+            &self.template,
+            &history,
+            &self.user_memory,
+            false,
+            async |prompt| {
+                self.template
+                    .hook
+                    .on_prompt(&self.hook_context(task_id), prompt)
+                    .await
+            },
+        )
+        .await?;
         for message in &self.additional_history {
             self.messages
                 .push(session_message_to_chat(message, &self.template.model.image_detail).await?);

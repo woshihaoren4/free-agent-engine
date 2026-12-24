@@ -249,6 +249,164 @@ async fn finish(client: &mut Client) -> (ExecutionId, ExecutionOutcome) {
     .unwrap()
 }
 
+fn metrics_request(sid: &str, execution_id: ExecutionId) -> ProtocolMessage {
+    ProtocolMessage::request(
+        RequestId::new(wd_tools::uuid::v4()).unwrap(),
+        Some(SessionId::new(sid).unwrap()),
+        RequestPayload::SessionExecutionGet(ExecutionGetRequest {
+            execution_id: Some(execution_id),
+            input_request_id: None,
+        }),
+    )
+    .unwrap()
+}
+
+async fn execution_metrics(
+    service: &Service,
+    sid: &str,
+    id: ExecutionId,
+) -> fae_agent::protocol::ExecutionMetrics {
+    let mut socket = client::connect(
+        &service.home,
+        &service.config,
+        "/api/0.1.0/session?thinking=1&metrics=1",
+    )
+    .await
+    .unwrap();
+    let get = metrics_request(sid, id);
+    let Some(ResponsePayload::SessionExecutionGet(result)) =
+        exchange(&mut socket, &get).await.decode_for(&get).unwrap()
+    else {
+        panic!("expected execution result");
+    };
+    result.metrics.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execution_metrics_count_nested_agents_and_negotiate_on_reconnect() {
+    let (base, _requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    for id in ["fae", "worker", "leaf"] {
+        service.init(id).await;
+    }
+    for (parent, child) in [("fae", "worker"), ("worker", "leaf")] {
+        let path = service.home.join(format!("agents/{parent}_config.json"));
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["sub_agents"] = json!([{"type":"local","id":child}]);
+        config["model"]["max_context_tokens"] = json!(128_000);
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    }
+    let mut caller = agent(&service).await;
+    let mut concurrent = agent(&service).await;
+    start_agent(&mut caller, "local:delegate:nested:delegate:leaf task").await;
+    start_agent(&mut concurrent, "independent session").await;
+    let ((id, result), (other_id, other_result)) =
+        tokio::join!(finish(&mut caller), finish(&mut concurrent));
+    assert!(client::outcome_result(result).is_ok());
+    assert!(client::outcome_result(other_result).is_ok());
+    let sid = caller.sid().to_owned();
+    drop(caller);
+
+    let get = metrics_request(&sid, id);
+    let mut full = client::connect(
+        &service.home,
+        &service.config,
+        "/api/0.1.0/session?thinking=1&metrics=1",
+    )
+    .await
+    .unwrap();
+    let response = exchange(&mut full, &get).await;
+    let metrics = &response.payload["metrics"];
+    assert_eq!(
+        metrics["usage"],
+        json!({
+            "input_tokens":65, "output_tokens":35, "total_tokens":115, "complete":true
+        })
+    );
+    assert!(metrics["next_context_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(metrics["max_context_tokens"], 128_000);
+
+    // All three clients send the same request ID, exercising the shared cache.
+    let mut legacy = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    assert!(
+        exchange(&mut legacy, &get)
+            .await
+            .payload
+            .get("metrics")
+            .is_none()
+    );
+    let mut usage = client::connect(
+        &service.home,
+        &service.config,
+        "/api/0.1.0/session?metrics=usage",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exchange(&mut usage, &get).await.payload["metrics"],
+        json!({"usage":metrics["usage"]})
+    );
+    assert_eq!(
+        execution_metrics(&service, concurrent.sid(), other_id.clone())
+            .await
+            .usage
+            .unwrap()
+            .total_tokens,
+        23
+    );
+    let changed = service.home.join("different workspace");
+    std::fs::create_dir(&changed).unwrap();
+    concurrent
+        .request(RequestPayload::SessionConfigUpdate(ConfigUpdateRequest {
+            workspace: Some(changed.to_string_lossy().into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let after_change = execution_metrics(&service, concurrent.sid(), other_id).await;
+    assert!(after_change.next_context_tokens.is_none());
+    assert_eq!(after_change.usage.unwrap().total_tokens, 23);
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usage() {
+    let (base, mut requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let path = service.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["model"]["trigger_compression_size"] = json!(5_000);
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut caller = agent(&service).await;
+    start_agent(&mut caller, &"large history ".repeat(1_800)).await;
+    let (id, result) = finish(&mut caller).await;
+    assert_eq!(client::outcome_result(result).unwrap(), "mock answer");
+    assert!(requests.try_recv().unwrap().contains("large history"));
+    assert!(
+        requests
+            .try_recv()
+            .unwrap()
+            .starts_with("Compressed conversation context:")
+    );
+    let metrics = execution_metrics(&service, caller.sid(), id).await;
+    assert_eq!(metrics.usage.unwrap().total_tokens, 46);
+    assert!(metrics.usage.unwrap().complete);
+    assert!(metrics.next_context_tokens.unwrap() < 5_000);
+    start_agent(&mut caller, "omit usage").await;
+    let (id, result) = finish(&mut caller).await;
+    assert!(client::outcome_result(result).is_ok());
+    let metrics = execution_metrics(&service, caller.sid(), id).await;
+    assert!(metrics.usage.is_none());
+    assert!(metrics.next_context_tokens.is_some());
+    assert!(metrics.max_context_tokens.is_none());
+    service.stop().await;
+    model_task.abort();
+}
+
 // Forward real protocol traffic, but disconnect after the first accepted start
 // so the caller has to recover via the request ID.
 async fn lose_first_cloud_start_reply(
@@ -263,7 +421,7 @@ async fn lose_first_cloud_start_reply(
         let mut drop_reply = true;
         while let Ok((tcp, _)) = listener.accept().await {
             let mut peer = tokio_tungstenite::accept_async(tcp).await.unwrap();
-            let mut upstream = client::connect(&home, &config, "/api/0.1.0/session")
+            let mut upstream = client::connect(&home, &config, "/api/0.1.0/session?metrics=usage")
                 .await
                 .unwrap();
             while let Some(Ok(Message::Text(text))) = peer.next().await {
@@ -389,8 +547,14 @@ async fn cloud_sub_agent_preserves_session_workspace_result_and_cancellation() {
     let mut caller = agent(&parent).await;
     let sid = SessionId::new(caller.sid()).unwrap();
     start_agent(&mut caller, "cloud:delegate:child input").await;
-    let (_, outcome) = finish(&mut caller).await;
+    let (id, outcome) = finish(&mut caller).await;
     assert_eq!(client::outcome_result(outcome).unwrap(), "mock answer");
+    let usage = execution_metrics(&parent, caller.sid(), id)
+        .await
+        .usage
+        .unwrap();
+    assert_eq!(usage.total_tokens, 69);
+    assert!(usage.complete);
     assert_eq!(remote_requests.try_recv().unwrap(), "child input");
     assert!(forwarded_starts.try_recv().is_ok());
     assert!(
@@ -495,12 +659,18 @@ async fn cloud_sub_agent_preserves_session_workspace_result_and_cancellation() {
         Some("stream then wait")
     );
     start_agent(&mut caller, "cloud:delegate:while busy").await;
-    let (_, outcome) = finish(&mut caller).await;
+    let (id, outcome) = finish(&mut caller).await;
     let error = client::outcome_result(outcome).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(error.as_str().unwrap()).unwrap()["code"],
         409
     );
+    let usage = execution_metrics(&parent, caller.sid(), id)
+        .await
+        .usage
+        .unwrap();
+    assert_eq!(usage.total_tokens, 46);
+    assert!(usage.complete);
     let stop = |execution_id| {
         RequestPayload::SessionExecutionStop(ExecutionStopRequest {
             execution_id,
@@ -564,11 +734,17 @@ async fn cloud_sub_agent_preserves_session_workspace_result_and_cancellation() {
         panic!("expected remote execution");
     };
     let remote_run = view.execution.unwrap().execution_id;
-    caller.request(stop(parent_run)).await.unwrap();
+    caller.request(stop(parent_run.clone())).await.unwrap();
     assert!(matches!(
         finish(&mut caller).await.1,
         ExecutionOutcome::Cancelled { .. }
     ));
+    let usage = execution_metrics(&parent, caller.sid(), parent_run)
+        .await
+        .usage
+        .unwrap();
+    assert_eq!(usage.total_tokens, 23);
+    assert!(!usage.complete);
     await_cancelled(
         &mut socket,
         remote_rpc(RequestPayload::SessionExecutionGet(ExecutionGetRequest {
@@ -658,8 +834,12 @@ async fn plan_mode_creates_and_reuses_a_session_document() {
         ))
         .await
         .unwrap();
-    let result = client::outcome_result(finish(&mut session).await.1).unwrap();
+    let (id, outcome) = finish(&mut session).await;
+    let result = client::outcome_result(outcome).unwrap();
     assert_eq!(result, json!("plan ready for review"));
+    let metrics = execution_metrics(&service, &sid, id).await;
+    assert_eq!(metrics.usage.unwrap().total_tokens, 92);
+    assert!(metrics.next_context_tokens.is_some());
     let directory = service.home.join(".fae/plans");
     let ResponsePayload::SessionGet(summary) = session
         .request(RequestPayload::SessionGet(Empty {}))

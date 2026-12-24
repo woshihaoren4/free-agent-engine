@@ -211,7 +211,6 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             !explicit_plan || env.planning.is_some(),
             "single-agent plan mode requires an interactive session host"
         );
-        let (config_path, prompt_path, _) = self.source_paths(&env.source)?;
         let (mut config, base_prompt) = if ctx.scope().ok().is_some_and(|s| s.execution.is_some()) {
             self.load_execution_config(&ctx, &env.source).await?
         } else {
@@ -281,12 +280,73 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             ctx.bind_scope(scope)?;
         }
         env.session.bind_context(ctx.clone());
+        let mut template = self
+            .chat_template(rt, &ctx, &env.source, config, &base_prompt, mode)
+            .await?;
+        template.ancestor_agents = ancestor_agents;
+        template.hook = if explicit_plan {
+            Arc::new(CompositeSingleAgentHook::default())
+        } else {
+            self.build_hook().await
+        };
+        let turn_id = env.session.activate_turn()?;
+
+        Ok(build_single_agent_plan(
+            ctx,
+            template,
+            env.input,
+            env.images,
+            turn_id,
+            env.session,
+            mode,
+            env.planning,
+        ))
+    }
+}
+
+impl SingleAgentPlanBuilder {
+    /// Estimate the ordinary chat baseline without starting a turn or building custom hooks.
+    pub async fn preview_chat_context(
+        &self,
+        rt: RT,
+        ctx: &Ctx,
+        source: &SingleAgentSource,
+        (mut config, base_prompt): (SingleAgentConfig, String),
+        session: &crate::SessionConfig,
+        (history, memories): (&[SessionMessage], &[UserMemory]),
+        document: Option<&PlanDocument>,
+        augment_prompt: impl AsyncFnOnce(String) -> anyhow::Result<String>,
+    ) -> anyhow::Result<u64> {
+        config.agent.user_id = ctx.scope()?.user.user_id.clone();
+        config.agent.session_id = session.session_id.to_string();
+        let template = self
+            .chat_template(rt, ctx, source, config, &base_prompt, None)
+            .await?;
+        let mut messages =
+            chat_input::baseline(ctx, &template, history, memories, true, augment_prompt).await?;
+        if let Some(document) = document {
+            append_planning_prompt(&mut messages, false, Some(document), "")?;
+        }
+        message::estimated_input_tokens(messages, &template.tool_definitions)
+    }
+
+    async fn chat_template(
+        &self,
+        rt: RT,
+        ctx: &Ctx,
+        source: &SingleAgentSource,
+        config: SingleAgentConfig,
+        base_prompt: &str,
+        mode: Option<SingleAgentMode>,
+    ) -> anyhow::Result<SingleAgentTemplate> {
+        let (config_path, prompt_path, _) = self.source_paths(source)?;
+        let explicit_plan = mode == Some(SingleAgentMode::Plan);
         let (skills, sub_agents, workflows) = if explicit_plan {
             (vec![], vec![], vec![])
         } else {
             (
                 resolve_skills(&rt, &config.skills).await?,
-                self.resolve_sub_agents(&ctx, &config.agent.name, &config.sub_agents)
+                self.resolve_sub_agents(ctx, &config.agent.name, &config.sub_agents)
                     .await?,
                 resolve_workflows(&rt, &config.workflows).await?,
             )
@@ -300,7 +360,7 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
         let (mut tool_definitions, mut tool_routes) = if explicit_plan {
             (vec![], HashMap::new())
         } else {
-            resolve_tools(&rt, &ctx, &configured_tools).await?
+            resolve_tools(&rt, ctx, &configured_tools).await?
         };
         anyhow::ensure!(
             skills.is_empty()
@@ -322,7 +382,7 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
         let (mcp_definitions, mcp_routes, mcp_tools) = if explicit_plan {
             (vec![], HashMap::new(), vec![])
         } else {
-            resolve_mcp_tools(&rt, &config.mcp_servers).await?
+            resolve_mcp_tools(&rt, ctx, &config.mcp_servers).await?
         };
         for (name, route) in mcp_routes {
             anyhow::ensure!(
@@ -366,7 +426,7 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             tool_definitions.push(workflow_tool_definition(&workflows));
         }
         let prompt = build_prompt(
-            &base_prompt,
+            base_prompt,
             &config.prompt_sections,
             &skills,
             &mcp_tools,
@@ -381,39 +441,20 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
             &prompt_path,
         );
         runtime_context.bind_environment(ctx.scope()?.as_ref());
-        let hook = if explicit_plan {
-            Arc::new(CompositeSingleAgentHook::default())
-        } else {
-            self.build_hook().await
-        };
-        let template = SingleAgentTemplate {
+        Ok(SingleAgentTemplate {
             agent: config.agent,
             prompt,
             runtime_context: Some(runtime_context),
-            runtime: Some(rt.clone()),
+            runtime: Some(rt),
             execution_mode: "chat",
             model: config.model,
             tool_definitions,
             tool_routes,
-            ancestor_agents,
-            hook,
-        };
-        let turn_id = env.session.activate_turn()?;
-
-        Ok(build_single_agent_plan(
-            ctx,
-            template,
-            env.input,
-            env.images,
-            turn_id,
-            env.session,
-            mode,
-            env.planning,
-        ))
+            ancestor_agents: Vec::new(),
+            hook: Arc::new(CompositeSingleAgentHook::default()),
+        })
     }
-}
 
-impl SingleAgentPlanBuilder {
     pub(super) async fn resolve_sub_agents(
         &self,
         ctx: &Ctx,

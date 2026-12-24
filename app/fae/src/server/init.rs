@@ -64,6 +64,7 @@ pub async fn initialize(home: &Path, args: &InitArgs) -> anyhow::Result<InitResu
             model: args.model.clone(),
             image_detail: Default::default(),
             trigger_compression_size: 32_000,
+            max_context_tokens: None,
             history_turns: DEFAULT_HISTORY_TURNS,
             max_completion_tokens: Some(65_536),
             temperature: None,

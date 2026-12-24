@@ -23,9 +23,39 @@ pub struct Queued {
 pub struct Outbound {
     pub id: String,
     pub thinking: bool,
+    pub metrics: MetricsCapability,
     tx: mpsc::Sender<Queued>,
     bytes: Arc<Semaphore>,
     close: watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum MetricsCapability {
+    #[default]
+    None,
+    Usage,
+    Full,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Capabilities {
+    thinking: bool,
+    metrics: MetricsCapability,
+}
+
+impl Capabilities {
+    fn from_query(query: &str) -> Self {
+        let mut result = Self::default();
+        for entry in query.split('&') {
+            match entry {
+                "thinking=1" => result.thinking = true,
+                "metrics=1" => result.metrics = MetricsCapability::Full,
+                "metrics=usage" => result.metrics = MetricsCapability::Usage,
+                _ => {}
+            }
+        }
+        result
+    }
 }
 impl Outbound {
     #[cfg(test)]
@@ -36,6 +66,7 @@ impl Outbound {
             Self {
                 id: "test".into(),
                 thinking: false,
+                metrics: MetricsCapability::None,
                 tx,
                 bytes: Arc::new(Semaphore::new(16 * 1024 * 1024)),
                 close,
@@ -108,14 +139,14 @@ pub async fn upgrade(
     WebSocketStream<TcpStream>,
     String,
     Option<crate::session_host::LarkPrincipal>,
-    bool,
+    Capabilities,
 )> {
     let route = Arc::new(std::sync::Mutex::new(String::new()));
     let selected = route.clone();
     let principal = Arc::new(std::sync::Mutex::new(None));
     let authenticated = principal.clone();
-    let thinking = std::sync::atomic::AtomicBool::new(false);
-    let wants_thinking = &thinking;
+    let capabilities = std::sync::Mutex::new(Capabilities::default());
+    let selected_capabilities = &capabilities;
     let ws = tokio::time::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::accept_hdr_async_with_config(
@@ -168,13 +199,13 @@ pub async fn upgrade(
                         .unwrap());
                 }
                 *selected.lock().unwrap() = request.uri().path().into();
-                wants_thinking.store(
-                    matches!(
-                        request.uri().path(),
-                        "/api/0.1.0/session" | crate::protocol::TUI_SESSION_ROUTE
-                    ) && request.uri().query() == Some(crate::protocol::THINKING_QUERY),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                if matches!(
+                    request.uri().path(),
+                    "/api/0.1.0/session" | crate::protocol::TUI_SESSION_ROUTE
+                ) {
+                    *selected_capabilities.lock().unwrap() =
+                        Capabilities::from_query(request.uri().query().unwrap_or_default());
+                }
                 Ok(response)
             },
             Some(
@@ -187,12 +218,12 @@ pub async fn upgrade(
     .await??;
     let path = route.lock().unwrap().clone();
     let principal = principal.lock().unwrap().clone();
-    Ok((ws, path, principal, thinking.into_inner()))
+    Ok((ws, path, principal, capabilities.into_inner().unwrap()))
 }
 
 pub fn transport(
     ws: WebSocketStream<TcpStream>,
-    thinking: bool,
+    capabilities: Capabilities,
 ) -> (
     Outbound,
     mpsc::Receiver<String>,
@@ -204,7 +235,8 @@ pub fn transport(
     let (close, mut closed) = watch::channel(false);
     let outbound = Outbound {
         id: wd_tools::uuid::v4(),
-        thinking,
+        thinking: capabilities.thinking,
+        metrics: capabilities.metrics,
         tx,
         bytes: Arc::new(Semaphore::new(MAX_FRAME)),
         close,
@@ -295,6 +327,7 @@ mod tests {
             Outbound {
                 id: "test".into(),
                 thinking: false,
+                metrics: MetricsCapability::None,
                 tx,
                 bytes: Arc::new(Semaphore::new(MAX_FRAME)),
                 close,

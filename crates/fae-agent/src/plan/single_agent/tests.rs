@@ -149,6 +149,7 @@ mod tests {
                 model: "test-model".to_string(),
                 image_detail: Default::default(),
                 trigger_compression_size: 8_192,
+                max_context_tokens: None,
                 history_turns: 10,
                 max_completion_tokens: Some(1_024),
                 temperature: Some(0.0),
@@ -741,6 +742,65 @@ mod tests {
             let messages = serde_json::to_string(&plan.messages[1..]).unwrap();
             assert!(!messages.contains("old summary outside window"));
         }
+    }
+
+    #[tokio::test]
+    async fn preview_matches_the_ordinary_request_before_new_input() {
+        #[derive(Debug)]
+        struct WorkspacePrompt;
+
+        #[async_trait::async_trait]
+        impl SingleAgentHook for WorkspacePrompt {
+            async fn on_prompt(
+                &self, _ctx: &SingleAgentHookContext<'_>, prompt: String,
+            ) -> anyhow::Result<String> {
+                Ok(format!("{prompt}\nworkspace rules"))
+            }
+        }
+
+        let mut template = test_template();
+        template.model.history_turns = 3;
+        template.hook = Arc::new(WorkspacePrompt);
+        template.tool_definitions.push(serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name":"read_file", "description":"Read the requested file"}
+        })).unwrap());
+        let history = vec![
+            SessionMessage::user("obsolete question"),
+            SessionMessage::assistant("obsolete answer"),
+            SessionMessage::summary("saved summary"),
+            SessionMessage::user_with_images(
+                "saved user text", vec![format!("data:image/png;base64,{}", "A".repeat(10_000))],
+            ),
+            SessionMessage::assistant("saved answer"),
+        ];
+        let memories = vec![UserMemory {
+            id: 1, category: crate::UserMemoryCategory::Preference,
+            content: "saved preference".into(), confidence: crate::UserMemoryConfidence::UserConfirmed,
+            updated_at: "2026-09-20T00:00:00Z".into(),
+        }];
+        let mut plan = SingleAgentPlan::new(
+            Ctx::null(), template, "current input excluded from preview".into(), 1, CommonSession::new(),
+        );
+        plan.user_memory = memories.clone();
+        plan.prepare_messages(history.clone(), None).await.unwrap();
+        let mut ordinary = plan.model_request().unwrap();
+        ordinary.messages.pop();
+        let preview = chat_input::baseline(
+            &plan.ctx, &plan.template, &history, &memories, true,
+            async |prompt| plan.template.hook.on_prompt(&plan.hook_context(None), prompt).await,
+        ).await.unwrap();
+        assert_eq!(preview.len(), 4);
+        let contents = serde_json::to_string(&preview).unwrap();
+        for expected in ["workspace rules", "saved summary", "saved preference", "saved user text", "saved answer"] {
+            assert!(contents.contains(expected), "preview omitted {expected}");
+        }
+        assert!(!contents.contains("obsolete"));
+        assert!(!contents.contains("current input"));
+        assert!(!contents.contains("base64"));
+        let tools = ordinary.tools.as_deref().unwrap();
+        let context = message::estimated_input_tokens(preview.clone(), tools).unwrap();
+        assert_eq!(context, message::estimated_input_tokens(ordinary.messages, tools).unwrap());
+        assert!(context > message::estimated_input_tokens(preview, &[]).unwrap());
     }
 
     #[test]
@@ -2344,6 +2404,7 @@ user-defined rules, and other long-term facts."
                 model: "test-model".to_string(),
                 image_detail: Default::default(),
                 trigger_compression_size: 1_024,
+                max_context_tokens: None,
                 history_turns: 2,
                 max_completion_tokens: None,
                 temperature: None,

@@ -25,7 +25,7 @@ TUI 按 `--token` → `FAE_TUI_TOKEN` → `<FAE_HOME>/server/server.token` 选�
 
 Agent 和 Session 均在远端查找。首次打开默认会话走 TUI 专用路由，显式 `--session-id`、会话命令和重连走公共路由。`--workspace` 指远端已有的绝对目录；未指定时复用服务保存的目录，新会话默认使用服务进程的当前目录。历史通过 `conversation/list` 分页读取，每页最多 100 条；`/clear` 只清屏并回到历史末尾。图片可用 URL 或 `data:`，不支持本机路径附件。重连沿用原地址和凭证来源（文件会重读），按原会话与游标续订；会话失效或流标识变化时需重新打开。
 
-Agent TUI 在会话 WebSocket 地址上加 `?thinking=1`，并按 `0.1.0` 协议发送普通订阅请求。支持该能力的服务用独立的流标识和游标实时投递及回放思考增量；思考块使用同一轮模型响应的 `output_id`，与正文分开。旧服务忽略查询参数，TUI 继续显示实际收到的正文和工具事件；未启用该能力的客户端也继续使用原有游标和回放规则。历史分页只恢复用户和助手消息，思考与工具详情不写入会话历史；重连仅可补齐仍在服务回放窗口内的事件。
+Agent TUI 在会话 WebSocket 地址上加 `?thinking=1&metrics=1`，并按 `0.1.0` 协议发送普通订阅请求。支持思考能力的服务用独立的流标识和游标实时投递及回放思考增量；思考块使用同一轮模型响应的 `output_id`，与正文分开。旧服务可以继续投递正文和工具事件；未启用思考能力的客户端继续使用原有游标和回放规则。历史分页只恢复用户和助手消息，思考与工具详情不写入会话历史；重连仅可补齐仍在服务回放窗口内的事件。
 
 ## 执行与存储
 
@@ -70,6 +70,8 @@ Agent TUI 在会话 WebSocket 地址上加 `?thinking=1`，并按 `0.1.0` 协议
 委派通过公共会话路由，用父 `session_id` [打开或创建会话](#websocket-协议-010)，核对返回的 ID 和 Agent 目标，再用独立 `request_id` 发送 `execution/start`。远端启动自己的根 Execution；客户端按 `execution_id` 用 `execution/get` 查询终态，不订阅中间输出。同一会话并发执行会返回忙；远程委派绕回仍在执行的同一会话也会被拒绝。
 
 父执行取消或委派等待达到 10 分钟时，客户端最多用 5 秒尝试停止远端执行。若 `start` 回包丢失，用 `execution/get` 的 `input_request_id` 查到受理记录后再发 `execution/stop`。网络异常时只读恢复，不重发 `start`；无法确认时返回状态未知。关闭 WebSocket 不会停止远端执行。
+
+委派连接使用 `?metrics=usage`，仅取远端终态的用量。父执行按远端地址、会话和执行 ID 合并一次；远端用量已经包含该执行的后代。已受理但无法确认终态，或旧服务无法提供用量时，父轮统计标记为不完整。
 
 实现见[子 Agent 配置](../../crates/fae-agent/src/plan/single_agent/sub_agent.rs)、[远程委派客户端](../../crates/fae-engine/src/tools/agent/remote.rs)和[会话注册表](../../app/fae/src/server/registry.rs)。
 
@@ -131,5 +133,7 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 | `/request/stream/` | `next`、`close` |
 
 推送使用 `/event/session/…`。事件的 `session` 包含 `session_id`、`stream_id`、`seq`；客户端用 `execution_id`、`invocation_id`、`output_id` 和 `source` 关联输出。订阅返回 `snapshot` 和 `snapshot_seq`；同一服务实例内可提交 `stream_id`、`after_seq` 续收。回放上限为 4096 项或 16 MiB，游标越界返回 `resume_gap`。服务重启不会重跑中断的 Execution，客户端也不会自动重发未确认的写请求。
+
+声明 `metrics=1` 或 `metrics=usage` 的连接，可以从 `/request/session/execution/get` 的终态响应中读取可选的 `payload.metrics`；`finished` 事件不变，未声明能力的客户端仍收到原有响应。`metrics.usage` 包含 `input_tokens`、`output_tokens`、供应商上报的 `total_tokens` 和 `complete`。确认没有模型调用时用量为完整零值；只收到部分用量时 `complete` 为 `false`；没有可用上报时省略 `usage`。`metrics=1` 还可返回可选的 `next_context_tokens` 和 `max_context_tokens`，见[上下文估算](prompt.md#下一轮上下文估算)。指标随服务保留的最近执行提供，不写入会话历史或快照。
 
 主要实现见 [会话协调器](../../crates/fae-engine/src/session/coordinator.rs)、[服务会话入口](../../app/fae/src/server/session.rs)、[控制入口](../../app/fae/src/server/control.rs) 和 [回放缓存](../../app/fae/src/server/replay.rs)。

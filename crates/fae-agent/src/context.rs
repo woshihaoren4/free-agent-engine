@@ -203,6 +203,8 @@ pub struct ContextScope {
     pub workspace: Option<std::path::PathBuf>,
     pub execution_origin: Option<String>,
     pub timer_execution: Option<Arc<crate::TimerExecutionBinding>>,
+    /// Resolve existing prompt metadata without running custom description providers.
+    pub prompt_preview: bool,
 }
 impl ContextScope {
     pub fn root(user_id: impl Into<String>) -> Self {
@@ -222,6 +224,7 @@ impl ContextScope {
             workspace: None,
             execution_origin: None,
             timer_execution: None,
+            prompt_preview: false,
         }
     }
 }
