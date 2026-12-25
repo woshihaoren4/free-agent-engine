@@ -662,30 +662,11 @@ impl TerminalUi {
                     self.append_stream(MessageKind::Assistant, &title, stream_id, content);
                 }
             }
-            SessionEventData::CompressionStarted {
-                estimated_tokens,
-                trigger_compression_size,
-            } => {
+            data @ (SessionEventData::CompressionStarted { .. }
+            | SessionEventData::CompressionCompleted { .. }) => {
                 self.flush_child_streams(&run_id, None);
                 self.finish_stream();
-                self.messages.push(Message::new(
-                    MessageKind::Notice,
-                    title("Compressing context"),
-                    format!(
-                        "Estimated tokens: {estimated_tokens}, trigger: {trigger_compression_size}"
-                    ),
-                    None,
-                ));
-            }
-            SessionEventData::CompressionCompleted { content } => {
-                self.flush_child_streams(&run_id, None);
-                self.finish_stream();
-                self.messages.push(Message::new(
-                    MessageKind::Notice,
-                    title("Context compressed"),
-                    content,
-                    None,
-                ));
+                self.messages.extend(compression_notice(&agent_name, data));
             }
             SessionEventData::ToolCall { arguments, .. } => {
                 self.flush_child_streams(&run_id, None);
@@ -2597,6 +2578,16 @@ fn apply_output_delta(
     {
         return Ok(());
     }
+    if let Some(notice) = delta
+        .compression_event()
+        .and_then(|event| compression_notice(agent_name, event))
+    {
+        for message in messages.iter_mut() {
+            message.stream_id = None;
+        }
+        messages.push(notice);
+        return Ok(());
+    }
     for block in &delta.content {
         match block {
             ContentBlock::Text { text } if delta.source == OutputSource::Model => {
@@ -2651,6 +2642,26 @@ fn apply_output_delta(
         }
     }
     Ok(())
+}
+
+fn compression_notice(agent: &str, event: SessionEventData) -> Option<Message> {
+    let (label, content) = match event {
+        SessionEventData::CompressionStarted {
+            estimated_tokens,
+            trigger_compression_size,
+        } => (
+            "Compressing context",
+            format!("Estimated tokens: {estimated_tokens}, trigger: {trigger_compression_size}"),
+        ),
+        SessionEventData::CompressionCompleted { content } => ("Context compressed", content),
+        _ => return None,
+    };
+    Some(Message::new(
+        MessageKind::Notice,
+        agent_title(agent, label),
+        content,
+        None,
+    ))
 }
 
 fn tool_transcript_message(
@@ -3945,16 +3956,42 @@ mod tests {
     }
 
     #[test]
-    fn notice_messages_use_blue_headings() {
-        let messages = vec![Message::new(
-            MessageKind::Notice,
-            "Context compressed",
-            "",
-            None,
-        )];
+    fn compression_deltas_render_blue_notices_once() {
+        use fae_agent::protocol::{ContentBlock, OutputDelta, OutputSource};
 
+        let delta = |id: &str, event: SessionEventData| OutputDelta {
+            execution_id: ExecutionId::new("execution").unwrap(),
+            invocation_id: fae_agent::InvocationId::new("invocation").unwrap(),
+            output_id: id.into(),
+            source: OutputSource::Runtime,
+            content: vec![ContentBlock::Json {
+                value: serde_json::to_value(event).unwrap(),
+            }],
+        };
+        let started = delta(
+            "start",
+            SessionEventData::CompressionStarted {
+                estimated_tokens: 8_120,
+                trigger_compression_size: 8_000,
+            },
+        );
+        let completed = delta(
+            "completed",
+            SessionEventData::CompressionCompleted {
+                content: "Summary of the earlier conversation.".into(),
+            },
+        );
+        let mut messages = Vec::new();
+        let mut receipts = Default::default();
+        for delta in [&started, &completed, &started, &completed] {
+            apply_output_delta(&mut messages, &mut receipts, delta, "fae").unwrap();
+        }
+
+        assert_eq!(messages.len(), 2);
+        let plain = plain_transcript(&messages);
+        assert!(plain.contains("fae: Compressing context\n Estimated tokens: 8120, trigger: 8000"));
+        assert!(plain.contains("fae: Context compressed\n Summary of the earlier conversation."));
         let rendered = transcript_text(&messages, true, 0);
-
         assert_eq!(rendered.lines[0].spans[0].style.fg, Some(Color::Blue));
     }
 

@@ -382,8 +382,44 @@ async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usa
     config["model"]["trigger_compression_size"] = json!(5_000);
     std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut caller = agent(&service).await;
-    start_agent(&mut caller, &"large history ".repeat(1_800)).await;
-    let (id, result) = finish(&mut caller).await;
+    let id = start_agent(&mut caller, &"large history ".repeat(1_800)).await;
+    let (result, compression) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut compression = Vec::new();
+        loop {
+            match caller.next().await.unwrap().payload {
+                MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
+                    if let Some(event) = delta.compression_event() {
+                        assert_eq!(delta.execution_id, id);
+                        compression.push((delta.output_id, event));
+                    }
+                }
+                MessagePayload::Event(EventPayload::ExecutionFinished(finished)) => {
+                    assert_eq!(finished.execution_id, id);
+                    break (finished.outcome, compression);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    use fae_agent::SessionEventData::{CompressionCompleted, CompressionStarted};
+    let [
+        (
+            start_id,
+            CompressionStarted {
+                estimated_tokens,
+                trigger_compression_size: 5_000,
+            },
+        ),
+        (completed_id, CompressionCompleted { content }),
+    ] = compression.as_slice()
+    else {
+        panic!("expected start and completion notifications, got {compression:?}");
+    };
+    assert!(*estimated_tokens > 5_000);
+    assert!(!content.is_empty());
+    assert_ne!(start_id, completed_id);
     assert_eq!(client::outcome_result(result).unwrap(), "mock answer");
     assert!(requests.try_recv().unwrap().contains("large history"));
     assert!(

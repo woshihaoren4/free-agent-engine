@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ChannelBinding, ExecutionId, ExecutionOptions, ExecutionOutcome, ExecutionStatus,
     ExecutionView, InputRecord, InvocationId, InvocationView, PlanTarget, RequestId, SessionConfig,
-    SessionId, SessionMessage, Timestamp, UserInfo,
+    SessionEventData, SessionId, SessionMessage, Timestamp, UserInfo,
     plugin::{PluginDeclaration, PluginMount},
 };
 
@@ -494,6 +494,22 @@ pub struct OutputDelta {
 }
 
 impl OutputDelta {
+    /// Compression notifications are runtime output, separate from model and tool output.
+    pub fn compression_event(&self) -> Option<SessionEventData> {
+        let [ContentBlock::Json { value }] = self.content.as_slice() else {
+            return None;
+        };
+        if self.source != OutputSource::Runtime
+            || !matches!(
+                value.get("type")?.as_str()?,
+                "compression_started" | "compression_completed"
+            )
+        {
+            return None;
+        }
+        serde_json::from_value(value.clone()).ok()
+    }
+
     /// Reasoning is an opt-in model block, separate from answer text.
     pub fn reasoning(&self) -> Option<&str> {
         let [ContentBlock::Json { value }] = self.content.as_slice() else {

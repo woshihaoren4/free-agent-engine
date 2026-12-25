@@ -150,6 +150,10 @@ adding a new message or attachments. Set the optional positive integer
 context window to show a percentage. This setting does not affect compression
 or the output limit. Older servers can still be used; they do not send metrics.
 
+When automatic compression runs, the TUI shows live `Compressing context` and
+`Context compressed` notices in the conversation. The first shows the estimated
+tokens and threshold; the second shows the generated summary.
+
 ### Connect the TUI to a remote server
 
 ```bash
@@ -470,6 +474,10 @@ The generated configuration has this shape:
   "workflows": []
 }
 ```
+
+To use a separate model for automatic context compression, set
+`model.compression_model` to its model name. If omitted, `null`, or blank,
+compression uses the main model (`model.model`).
 
 ## Cron timers
 

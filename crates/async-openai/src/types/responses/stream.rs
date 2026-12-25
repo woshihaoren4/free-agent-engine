@@ -189,7 +189,24 @@ pub struct ResponseIncompleteEvent {
 pub struct ResponseOutputItemAddedEvent {
     pub sequence_number: u64,
     pub output_index: u32,
+    #[serde(deserialize_with = "deserialize_added_output_item")]
     pub item: OutputItem,
+}
+
+fn deserialize_added_output_item<'de, D>(deserializer: D) -> Result<OutputItem, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut item = serde_json::Value::deserialize(deserializer)?;
+    if let Some(fields) = item.as_object_mut() {
+        if fields.get("type").and_then(serde_json::Value::as_str) == Some("function_call") {
+            // Some endpoints omit the initial arguments and send them in later deltas.
+            fields
+                .entry("arguments")
+                .or_insert_with(|| serde_json::Value::String(String::new()));
+        }
+    }
+    OutputItem::deserialize(item).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

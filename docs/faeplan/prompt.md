@@ -23,7 +23,7 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 
 模型的 `tools` 字段传递已启用工具的结构化定义，与 System 里的能力目录分开。内置工具、MCP、子 Agent 和 Workflow 的参数契约由各自定义生成。已配置 Skill 的 Agent 需要可以读取 Skill 文件的工具，例如文件或命令工具。
 
-自动压缩由 [CompressionRuntime](../../crates/fae-engine/src/engine_rt/compression_runtime.rs) 发起独立请求；压缩模板和普通 System 分开，摘要再由 Single Agent 使用。Todo 规划/执行使用不同阶段提示与工具约束，见 [single_agent_todo.rs](../../crates/fae-agent/src/plan/single_agent_todo.rs)。保存阶段把用户输入、回答和可保存摘要写入会话历史；内部工具消息、运行事件和插件通知不会自动成为下一轮历史。
+自动压缩由 [CompressionRuntime](../../crates/fae-engine/src/engine_rt/compression_runtime.rs) 发起独立请求；压缩使用 `model.compression_model` 指定的模型，该字段省略、为 `null` 或留空时使用 `model.model`。压缩模板和普通 System 分开，摘要再交给主模型继续推理。Todo 规划/执行使用不同阶段提示与工具约束，见 [single_agent_todo.rs](../../crates/fae-agent/src/plan/single_agent_todo.rs)。保存阶段把用户输入、回答和可保存摘要写入会话历史；内部工具消息、运行事件和插件通知不会自动成为下一轮历史。
 
 修改 Agent 的角色与行为用实例目录里的 prompt 文件；仓库参考模板的变化不会自动更新已安装文件。每次新的 Execution 重新解析 Agent 定义并固定 workspace，子调用继承该目录。项目正文由 [Workspace Hook](../../app/fae/src/server/workspace.rs) 读取；模型消息排列和压缩衔接见 [Single Agent 执行](../../crates/fae-agent/src/plan/single_agent/execution.rs)。
 

@@ -859,6 +859,7 @@ mod tests {
             execution_mode: "chat",
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
+                compression_model: None,
                 image_detail: Default::default(),
                 trigger_compression_size: usize::MAX,
                 max_context_tokens: None,

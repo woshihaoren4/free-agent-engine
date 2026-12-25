@@ -306,6 +306,8 @@ impl SingleAgentPlan {
             .ok()
             .and_then(|scope| scope.execution.clone())
         {
+            use crate::protocol::{ContentBlock, OutputSource};
+
             let is_model = matches!(
                 data,
                 SessionEventData::ModelOutput { .. } | SessionEventData::ModelReasoning { .. }
@@ -320,23 +322,33 @@ impl SingleAgentPlan {
                 .execution
                 .clone()
                 .unwrap_or(binding.clone());
-            let (content, output_id) = match &data {
+            let (content, output_id, source) = match &data {
                 SessionEventData::ModelOutput {
                     content,
                     response_id,
                 } => (
-                    vec![crate::protocol::ContentBlock::Text {
+                    vec![ContentBlock::Text {
                         text: content.clone(),
                     }],
                     response_id
                         .clone()
                         .unwrap_or_else(|| self.response_id.clone()),
+                    OutputSource::Model,
                 ),
                 SessionEventData::ModelReasoning { content } => (
-                    vec![crate::protocol::ContentBlock::Json {
+                    vec![ContentBlock::Json {
                         value: serde_json::json!({"kind": "reasoning", "text": content}),
                     }],
                     self.response_id.clone(),
+                    OutputSource::Model,
+                ),
+                SessionEventData::CompressionStarted { .. }
+                | SessionEventData::CompressionCompleted { .. } => (
+                    vec![ContentBlock::Json {
+                        value: serde_json::to_value(&data)?,
+                    }],
+                    wd_tools::uuid::v4(),
+                    OutputSource::Runtime,
                 ),
                 SessionEventData::ToolCall { call_id, .. }
                 | SessionEventData::ToolOutput { call_id, .. } => {
@@ -345,8 +357,11 @@ impl SingleAgentPlan {
                         value["data"]["task_id"] = serde_json::Value::String(task_id.into());
                     }
                     (
-                        vec![crate::protocol::ContentBlock::Json { value }],
+                        vec![ContentBlock::Json { value }],
                         call_id.clone(),
+                        OutputSource::Tool {
+                            tool_name: Some(source),
+                        },
                     )
                 }
                 _ => return Ok(()),
@@ -356,13 +371,7 @@ impl SingleAgentPlan {
                 crate::ExecutionReport::Output {
                     invocation_id: output_binding.invocation_id,
                     output_id,
-                    source: if is_model {
-                        crate::protocol::OutputSource::Model
-                    } else {
-                        crate::protocol::OutputSource::Tool {
-                            tool_name: Some(source),
-                        }
-                    },
+                    source,
                     content,
                 },
             )?;
@@ -497,6 +506,14 @@ impl SingleAgentPlan {
                     .filter(|message| !matches!(message, ChatCompletionRequestMessage::System(_)))
                     .collect::<Vec<_>>(),
             )?;
+            let model = self
+                .template
+                .model
+                .compression_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .unwrap_or(&self.template.model.model);
             self.stage = SingleAgentStage::Compression;
             return Ok(self.task(
                 TaskType::Any(COMPRESSION_TASK_TYPE.to_string()),
@@ -504,7 +521,7 @@ impl SingleAgentPlan {
                     action: "compression".to_string(),
                     payload: serde_json::json!({
                         "text": content,
-                        "model": self.template.model.model,
+                        "model": model,
                     }),
                 },
             ));

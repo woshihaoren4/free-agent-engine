@@ -114,6 +114,9 @@ Agent ID 必须是单个非空路径组件。配置中的 `agent.name` 必须与
 }
 ```
 
+可设置 `model.compression_model` 指定上下文压缩使用的模型。省略、设为 `null` 或留空时，
+压缩使用主模型 `model.model`。
+
 Prompt 文件保存长期指令，运行时包装为 `<setting>`；模型请求还可包含能力目录、`<runtime>`、
 `<Workspace>` 和 `<UserMemory>`。会话历史作为独立消息进入请求。需要自定义区段时，在
 `prompt_sections` 中配置小写英文 `tag` 与 `text`；冲突时按区段的 `priority` 判断。

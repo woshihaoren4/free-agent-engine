@@ -13,9 +13,10 @@ pub fn ingest(record: &mut Record, message: &Message) {
     }
     match &message.payload {
         MessagePayload::Event(EventPayload::OutputDelta(delta)) => {
-            // complete_query results are delivered from the authoritative
-            // ExecutionFinished outcome, just like the final model answer.
-            if matches!(delta.source, OutputSource::PluginResult { .. }) {
+            // Results come from ExecutionFinished; compression notices are for the TUI.
+            if matches!(delta.source, OutputSource::PluginResult { .. })
+                || delta.compression_event().is_some()
+            {
                 record.seq = seq;
                 return;
             }

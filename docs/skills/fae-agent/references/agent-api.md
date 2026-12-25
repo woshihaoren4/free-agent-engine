@@ -76,6 +76,7 @@ ${FAE_HOST:-~/.fae}/
   },
   "model": {
     "model": "gpt-5",
+    "compression_model": "gpt-5-mini",
     "image_detail": "auto",
     "trigger_compression_size": 32000,
     "history_turns": 10,
@@ -124,6 +125,7 @@ ${FAE_HOST:-~/.fae}/
 | 字段 | 规则 |
 | --- | --- |
 | `model.model` | 非空；必须是当前模型服务可用的模型名 |
+| `model.compression_model` | 可选，仅用于自动上下文压缩；省略、设为 `null`、空串或纯空白时使用 `model.model`。指定模型名时去除首尾空白，模型须对当前模型服务可用 |
 | `model.image_detail` | 可省略，默认 `auto`；图片理解精度，可选 `auto`、`low`、`high`、`original` |
 | `model.trigger_compression_size` | 可省略，默认 `32000`；显式值必须大于 0，估算 token 超过该值时先压缩上下文 |
 | `model.history_turns` | 可为 0；控制读取多少轮历史 |

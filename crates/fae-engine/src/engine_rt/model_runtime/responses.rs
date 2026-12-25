@@ -530,7 +530,7 @@ mod tests {
             event(
                 json!({"type": "response.output_item.added", "sequence_number": 3,
                 "output_index": 2, "item": {"type": "function_call", "id": "item",
-                    "call_id": "call", "name": "lookup", "arguments": ""}}),
+                    "call_id": "call", "name": "lookup", "status": "in_progress"}}),
             ),
             event(
                 json!({"type": "response.function_call_arguments.delta", "sequence_number": 4,
@@ -554,6 +554,10 @@ mod tests {
         assert_eq!(call.index, 2);
         assert_eq!(call.id.as_deref(), Some("call"));
         assert_eq!(
+            call.function.as_ref().unwrap().arguments.as_deref(),
+            Some("")
+        );
+        assert_eq!(
             chunks[3].choices[0].delta.tool_calls.as_ref().unwrap()[0]
                 .function
                 .as_ref()
@@ -567,6 +571,17 @@ mod tests {
             Some(FinishReason::ToolCalls)
         );
         assert_eq!(chunks[4].usage.as_ref().unwrap().total_tokens, 5);
+    }
+
+    #[test]
+    fn requires_arguments_on_done_output_items() {
+        let error = serde_json::from_value::<ResponseStreamEvent>(json!({
+            "type": "response.output_item.done", "sequence_number": 1, "output_index": 0,
+            "item": {"type": "function_call", "id": "item", "call_id": "call",
+                "name": "lookup", "status": "completed"}
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("missing field `arguments`"));
     }
 
     #[tokio::test]

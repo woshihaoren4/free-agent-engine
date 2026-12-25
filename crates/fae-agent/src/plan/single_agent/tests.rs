@@ -147,6 +147,7 @@ mod tests {
             },
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
+                compression_model: None,
                 image_detail: Default::default(),
                 trigger_compression_size: 8_192,
                 max_context_tokens: None,
@@ -217,11 +218,13 @@ mod tests {
         }))
         .unwrap();
 
+        assert_eq!(config.compression_model, None);
         assert_eq!(config.trigger_compression_size, 32_000);
         assert_eq!(config.image_detail, ImageDetail::Auto);
         assert_eq!(config.history_turns, DEFAULT_HISTORY_TURNS);
         assert_eq!(config.max_completion_tokens, Some(32_000));
         assert_eq!(config.max_tool_iterations, 128);
+        assert!(serde_json::to_value(config).unwrap().get("compression_model").is_none());
     }
 
     #[test]
@@ -580,11 +583,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compression_task_selects_model_from_config() {
+        for (configured_model, expected_model) in [
+            (serde_json::Value::Null, "test-model"),
+            (serde_json::json!(""), "test-model"),
+            (serde_json::json!(" \t"), "test-model"),
+            (serde_json::json!(" summary-model "), "summary-model"),
+        ] {
+            let mut template = test_template();
+            let mut config = serde_json::to_value(&template.model).unwrap();
+            config["compression_model"] = configured_model;
+            config["trigger_compression_size"] = serde_json::json!(1);
+            template.model = serde_json::from_value(config).unwrap();
+            let mut plan = SingleAgentPlan::new(
+                Ctx::null(),
+                template,
+                "a long input that exceeds the configured context".to_string(),
+                1,
+                CommonSession::new(),
+            );
+            plan.prepare_messages(Vec::new(), None).await.unwrap();
+
+            let mut task = plan.next_model_task().await.unwrap();
+
+            assert_eq!(
+                task.meta.ty,
+                TaskType::Any(COMPRESSION_TASK_TYPE.to_string())
+            );
+            let request = TaskReq::<WorkflowActionRequest>::try_from_request(&mut task).unwrap();
+            assert_eq!(request.req.payload["model"], expected_model);
+        }
+    }
+
+    #[tokio::test]
     async fn compressed_content_replaces_context_and_is_saved() {
         let session = CommonSession::new();
+        let mut template = test_template();
+        template.model.compression_model = Some("summary-model".to_string());
         let mut plan = SingleAgentPlan::new(
             Ctx::null(),
-            test_template(),
+            template,
             "current question".to_string(),
             1,
             session.clone(),
@@ -613,6 +651,7 @@ mod tests {
             ]
         );
         let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+        assert_eq!(request.req.model, "test-model");
         assert_eq!(request.req.messages.len(), 2);
         assert!(matches!(
             request.req.messages.first(),
@@ -2402,6 +2441,7 @@ user-defined rules, and other long-term facts."
             execution_mode: "chat",
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
+                compression_model: None,
                 image_detail: Default::default(),
                 trigger_compression_size: 1_024,
                 max_context_tokens: None,

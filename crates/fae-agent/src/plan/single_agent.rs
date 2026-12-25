@@ -71,6 +71,8 @@ pub struct SingleAgentInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleAgentModelConfig {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_model: Option<String>,
     #[serde(default)]
     pub image_detail: ImageDetail,
     #[serde(default = "default_trigger_compression_size")]
