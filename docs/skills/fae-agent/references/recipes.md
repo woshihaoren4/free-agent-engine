@@ -271,7 +271,8 @@ fae agent --agent-id release-reviewer --session-id <existing-review-id>
 ```
 
 未知 ID 返回 `404`，不能通过此参数创建指定 ID；Agent 目标不匹配会冲突。
-在空闲 TUI 用 `/session new` 开始新任务，用 `/session id=<id>` 切换已有会话。
+在空闲 TUI 用 `/session new` 随机新建会话，或用 `/session new review-42` 打开或创建指定 ID（保留已有历史）。
+用 `/session id=<id>` 只切换已有会话。
 需要无历史上下文时，将 `history_turns` 设为 `0`。
 
 ## 9. 使用自定义 FAE Home

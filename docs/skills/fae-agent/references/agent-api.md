@@ -468,7 +468,7 @@ fae --workspace /absolute/path/to/workspace agent --agent-id reviewer --session-
 | `/status` | 显示 Session 摘要与执行状态 |
 | `/plan <message>` | 启动 Single Agent 规划轮，在对话中给出方案供审阅 |
 | `/todo <message>` | 使用 single-agent todo mode 规划并执行该条消息 |
-| `/session new` | 创建并切换到新会话 |
+| `/session new [<id>]` | 省略 ID 时随机新建；指定 ID 时打开或创建该会话，保留已有历史 |
 | `/session id=<id>` | 连接已存在且目标匹配的会话 |
 | `/session clean`、`/clean` | 空闲时清理当前会话历史和 todos，保留用户记忆 |
 | `/steer <message>` | 补充正在执行的 Agent |

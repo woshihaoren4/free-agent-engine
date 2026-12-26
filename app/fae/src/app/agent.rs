@@ -9,7 +9,7 @@ use crate::{
     session_command,
     tui::{Mode, PromptAction, TerminalUi, UiAction},
 };
-use fae_agent::{ExecutionId, ExecutionOptions, PlanTarget, protocol::*};
+use fae_agent::{ExecutionId, ExecutionOptions, PlanTarget, SessionId, protocol::*};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -141,6 +141,11 @@ fn history_limit(argument: &str) -> anyhow::Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("Usage: /session history [positive number]"))
 }
 
+fn session_new_argument(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("/session new")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 pub(super) async fn run_once(
     args: AgentArgs,
     home: &Path,
@@ -240,6 +245,7 @@ pub(super) async fn run_tui(
                 continue;
             }
         }
+        let new_session = session_new_argument(&text);
         match text.as_str() {
             "/exit" | "/quit" => { let _ = client.close().await; return Ok(()); }
             "/clear" => {
@@ -255,7 +261,7 @@ pub(super) async fn run_tui(
             }
             "/stop" => { let active = client.active(); if let Err(error) = client.stop_round(active).await { ui.push_error(format!("{error:#}")); } }
             "/help" | "/session -h" | "/session --help" => ui.push_help(
-                "/status  show session state\n/plan <message>  write a plan for review\n/todo <message>  plan and execute\n/session new  create a session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  delete current session data and start fresh\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
+                "/status  show session state\n/plan <message>  write a plan for review\n/todo <message>  plan and execute\n/session new [<id>]  open or create by ID; omit the ID for a random session\n/session id=<id>  select an existing session\n/session list [N]  list recently used sessions (default: 10)\n/session state <name or ID>  show session state and configuration\n/session history [N]  load N older messages (default: 10)\n/session clean, /clean  delete current session data and start fresh\n/clear  clear display\n/steer <message>  supplement a running agent\n/stop  stop the execution\n/exit  leave"),
             "/status" => match client.request(RequestPayload::SessionGet(Empty {})).await {
                 Ok(status) => ui.push_system(serde_json::to_string_pretty(&status)?), Err(error) => ui.push_error(format!("{error:#}")),
             },
@@ -270,25 +276,35 @@ pub(super) async fn run_tui(
                 }
                 Err(error) => ui.push_error(format!("{error:#}")),
             },
-            "/session new" => {
-                match Client::open_tui(&connection, create.clone(), None, false).await {
-                    Ok(new) => { let _ = client.close().await; client = new; ui.clear_transcript(); history.reset_empty(); ui.set_subject(client.sid()); }
-                    Err(error) => ui.push_error(format!("{error:#}")),
-                }
-            }
-            value if value.starts_with("/session id=") => {
-                let id = value.trim_start_matches("/session id=");
-                match Client::open_tui(&connection, create.clone(), Some(id.into()), false).await {
+            value if new_session.is_some() || value.starts_with("/session id=") => {
+                let open = async {
+                    let mut create = create.clone();
+                    let existing = match new_session {
+                        Some("") => None,
+                        Some(id) => {
+                            // An ID in the create payload opens or creates; a lookup ID only opens.
+                            create.session_id = Some(SessionId::new(id)?);
+                            None
+                        }
+                        None => Some(value.trim_start_matches("/session id=").into()),
+                    };
+                    Client::open_tui(&connection, create, existing, false).await
+                }.await;
+                match open {
                     Ok(new) => {
                         let _ = client.close().await;
                         client = new;
                         ui.clear_transcript();
                         ui.set_subject(client.sid());
-                        history = History::new(remote);
-                        if let Err(error) = load_history(&mut ui, &mut client, home, &mut history, DEFAULT_LIMIT, false).await {
-                            ui.push_error(format!("Could not load conversation history: {error:#}"));
+                        if new_session == Some("") {
+                            history.reset_empty();
+                        } else {
+                            history = History::new(remote);
+                            if let Err(error) = load_history(&mut ui, &mut client, home, &mut history, DEFAULT_LIMIT, false).await {
+                                ui.push_error(format!("Could not load conversation history: {error:#}"));
+                            }
+                            restore_latest_metrics(&mut ui, &mut client).await;
                         }
-                        restore_latest_metrics(&mut ui, &mut client).await;
                     }
                     Err(error) => ui.push_error(format!("{error:#}")),
                 }
@@ -554,6 +570,22 @@ async fn restore_invocations(ui: &mut TerminalUi, client: &mut Client, execution
 mod tests {
     use super::*;
     use fae_agent::AgentMode;
+
+    #[test]
+    fn parses_optional_session_new_id_without_matching_other_commands() {
+        assert_eq!(session_new_argument("/session new"), Some(""));
+        assert_eq!(session_new_argument("/session new \t "), Some(""));
+        assert_eq!(
+            session_new_argument("/session new\t review-42  "),
+            Some("review-42")
+        );
+        assert_eq!(
+            session_new_argument("/session new review 42"),
+            Some("review 42")
+        );
+        assert_eq!(session_new_argument("/session newest"), None);
+        assert_eq!(session_new_argument("/session id=review-42"), None);
+    }
 
     #[test]
     fn parses_plan_prompt_and_keeps_ordinary_input_ordinary() {

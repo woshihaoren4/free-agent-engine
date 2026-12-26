@@ -1613,6 +1613,63 @@ async fn tui_default_ignores_config_and_existing_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_session_create_opens_existing_session_without_losing_history() {
+    let mut service = Service::start(None).await;
+    service.init("fae").await;
+    let mut create = create(
+        &service,
+        PlanTarget::Agent {
+            agent_id: "fae".into(),
+        },
+    );
+    create.session_id = Some(SessionId::new("review-42").unwrap());
+    let mut first = Client::open(
+        &service.home,
+        &service.config,
+        create.clone(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.sid(), "review-42");
+    let message = fae_agent::SessionMessage::user("keep this history");
+    fae_engine::SessionRuntime::with_host_dir(&service.home)
+        .add(
+            "fae",
+            first.info.user_info.user_id.as_str(),
+            first.sid(),
+            std::slice::from_ref(&message),
+        )
+        .await
+        .unwrap();
+
+    create.name = "do not overwrite the existing name".into();
+    let mut reopened = Client::open(&service.home, &service.config, create, None, None, None)
+        .await
+        .unwrap();
+    first.close().await.unwrap();
+    assert_eq!(reopened.sid(), "review-42");
+    assert_eq!(reopened.stream, first.stream);
+    assert_eq!(reopened.info.session_config.name, "test session");
+    let ResponsePayload::SessionConversationList(page) = reopened
+        .request(RequestPayload::SessionConversationList(
+            ConversationListRequest {
+                offset: 0,
+                limit: 10,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected conversation history");
+    };
+    assert_eq!(page.messages, vec![message]);
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_use_public_content_multiple_starts_stop_and_existing_history_partition() {
     let (base, mut requests, model_task) = model().await;
     let mut service = Service::start(Some(&base)).await;

@@ -627,7 +627,10 @@ the same session with feedback or clearly ask the Agent to start work. Later
 turns can update the same document if the Agent has file tools configured.
 Use `/todo <message>` to run that message in single-agent todo mode. Available
 session commands also include `/help`, `/status`, `/clear`, `/exit`,
-`/session new`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).
+`/session new [<id>]`, `/session id=<id>`, `/stop` and `/session clean` (also `/clean`).
+In the TUI, `/session new` creates and switches to a session with a random ID.
+Use `/session new review-42` to open or create that ID and keep any existing
+conversation history. `/session id=<id>` only opens an existing session.
 `/clean` deletes the current session's saved configuration, history and caches,
 then opens a fresh session. `/clear` only clears the display.
 Use `/session list 10` to list the current Agent's 10 most recently used sessions,
