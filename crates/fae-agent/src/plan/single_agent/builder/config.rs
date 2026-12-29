@@ -19,10 +19,9 @@ pub(in crate::plan::single_agent) fn validate_config(
         !config.model.model.trim().is_empty(),
         "model cannot be empty"
     );
-    anyhow::ensure!(
-        config.model.trigger_compression_size > 0,
-        "trigger_compression_size must be positive"
-    );
+    if let Some(compression) = &config.compression {
+        compression.validate()?;
+    }
     anyhow::ensure!(
         config.model.max_tool_iterations > 0,
         "max_tool_iterations must be positive"

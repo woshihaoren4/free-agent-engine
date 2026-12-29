@@ -94,7 +94,6 @@ Agent ID 必须是单个非空路径组件。配置中的 `agent.name` 必须与
   "model": {
     "model": "gpt-5",
     "image_detail": "auto",
-    "trigger_compression_size": 32000,
     "history_turns": 10,
     "max_completion_tokens": 65536,
     "temperature": 0.2,
@@ -114,8 +113,10 @@ Agent ID 必须是单个非空路径组件。配置中的 `agent.name` 必须与
 }
 ```
 
-可设置 `model.compression_model` 指定上下文压缩使用的模型。省略、设为 `null` 或留空时，
-压缩使用主模型 `model.model`。
+自动上下文压缩默认开启并复用主模型，默认压缩预算为 128,000 token。在与 `model` 同级的
+`compression` 块中可指定压缩模型，并用 `max_context_tokens` 填写实际输入与输出总上限。
+将整个 `compression` 设为 `null` 可关闭。升级时删除 `model` 中的旧压缩字段；
+如需保留自定义模型或阈值，将它们迁移到新块。
 
 Prompt 文件保存长期指令，运行时包装为 `<setting>`；模型请求还可包含能力目录、`<runtime>`、
 `<Workspace>` 和 `<UserMemory>`。会话历史作为独立消息进入请求。需要自定义区段时，在

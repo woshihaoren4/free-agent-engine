@@ -58,6 +58,8 @@ Python `Runtime` 和 `ChainRuntime` 由 `EngineRuntime` 统一管理。调用方
 
 `SingleAgentHook` 可处理查询、记忆、历史、Prompt、压缩、模型请求/响应、工具请求/响应和保存。`Tools` 提供 `desc/exec`，`Models` 提供 `exec`。SDK 的 `Context` 可读取概要或导出上下文；`Session.send()` 发送独立的结构化输出，不自动写入会话历史；`complete_query()` 可在 `on_query` 结束当前执行。
 
+启用[自动上下文压缩](single-agent-compression.md)时，Agent 先运行 `on_model_req`，再检查该请求的输入阈值。触发后，`on_compression` 接收这份主模型请求，一次压缩只调用一次，返回的对话材料由宿主分段。成功后，宿主重建主模型候选请求并再次调用 `on_model_req`；Hook 必须保留本轮受保护的用户消息及其顺序，否则该请求不会发出。压缩分段本身由 Runtime 调用模型，不经过这两个 Agent Hook。
+
 Worker 调用能力绑定当前 Context 和代际。Provider 的 `ctx`、`rt` 与 continuation 只在当次调用有效；不要保存到后续回调。异步方法运行在事件循环；受支持的同步方法使用有界线程池。Worker 进程与模块命名空间用于隔离执行和状态，不是权限沙箱。
 
 模型完整结果和流分别使用 `{"kind":"completed","response":…}` 和 `{"kind":"streaming","stream_id":…}`。Python 可用 `await self.ctx.stream(iterator)` 注册 async iterator，并用 `stream_next/stream_close` 消费或关闭；Plan 可跨回调保存流 ID，使用新调用能力继续消费。对外返回流时用 `complete(result, streams=[id])` 显式转交租约；公共消费者通过 `/request/stream/next` 和 `/request/stream/close`，以 `owner_request_id` 与 `stream_id` 定位原结果。流有容量、并发和有效期限制，最长 120 秒；迭代器不能使用已过期的调用能力。

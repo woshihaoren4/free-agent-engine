@@ -147,15 +147,14 @@ mod tests {
             },
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
-                compression_model: None,
                 image_detail: Default::default(),
-                trigger_compression_size: 8_192,
                 max_context_tokens: None,
                 history_turns: 10,
                 max_completion_tokens: Some(1_024),
                 temperature: Some(0.0),
                 max_tool_iterations: 4,
             },
+            compression: None,
             prompt_sections: Vec::new(),
             tools: vec!["read_file".to_string()],
             skills: Vec::new(),
@@ -218,8 +217,6 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(config.compression_model, None);
-        assert_eq!(config.trigger_compression_size, 32_000);
         assert_eq!(config.image_detail, ImageDetail::Auto);
         assert_eq!(config.history_turns, DEFAULT_HISTORY_TURNS);
         assert_eq!(config.max_completion_tokens, Some(32_000));
@@ -228,21 +225,35 @@ mod tests {
     }
 
     #[test]
-    fn model_config_uses_trigger_compression_size_field() {
-        let config: SingleAgentModelConfig = serde_json::from_value(serde_json::json!({
-            "model": "test-model",
-            "image_detail": "high",
-            "trigger_compression_size": 16_000,
-            "history_turns": 10
-        }))
-        .unwrap();
-
-        assert_eq!(config.image_detail, ImageDetail::High);
-        assert_eq!(config.trigger_compression_size, 16_000);
-        let value = serde_json::to_value(config).unwrap();
-        assert_eq!(value["image_detail"], "high");
-        assert_eq!(value["trigger_compression_size"], 16_000);
-        assert!(value.get("context_size").is_none());
+    fn compression_config_defaults_and_rejects_explicit_legacy_fields() {
+        let mut value = serde_json::to_value(test_config()).unwrap();
+        assert_eq!(value["compression"], Value::Null);
+        assert!(serde_json::from_value::<SingleAgentConfig>(value.clone()).unwrap().compression.is_none());
+        value.as_object_mut().unwrap().remove("compression");
+        let defaults = serde_json::from_value::<SingleAgentConfig>(value.clone()).unwrap().compression.unwrap();
+        assert_eq!(defaults.model_name("test-model"), "test-model");
+        assert_eq!(defaults.trigger_compression_size, 32_000);
+        assert_eq!(defaults.max_context_tokens, 128_000);
+        assert_eq!(defaults.max_completion_tokens, 1_024);
+        assert_eq!(defaults.max_segments, 3);
+        defaults.validate().unwrap();
+        value["compression"] = serde_json::json!({"max_context_tokens": 16_000});
+        let config = serde_json::from_value::<SingleAgentConfig>(value.clone()).unwrap().compression.unwrap();
+        assert_eq!(config.trigger_compression_size, 32_000);
+        assert_eq!(config.max_completion_tokens, 1_024);
+        assert_eq!(config.max_segments, 3);
+        config.validate().unwrap();
+        for (field, old_value) in [("compression_model", Value::Null), ("trigger_compression_size", serde_json::json!(16_000))] {
+            for enable in [false, true] {
+                let mut legacy = value.clone();
+                if !enable {
+                    legacy.as_object_mut().unwrap().remove("compression");
+                }
+                legacy["model"][field] = old_value.clone();
+                let error = serde_json::from_value::<SingleAgentConfig>(legacy).unwrap_err();
+                assert!(error.to_string().contains("compression.max_context_tokens"));
+            }
+        }
     }
 
     #[test]
@@ -543,7 +554,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_context_requests_compression_before_model() {
         let mut template = test_template();
-        template.model.trigger_compression_size = 1;
+        template.compression = Some(compression_config(1));
         let session = CommonSession::new();
         let mut plan = SingleAgentPlan::new(
             Ctx::null(),
@@ -562,7 +573,7 @@ mod tests {
             TaskType::Any(COMPRESSION_TASK_TYPE.to_string())
         );
         let request = TaskReq::<WorkflowActionRequest>::try_from_request(&mut task).unwrap();
-        assert_eq!(request.req.action, "compression");
+        assert_eq!(request.req.action, crate::CompressionSegmentRequest::ACTION);
         assert_eq!(request.req.payload["model"], "test-model");
         assert!(
             request.req.payload["text"]
@@ -591,10 +602,9 @@ mod tests {
             (serde_json::json!(" summary-model "), "summary-model"),
         ] {
             let mut template = test_template();
-            let mut config = serde_json::to_value(&template.model).unwrap();
-            config["compression_model"] = configured_model;
-            config["trigger_compression_size"] = serde_json::json!(1);
-            template.model = serde_json::from_value(config).unwrap();
+            let mut config = compression_config(1);
+            config.model = serde_json::from_value(configured_model).unwrap();
+            template.compression = Some(config);
             let mut plan = SingleAgentPlan::new(
                 Ctx::null(),
                 template,
@@ -619,7 +629,7 @@ mod tests {
     async fn compressed_content_replaces_context_and_is_saved() {
         let session = CommonSession::new();
         let mut template = test_template();
-        template.model.compression_model = Some("summary-model".to_string());
+        template.compression = Some(compression_config(300));
         let mut plan = SingleAgentPlan::new(
             Ctx::null(),
             template,
@@ -630,15 +640,19 @@ mod tests {
         plan.prepare_messages(
             vec![
                 SessionMessage::user("old question"),
-                SessionMessage::assistant("old answer"),
+                SessionMessage::assistant("old answer".repeat(150)),
             ],
             None,
         )
         .await
         .unwrap();
 
+        let first = plan.next_model_task().await.unwrap();
+        assert!(matches!(first.meta.ty, TaskType::Any(_)));
         let mut task = plan
-            .apply_compression("condensed history and current question".to_string())
+            .handle_compression(WorkflowActionResponse {
+                output: serde_json::to_value(crate::CompressionSegmentOutcome::Summary("condensed history and current question".to_string())).unwrap(),
+            })
             .await
             .unwrap();
 
@@ -652,18 +666,21 @@ mod tests {
         );
         let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
         assert_eq!(request.req.model, "test-model");
-        assert_eq!(request.req.messages.len(), 2);
+        assert_eq!(request.req.messages.len(), 3);
         assert!(matches!(
             request.req.messages.first(),
             Some(ChatCompletionRequestMessage::System(_))
         ));
         assert!(matches!(
-            request.req.messages.last(),
+            request.req.messages.get(1),
             Some(ChatCompletionRequestMessage::User(message))
                 if serde_json::to_string(&message.content)
                     .unwrap()
                     .contains("condensed history")
         ));
+        assert_eq!(request.req.messages.last(), plan.protected_inputs.last().map(|(_, message)| message));
+        let started = session.answer().await.unwrap().unwrap();
+        assert_eq!(started.input_type, "compression_started");
         let event = session.answer().await.unwrap().unwrap();
         assert_eq!(event.runtime_id.as_deref(), Some(COMPRESSION_TASK_TYPE));
         assert_eq!(event.input_type, "compression_completed");
@@ -1851,14 +1868,16 @@ user-defined rules, and other long-term facts."
     async fn user_input_after_compression_is_in_the_next_model_request() {
         let session = CommonSession::new();
         let ctx = Ctx::null();
-        let template = test_template();
+        let mut template = test_template();
+        template.compression = Some(compression_config(300));
         let turn_id = session.activate_turn().unwrap();
         let mut plan =
             SingleAgentPlan::new(ctx, template, "first".to_string(), turn_id, session.clone());
-        plan.prepare_messages(Vec::new(), None).await.unwrap();
-        plan.apply_compression("condensed context".to_string())
-            .await
-            .unwrap();
+        plan.prepare_messages(vec![SessionMessage::assistant("history ".repeat(200))], None).await.unwrap();
+        assert!(matches!(plan.next_model_task().await.unwrap().meta.ty, TaskType::Any(_)));
+        plan.handle_compression(WorkflowActionResponse {
+            output: serde_json::to_value(crate::CompressionSegmentOutcome::Summary("condensed context".to_string())).unwrap(),
+        }).await.unwrap();
         plan.append_user_inputs(vec![AgentInput::text("new constraint")])
             .await
             .unwrap();
@@ -2441,19 +2460,243 @@ user-defined rules, and other long-term facts."
             execution_mode: "chat",
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
-                compression_model: None,
                 image_detail: Default::default(),
-                trigger_compression_size: 1_024,
                 max_context_tokens: None,
                 history_turns: 2,
                 max_completion_tokens: None,
                 temperature: None,
                 max_tool_iterations: 2,
             },
+            compression: None,
             tool_definitions: Vec::new(),
             tool_routes: HashMap::new(),
             ancestor_agents: vec!["test-agent".to_string()],
             hook: Arc::new(CompositeSingleAgentHook::default()),
+        }
+    }
+
+
+    #[tokio::test]
+    async fn compression_uses_strict_trigger_and_can_be_disabled() {
+        let mut plan = SingleAgentPlan::new(Ctx::null(), test_template(), "current".into(), 1, CommonSession::new());
+        let history = vec![SessionMessage::user("past".repeat(300))];
+        plan.prepare_messages(history, None).await.unwrap();
+        let at_boundary = estimated_tokens(&plan.model_request().unwrap());
+        assert_eq!(plan.next_model_task().await.unwrap().meta.ty, TaskType::Model);
+        plan.template.compression = Some(compression_config(at_boundary));
+        assert_eq!(plan.next_model_task().await.unwrap().meta.ty, TaskType::Model);
+        plan.template.compression.as_mut().unwrap().trigger_compression_size -= 1;
+        let mut task = plan.next_model_task().await.unwrap();
+        let segment = compression_payload(&mut task);
+        assert_eq!(segment["total_segments"], 1);
+    }
+
+    #[derive(Debug)]
+    struct CompressionHook {
+        model_calls: Arc<AtomicU64>,
+        compression_calls: Arc<AtomicU64>,
+        remove_protected: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl SingleAgentHook for CompressionHook {
+        async fn on_model_req(
+            &self,
+            _: &SingleAgentHookContext<'_>,
+            mut request: CreateChatCompletionRequest,
+        ) -> anyhow::Result<CreateChatCompletionRequest> {
+            if self.model_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                request.messages.push(summary_chat_message(&"hook-only data ".repeat(120)));
+            } else if self.remove_protected {
+                request.messages.pop();
+            }
+            Ok(request)
+        }
+
+        async fn on_compression(
+            &self,
+            _: &SingleAgentHookContext<'_>,
+            request: CreateChatCompletionRequest,
+        ) -> anyhow::Result<CreateChatCompletionRequest> {
+            self.compression_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn compression_counts_hook_input_and_validates_the_rebuilt_candidate() {
+        for remove_protected in [false, true] {
+            let mut template = test_template();
+            template.compression = Some(compression_config(300));
+            let model_calls = Arc::new(AtomicU64::new(0));
+            let compression_calls = Arc::new(AtomicU64::new(0));
+            template.hook = Arc::new(CompressionHook {
+                model_calls: model_calls.clone(), compression_calls: compression_calls.clone(), remove_protected,
+            });
+            let mut plan = SingleAgentPlan::new(Ctx::null(), template, "current".into(), 1, CommonSession::new());
+            plan.prepare_messages(Vec::new(), None).await.unwrap();
+            let mut task = plan.next_model_task().await.unwrap();
+            let payload = compression_payload(&mut task);
+            assert!(payload["messages"].as_array().unwrap().iter().any(|value| value["kind"] == "hook_message"));
+            let result = plan.handle_compression(summary_outcome("short summary")).await;
+            if remove_protected {
+                assert!(result.unwrap_err().to_string().contains("protected inputs"));
+                assert_eq!(plan.unsaved_messages, vec![SessionMessage::user("current")]);
+            } else {
+                let mut task = result.unwrap();
+                let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+                assert_eq!(request.req.messages.len(), 3);
+            }
+            assert_eq!(model_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(compression_calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnusedPlanningHost;
+
+    #[async_trait::async_trait]
+    impl PlanningHost for UnusedPlanningHost {
+        async fn create_document(&self, _: String) -> anyhow::Result<PlanDocument> {
+            anyhow::bail!("the model has not requested a plan document")
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_plan_retains_tools_and_original_image_after_compression() {
+        let mut template = test_template();
+        template.compression = Some(compression_config(2_400));
+        let url = "data:image/png;base64,test-image";
+        let mut plan = SingleAgentPlan::new_with_images(
+            Ctx::null(), template, "current".into(), vec![url.into()], 1, CommonSession::new(),
+        );
+        plan.planning = Some(PlanningTurn::new(true, PlanningContext {
+            document: None, filename_suffix: "--test.md".into(), host: Arc::new(UnusedPlanningHost),
+        }));
+        plan.prepare_messages(vec![SessionMessage::assistant("old".repeat(2_600))], None).await.unwrap();
+        let mut task = plan.next_model_task().await.unwrap();
+        let payload = compression_payload(&mut task);
+        let data = payload.to_string();
+        assert!(!data.contains(url));
+        assert!(!data.contains("priority"));
+        assert!(payload["messages"].as_array().unwrap().iter().any(|value| {
+            value["kind"] == "current_user" && value["attachments"] == serde_json::json!([{"type":"image","index":1}])
+        }));
+        let mut task = plan.handle_compression(summary_outcome("short summary")).await.unwrap();
+        let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+        assert_eq!(request.req.tools.unwrap(), vec![PlanningTurn::definition()]);
+        assert!(serde_json::to_string(&request.req.messages).unwrap().contains(url));
+        assert!(request.req.messages.contains(&plan.protected_inputs[0].1));
+    }
+
+    #[tokio::test]
+    async fn oversized_previous_summary_and_oversized_final_candidate_recover_once() {
+        for oversized_previous in [false, true] {
+            let mut template = test_template();
+            let mut config = compression_config(300);
+            if oversized_previous {
+                config.max_context_tokens = 5_400;
+                config.max_completion_tokens = 128;
+            }
+            template.compression = Some(config);
+            let mut plan = SingleAgentPlan::new(Ctx::null(), template, "current".into(), 1, CommonSession::new());
+            let history = "a".repeat(if oversized_previous { 10_200 } else { 2_000 });
+            plan.prepare_messages(vec![SessionMessage::assistant(history)], None).await.unwrap();
+            let mut task = plan.next_model_task().await.unwrap();
+            let payload = compression_payload(&mut task);
+            assert_eq!(payload["total_segments"], if oversized_previous { 3 } else { 1 });
+            let summary = if oversized_previous { "\0".repeat(1_000) } else { "x".repeat(2_000) };
+            let mut task = plan.handle_compression(summary_outcome(&summary)).await.unwrap();
+            let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+            assert!(request.req.tools.is_none());
+            let request_text = serde_json::to_string(&request.req.messages).unwrap();
+            assert!(request_text.contains("suggest splitting"));
+            assert!(request_text.contains("current"));
+            assert!(!request_text.contains("Compressed conversation context"));
+            assert_eq!(plan.unsaved_messages, vec![SessionMessage::user("current")]);
+        }
+    }
+
+
+    #[tokio::test]
+    async fn compression_keeps_the_complete_tool_batch_when_an_oversized_result_is_replaced() {
+        let mut template = test_template();
+        let mut config = compression_config(1_200);
+        config.max_context_tokens = 5_400;
+        config.max_completion_tokens = 128;
+        template.compression = Some(config);
+        let mut plan = SingleAgentPlan::new(Ctx::null(), template, "current".into(), 1, CommonSession::new());
+        plan.prepare_messages(vec![SessionMessage::assistant("old history ".repeat(430))], None).await.unwrap();
+        let assistant: ChatCompletionRequestMessage = serde_json::from_value(serde_json::json!({
+            "role":"assistant", "tool_calls":[
+                {"type":"function","id":"big-call","function":{"name":"read_file","arguments":"{\"path\":\"one\"}"}},
+                {"type":"function","id":"small-call","function":{"name":"read_file","arguments":"{\"path\":\"two\"}"}}
+            ]
+        })).unwrap();
+        let tool_message = |id: &str, content: &str| ChatCompletionRequestMessage::Tool(
+            ChatCompletionRequestToolMessage { tool_call_id: id.into(), content: content.into() }
+        );
+        let small = tool_message("small-call", "small result");
+        plan.messages.extend([assistant.clone(), tool_message("big-call", &"huge result ".repeat(3_000)), small.clone()]);
+        let mut task = plan.next_model_task().await.unwrap();
+        loop {
+            let segment = compression_payload(&mut task);
+            let text = segment.to_string();
+            assert!(!text.contains("huge result"));
+            task = plan.handle_compression(summary_outcome("final summary")).await.unwrap();
+            if task.meta.ty == TaskType::Model {
+                break;
+            }
+        }
+        let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+        assert!(request.req.messages.ends_with(&[
+            assistant,
+            tool_message("big-call", "Tool output is too large. Narrow the query, read in pages, or use another tool."),
+            small,
+        ]));
+        let text = serde_json::to_string(&request.req.messages).unwrap();
+        assert!(!text.contains("old history"));
+        assert!(text.contains("current"));
+    }
+
+    #[tokio::test]
+    async fn recovery_drops_the_original_image_only_if_the_bounded_request_cannot_fit_it() {
+        let mut template = test_template();
+        template.compression = Some(compression_config(300));
+        let url = "data:image/png;base64,test-image";
+        let mut plan = SingleAgentPlan::new_with_images(Ctx::null(), template, "image user".into(), vec![url.into()], 1, CommonSession::new());
+        plan.prepare_messages(Vec::new(), None).await.unwrap();
+        let mut task = plan.next_model_task().await.unwrap();
+        compression_payload(&mut task);
+        let mut task = plan.handle_compression(summary_outcome("short summary")).await.unwrap();
+        let request = TaskReq::<CreateChatCompletionRequest>::try_from_request(&mut task).unwrap();
+        assert!(request.req.tools.is_none());
+        let text = serde_json::to_string(&request.req.messages).unwrap();
+        assert!(!text.contains("image user"));
+        assert!(!text.contains(url));
+        assert!(text.contains("suggest splitting"));
+        assert_eq!(plan.unsaved_messages, vec![SessionMessage::user_with_images("image user", vec![url.into()])]);
+    }
+
+    fn compression_payload(task: &mut TaskRequest) -> Value {
+        let task = TaskReq::<WorkflowActionRequest>::try_from_request(task).unwrap();
+        assert_eq!(task.req.action, crate::CompressionSegmentRequest::ACTION);
+        serde_json::from_str(task.req.payload["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn summary_outcome(summary: &str) -> WorkflowActionResponse {
+        WorkflowActionResponse {
+            output: serde_json::to_value(crate::CompressionSegmentOutcome::Summary(summary.to_owned())).unwrap(),
+        }
+    }
+
+    fn compression_config(trigger_compression_size: usize) -> SingleAgentCompressionConfig {
+        SingleAgentCompressionConfig {
+            model: None,
+            trigger_compression_size,
+            max_context_tokens: 16_000,
+            max_completion_tokens: 1_024,
+            max_segments: 3,
         }
     }
 }

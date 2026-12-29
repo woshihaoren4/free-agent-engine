@@ -106,27 +106,38 @@ fae agent --agent-id implementer
 
 ## 4. 修改模型参数
 
-直接编辑 `<agent-id>_config.json` 的 `model`：
+直接编辑 `<agent-id>_config.json` 的 `model`；自动压缩默认开启并使用主模型。
+可用同级的 `compression` 自定义预算；示例的压缩窗口应改为部署模型的实际值：
 
 ```json
 {
   "model": {
     "model": "gpt-5",
     "image_detail": "auto",
-    "trigger_compression_size": 64000,
     "history_turns": 10,
     "max_completion_tokens": 8192,
     "temperature": 0.1,
     "max_tool_iterations": 12
+  },
+  "compression": {
+    "trigger_compression_size": 64000,
+    "max_context_tokens": 16000
   }
 }
 ```
+
+这个示例省略了 `compression.model`，因此压缩复用 `model.model`。如果升级前的配置仍有
+`model.compression_model` 或 `model.trigger_compression_size`，先从 `model` 中删除旧字段，
+再把需保留的值填入新块；若要关闭自动压缩，则设置 `"compression": null`。见[配置字段参考](agent-api.md#compression-字段)。
 
 验证：
 
 ```bash
 fae agent --agent-id reviewer "Reply with your role in one sentence."
 ```
+
+这个短请求验证配置可以加载、主模型可用。要验证压缩，使用有足够历史的测试会话，使主模型
+请求的估算输入超过阈值，再观察 TUI 是否出现 `Compressing context` 与 `Context compressed`。
 
 若只想更换模型且接受重置整个 config，可使用：
 
@@ -365,13 +376,21 @@ fae agent --agent-id reviewer "List the MCP tools available to you."
 - 检查是否保留 `agent` 和 `model` 两个完整对象。
 - 检查 `skills` 是否使用 `{"type","value"}`，而不是纯字符串。
 - 检查 `agent.name` 是否与运行时 Agent ID 相同。
-- 检查 `trigger_compression_size` 和 `max_tool_iterations` 是否大于 0。
+- 检查 `model.max_tool_iterations` 是否大于 0。开启自动压缩时，检查 `compression`
+  的预算字段是否为正数，且实际窗口能放下提示和摘要预留。
 
 ### 模型不可用
 
 - 检查 `model.model` 是否是当前服务支持的名称。
 - 检查模型服务所需环境变量和凭据。
 - 使用最小请求排除 prompt 或工具调用影响。
+
+### 压缩时提示内容过大
+
+- 本轮输入过大时，拆分输入后重试。
+- 读取文件或查询产生过大工具结果时，缩小范围、分页读取或换一个工具。
+- 检查 `compression.max_context_tokens` 是否与实际使用的压缩模型一致。
+  `model.max_context_tokens` 只用于显示主模型的上下文占比。
 
 ### Tool 不可用或未被调用
 

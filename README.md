@@ -28,6 +28,8 @@ fae                          # 打开交互终端
 
 在 TUI 或飞书发送 `/plan <需求>`，可以先看方案再决定是否开工。需要直接规划并执行时，用 `/todo <需求>`。详见 [FAE CLI 用法](app/fae/README.md#single-agent)。
 
+自动上下文压缩默认开启，并复用主模型。可通过顶层 `compression` 调整模型与预算，或设为 `null` 关闭。旧字段的迁移方式见[配置与迁移说明](app/fae/README.md#automatic-context-compression)。
+
 <br />
 
 # 架构
@@ -86,6 +88,7 @@ SDK 需要安装到后台服务使用的 Python 环境；使用虚拟环境时�
 ## 更多文档和协议
 
 - [Agent 配置指南](docs/skills/fae-agent/SKILL.md)：模型、Prompt、工具、Skill、MCP 和子 Agent。
+- [Single Agent 上下文压缩](docs/faeplan/single-agent-compression.md)：触发规则、分段预算、保留的上下文与超限处理。
 - [Workflow 配置指南](docs/skills/fae-workflow/SKILL.md)：节点、分支、循环和子流程。
 - [实现文档](docs/faeplan/README.md)：服务与会话协议、插件、Prompt、飞书网关和定时器。
 - [协议：Apache License 2.0](LICENSE)

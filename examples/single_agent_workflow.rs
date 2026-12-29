@@ -390,6 +390,8 @@ async fn initial_model(
             },
         ));
     }
+    // This workflow calls the Model runtime directly; automatic context
+    // compression is handled by SingleAgentPlan.
     let history_limit = input.setup.config.model.history_turns.saturating_mul(2);
     for message in &history[history.len().saturating_sub(history_limit)..] {
         messages.push(session_message_to_chat(message));
@@ -400,10 +402,6 @@ async fn initial_model(
             ..Default::default()
         },
     ));
-    trim_messages_to_context(
-        &mut messages,
-        input.setup.config.model.trigger_compression_size,
-    );
 
     let state = AgentState {
         setup: input.setup,
@@ -563,26 +561,6 @@ fn session_message_to_chat(message: &SessionMessage) -> ChatCompletionRequestMes
                 ..Default::default()
             })
         }
-    }
-}
-
-fn trim_messages_to_context(
-    messages: &mut Vec<ChatCompletionRequestMessage>,
-    trigger_compression_size: usize,
-) {
-    let estimated_tokens = |message: &ChatCompletionRequestMessage| {
-        serde_json::to_string(message)
-            .map(|json| json.chars().count().div_ceil(4).max(1))
-            .unwrap_or(1)
-    };
-    while messages.len() > 2
-        && messages.iter().map(estimated_tokens).sum::<usize>() > trigger_compression_size
-    {
-        let remove_at = usize::from(matches!(
-            messages.first(),
-            Some(ChatCompletionRequestMessage::System(_))
-        ));
-        messages.remove(remove_at);
     }
 }
 

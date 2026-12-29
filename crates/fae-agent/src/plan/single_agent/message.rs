@@ -8,18 +8,26 @@ pub(super) fn estimated_tokens_with_image_cost(
     request: &CreateChatCompletionRequest,
     image_token_cost: usize,
 ) -> usize {
-    let mut request = request.clone();
-    let image_count = remove_images(&mut request.messages);
-    let text_tokens = serde_json::to_string(&request)
-        .map(|json| json.chars().count().div_ceil(4).max(1))
-        .unwrap_or(1);
-    text_tokens.saturating_add(image_count.saturating_mul(image_token_cost))
+    estimated_input_tokens_with_image_cost(
+        request.messages.clone(),
+        request.tools.as_deref().unwrap_or_default(),
+        image_token_cost,
+    )
+    .unwrap_or(usize::MAX)
 }
 
 pub(super) fn estimated_input_tokens(
-    mut messages: Vec<ChatCompletionRequestMessage>,
+    messages: Vec<ChatCompletionRequestMessage>,
     tools: &[ChatCompletionTools],
 ) -> anyhow::Result<u64> {
+    Ok(estimated_input_tokens_with_image_cost(messages, tools, image_token_cost())? as u64)
+}
+
+fn estimated_input_tokens_with_image_cost(
+    mut messages: Vec<ChatCompletionRequestMessage>,
+    tools: &[ChatCompletionTools],
+    image_token_cost: usize,
+) -> anyhow::Result<usize> {
     let image_count = remove_images(&mut messages);
     let json = serde_json::to_string(&(messages, tools))?;
     Ok(json
@@ -27,7 +35,7 @@ pub(super) fn estimated_input_tokens(
         .count()
         .div_ceil(4)
         .max(1)
-        .saturating_add(image_count.saturating_mul(image_token_cost())) as u64)
+        .saturating_add(image_count.saturating_mul(image_token_cost)))
 }
 
 fn remove_images(messages: &mut [ChatCompletionRequestMessage]) -> usize {

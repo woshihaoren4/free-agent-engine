@@ -62,15 +62,14 @@ pub async fn initialize(home: &Path, args: &InitArgs) -> anyhow::Result<InitResu
         },
         model: SingleAgentModelConfig {
             model: args.model.clone(),
-            compression_model: None,
             image_detail: Default::default(),
-            trigger_compression_size: 32_000,
             max_context_tokens: None,
             history_turns: DEFAULT_HISTORY_TURNS,
             max_completion_tokens: Some(65_536),
             temperature: None,
             max_tool_iterations: 128,
         },
+        compression: Some(Default::default()),
         prompt_sections: Vec::new(),
         tools: DEFAULT_TOOL_NAMES
             .iter()
@@ -187,6 +186,9 @@ mod tests {
         assert_eq!(config.model.history_turns, DEFAULT_HISTORY_TURNS);
         assert_eq!(config.model.max_completion_tokens, Some(65_536));
         assert_eq!(config.model.max_tool_iterations, 128);
+        let compression = config.compression.unwrap();
+        assert!(compression.model.is_none());
+        assert_eq!(compression.max_context_tokens, 128_000);
         assert_eq!(
             config.tools,
             DEFAULT_TOOL_NAMES

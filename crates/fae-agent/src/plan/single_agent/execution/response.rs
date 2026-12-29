@@ -125,6 +125,14 @@ impl SingleAgentPlan {
         )
         .await?;
         self.response_id.clear();
+        if self.compression_recovery {
+            anyhow::ensure!(
+                tool_calls.is_empty()
+                    && !content.trim().is_empty()
+                    && matches!(finish_reason, Some(FinishReason::Stop) | None),
+                "model did not produce a complete context recovery answer"
+            );
+        }
         match finish_reason {
             Some(FinishReason::Length) => anyhow::bail!(
                 "model output reached max_completion_tokens before producing a complete answer; \
@@ -144,12 +152,13 @@ impl SingleAgentPlan {
             if content.trim().is_empty() {
                 if self.empty_model_retries < MAX_EMPTY_MODEL_RETRIES {
                     self.empty_model_retries += 1;
-                    self.messages.push(ChatCompletionRequestMessage::User(
-                        ChatCompletionRequestUserMessage {
+                    self.push_with_origin(
+                        ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
                             content: EMPTY_MODEL_RETRY_PROMPT.into(),
                             ..Default::default()
-                        },
-                    ));
+                        }),
+                        Origin::Retry,
+                    );
                     return Ok(PlanNext::Tasks(vec![self.next_model_task().await?]));
                 }
                 anyhow::bail!(
@@ -170,7 +179,11 @@ impl SingleAgentPlan {
             self.unsaved_messages
                 .push(SessionMessage::assistant(content));
 
-            let applied = self.apply_execution_inputs().await?;
+            let applied = if self.compression_recovery {
+                0
+            } else {
+                self.apply_execution_inputs().await?
+            };
             if matches!(
                 &*self.ctx.state().current(),
                 crate::ContextState::Succeeded { .. }

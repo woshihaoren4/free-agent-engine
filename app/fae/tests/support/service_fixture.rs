@@ -252,7 +252,58 @@ async fn model_with_gate(
                         }
                         if text.contains("slow") { tokio::time::sleep(Duration::from_secs(30)).await; }
                         let tool_result = messages.last().is_some_and(|m| m["role"] == "tool");
-                        let (delta, reason) = if let Some((agent_id, input)) = text.strip_prefix("cloud:delegate:")
+                        let segment = (body["stream"] == false)
+                            .then(|| serde_json::from_str::<Value>(&text).ok())
+                            .flatten()
+                            .and_then(|segment| segment["segment"].as_u64());
+                        if segment.is_some() {
+                            assert_eq!(body["max_output_tokens"], 128);
+                            assert_eq!(messages.len(), 2);
+                        }
+                        if segment == Some(2) && matches!(body["model"].as_str(), Some("compression-fail-second" | "compression-context-limit")) {
+                            let (message, code) = if body["model"] == "compression-context-limit" {
+                                ("maximum context length exceeded", "context_length_exceeded")
+                            } else {
+                                ("mock compression failure", "mock_failure")
+                            };
+                            let error = json!({"error":{"message":message,"type":"invalid_request_error","code":code}}).to_string();
+                            let response = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}", error.len());
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            return;
+                        }
+                        let (delta, reason) = if let Some(segment) = segment {
+                            let output = format!("summary from segment {segment}");
+                            (json!({"role":"assistant","content":output}), "stop")
+                        } else if messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or_default().contains("The content is too large to process")) {
+                            let tools_disabled = body["tools"].as_array().is_none_or(Vec::is_empty);
+                            let output = if tools_disabled { "Please split the input." } else { "Unexpected tools in recovery." };
+                            (json!({"role":"assistant","content":output}), "stop")
+                        } else if text == "compression probe" || text == "steered compression probe" {
+                            let users: Vec<_> = messages.iter().filter(|m| m["role"] == "user").map(|m| &m["content"]).collect();
+                            (json!({"role":"assistant","content":serde_json::to_string(&users).unwrap()}), "stop")
+                        } else if text == "compression tool probe" {
+                            let input = body["input"].as_array().unwrap();
+                            let result = |id: &str| input.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == id).and_then(|item| item["output"].as_str());
+                            let read = |index, id, args: Value| {
+                                json!({"index":index,"id":id,"type":"function","function":{"name":"read_file","arguments":args.to_string()}})
+                            };
+                            if let Some(retry) = result("paged-read") {
+                                let output = if retry.contains("big record") { "paged read succeeded" } else { "paged read missing" };
+                                (json!({"role":"assistant","content":output}), "stop")
+                            } else if let Some(large) = result("large-read") {
+                                let kept_calls = ["large-read", "small-read"].into_iter().all(|id| input.iter().any(|item| item["type"] == "function_call" && item["call_id"] == id));
+                                let can_read = body["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "read_file");
+                                if large.contains("Tool output is too large") && !large.contains("big record") && result("small-read").is_some_and(|text| text.contains("small record")) && kept_calls && can_read {
+                                    (json!({"role":"assistant","tool_calls":[read(0, "paged-read", json!({"path":"large.txt","max_bytes":10}))]}), "tool_calls")
+                                } else {
+                                    let describe = |text: &str| text.chars().take(200).collect::<String>();
+                                    let output = format!("incorrect tool recovery request: large={:?}, small={:?}, calls={kept_calls}, read={can_read}", describe(large), result("small-read").map(describe));
+                                    (json!({"role":"assistant","content":output}), "stop")
+                                }
+                            } else {
+                                (json!({"role":"assistant","tool_calls":[read(0,"large-read",json!({"path":"large.txt"})),read(1,"small-read",json!({"path":"small.txt"}))]}), "tool_calls")
+                            }
+                        } else if let Some((agent_id, input)) = text.strip_prefix("cloud:delegate:")
                             .or_else(|| text.strip_prefix("local:delegate:")).map(|input| ("worker", input))
                             .or_else(|| text.strip_prefix("nested:delegate:").map(|input| ("leaf", input))) {
                             if tool_result {
@@ -415,22 +466,24 @@ fn plan_model_response(body: &Value, messages: &[Value], text: &str) -> (Value, 
 }
 
 fn responses_events(delta: &Value, include_usage: bool) -> (String, String) {
-    let (event, output) = if let Some(call) = delta["tool_calls"]
+    let (events, output) = if let Some(calls) = delta["tool_calls"]
         .as_array()
-        .and_then(|calls| calls.first())
+        .filter(|calls| !calls.is_empty())
     {
-        let item = json!({"type":"function_call", "id":call["id"], "call_id":call["id"],
-            "name":call["function"]["name"], "arguments":call["function"]["arguments"], "status":"completed"});
-        (
-            json!({"type":"response.output_item.added", "sequence_number":1,
-            "output_index":0, "item":item}),
-            json!([item]),
-        )
+        let items: Vec<_> = calls.iter().map(|call| {
+            json!({"type":"function_call", "id":call["id"], "call_id":call["id"],
+                "name":call["function"]["name"], "arguments":call["function"]["arguments"], "status":"completed"})
+        }).collect();
+        let events = items.iter().enumerate().map(|(index, item)| {
+            json!({"type":"response.output_item.added", "sequence_number":index + 1,
+                "output_index":index, "item":item})
+        }).collect();
+        (events, json!(items))
     } else {
         let text = delta["content"].as_str().unwrap_or_default();
         (
-            json!({"type":"response.output_text.delta", "sequence_number":1,
-            "item_id":"msg", "output_index":0, "content_index":0, "delta":text}),
+            vec![json!({"type":"response.output_text.delta", "sequence_number":1,
+            "item_id":"msg", "output_index":0, "content_index":0, "delta":text})],
             json!([{"type":"message", "id":"msg", "role":"assistant", "status":"completed",
             "content":[{"type":"output_text", "text":text, "annotations":[]}]}]),
         )
@@ -445,7 +498,7 @@ fn responses_events(delta: &Value, include_usage: bool) -> (String, String) {
             "event: response.reasoning_summary_text.delta\ndata: {reasoning}\n\n"
         ));
     }
-    let mut complete = json!({"type":"response.completed", "sequence_number":2,
+    let mut complete = json!({"type":"response.completed", "sequence_number":events.len() + 1,
         "response":{"id":"mock", "object":"response", "created_at":1, "model":"mock",
             "status":"completed", "output":output}});
     if include_usage {
@@ -455,10 +508,12 @@ fn responses_events(delta: &Value, include_usage: bool) -> (String, String) {
             "total_tokens":23
         });
     }
-    start.push_str(&format!(
-        "event: {}\ndata: {event}\n\n",
-        event["type"].as_str().unwrap()
-    ));
+    for event in events {
+        start.push_str(&format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        ));
+    }
     (
         start,
         format!("event: response.completed\ndata: {complete}\n\n"),

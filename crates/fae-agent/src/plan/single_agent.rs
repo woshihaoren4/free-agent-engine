@@ -71,12 +71,8 @@ pub struct SingleAgentInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleAgentModelConfig {
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compression_model: Option<String>,
     #[serde(default)]
     pub image_detail: ImageDetail,
-    #[serde(default = "default_trigger_compression_size")]
-    pub trigger_compression_size: usize,
     #[serde(default = "default_history_turns")]
     pub history_turns: usize,
     #[serde(default = "default_max_completion_tokens")]
@@ -90,9 +86,41 @@ pub struct SingleAgentModelConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleAgentCompressionConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "default_trigger_compression_size")]
+    pub trigger_compression_size: usize,
+    pub max_context_tokens: usize,
+    #[serde(default = "default_compression_completion_tokens")]
+    pub max_completion_tokens: u32,
+    #[serde(default = "default_compression_segments")]
+    pub max_segments: usize,
+}
+
+impl Default for SingleAgentCompressionConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            trigger_compression_size: default_trigger_compression_size(),
+            max_context_tokens: 128_000,
+            max_completion_tokens: default_compression_completion_tokens(),
+            max_segments: default_compression_segments(),
+        }
+    }
+}
+
+fn default_compression() -> Option<SingleAgentCompressionConfig> {
+    Some(SingleAgentCompressionConfig::default())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleAgentConfig {
     pub agent: SingleAgentInfo,
+    #[serde(deserialize_with = "deserialize_model_config")]
     pub model: SingleAgentModelConfig,
+    #[serde(default = "default_compression")]
+    pub compression: Option<SingleAgentCompressionConfig>,
     #[serde(default)]
     pub prompt_sections: Vec<PromptSection>,
     #[serde(default)]
@@ -105,6 +133,19 @@ pub struct SingleAgentConfig {
     pub sub_agents: Vec<SubAgentConfig>,
     #[serde(default)]
     pub workflows: Vec<String>,
+}
+
+fn deserialize_model_config<'de, D>(deserializer: D) -> Result<SingleAgentModelConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.get("compression_model").is_some() || value.get("trigger_compression_size").is_some() {
+        return Err(serde::de::Error::custom(
+            "remove model.compression_model and model.trigger_compression_size; to keep custom settings, move them to compression.model and compression.trigger_compression_size and set compression.max_context_tokens to the compression model's context limit",
+        ));
+    }
+    SingleAgentModelConfig::deserialize(value).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +171,14 @@ const fn default_max_tool_iterations() -> usize {
 
 const fn default_trigger_compression_size() -> usize {
     32_000
+}
+
+const fn default_compression_completion_tokens() -> u32 {
+    1_024
+}
+
+const fn default_compression_segments() -> usize {
+    3
 }
 
 const fn default_history_turns() -> usize {
@@ -392,6 +441,8 @@ impl SingleAgentEnv {
 mod builder;
 mod chat_input;
 mod execution;
+#[doc(hidden)]
+pub use execution::compression::{CompressionSegmentOutcome, CompressionSegmentRequest};
 mod message;
 mod planning;
 mod session;

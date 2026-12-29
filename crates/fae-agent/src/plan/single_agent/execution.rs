@@ -8,6 +8,7 @@ pub(in crate::plan) struct SingleAgentTemplate {
     pub(in crate::plan) runtime: Option<RT>,
     pub(in crate::plan) execution_mode: &'static str,
     pub(in crate::plan) model: SingleAgentModelConfig,
+    pub(in crate::plan) compression: Option<SingleAgentCompressionConfig>,
     pub(in crate::plan) tool_definitions: Vec<ChatCompletionTools>,
     pub(in crate::plan) tool_routes: HashMap<String, CallableRoute>,
     pub(in crate::plan) ancestor_agents: Vec<String>,
@@ -71,6 +72,10 @@ pub(in crate::plan) struct SingleAgentPlan {
     stage: SingleAgentStage,
     user_memory: Vec<UserMemory>,
     messages: Vec<ChatCompletionRequestMessage>,
+    message_origins: HashMap<usize, Origin>,
+    protected_inputs: Vec<(Origin, ChatCompletionRequestMessage)>,
+    compression_run: Option<compression::CompressionRun>,
+    compression_recovery: bool,
     additional_history: Vec<SessionMessage>,
     unsaved_messages: Vec<SessionMessage>,
     final_output: String,
@@ -259,6 +264,10 @@ impl SingleAgentPlan {
             stage: SingleAgentStage::Memory,
             user_memory: Vec::new(),
             messages: Vec::new(),
+            message_origins: HashMap::new(),
+            protected_inputs: Vec::new(),
+            compression_run: None,
+            compression_recovery: false,
             additional_history,
             unsaved_messages: vec![initial_message],
             final_output: String::new(),
@@ -446,7 +455,13 @@ impl SingleAgentPlan {
     }
 
     fn model_request(&self) -> anyhow::Result<CreateChatCompletionRequest> {
-        let mut messages = self.messages.clone();
+        self.model_request_with(self.messages.clone())
+    }
+
+    fn model_request_with(
+        &self,
+        mut messages: Vec<ChatCompletionRequestMessage>,
+    ) -> anyhow::Result<CreateChatCompletionRequest> {
         let mut tools = self.template.tool_definitions.clone();
         if let Some(planning) = &self.planning {
             append_planning_prompt(
@@ -471,67 +486,10 @@ impl SingleAgentPlan {
         })
     }
 
-    async fn next_model_task(&mut self) -> anyhow::Result<TaskRequest> {
-        self.apply_execution_inputs().await?;
-        anyhow::ensure!(
-            !self.ctx.state().current().is_terminal(),
-            "input context finished"
-        );
-
-        let request = self.model_request()?;
-        let estimated_tokens = estimated_tokens(&request);
-        if estimated_tokens > self.template.model.trigger_compression_size
-            && !self
-                .planning
-                .as_ref()
-                .is_some_and(|planning| planning.explicit)
-        {
-            let request = self
-                .template
-                .hook
-                .on_compression(&self.hook_context(None), request)
-                .await?;
-            self.emit(
-                COMPRESSION_TASK_TYPE,
-                SessionEventData::CompressionStarted {
-                    estimated_tokens,
-                    trigger_compression_size: self.template.model.trigger_compression_size,
-                },
-            )
-            .await?;
-            let content = serde_json::to_string(
-                &request
-                    .messages
-                    .iter()
-                    .filter(|message| !matches!(message, ChatCompletionRequestMessage::System(_)))
-                    .collect::<Vec<_>>(),
-            )?;
-            let model = self
-                .template
-                .model
-                .compression_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .unwrap_or(&self.template.model.model);
-            self.stage = SingleAgentStage::Compression;
-            return Ok(self.task(
-                TaskType::Any(COMPRESSION_TASK_TYPE.to_string()),
-                WorkflowActionRequest {
-                    action: "compression".to_string(),
-                    payload: serde_json::json!({
-                        "text": content,
-                        "model": model,
-                    }),
-                },
-            ));
-        }
-
-        let request = self
-            .template
-            .hook
-            .on_model_req(&self.hook_context(None), request)
-            .await?;
+    async fn send_model_task(
+        &mut self,
+        request: CreateChatCompletionRequest,
+    ) -> anyhow::Result<TaskRequest> {
         self.stage = SingleAgentStage::Model;
         self.response_id = wd_tools::uuid::v4();
         self.emit(
@@ -544,31 +502,14 @@ impl SingleAgentPlan {
         Ok(self.task(TaskType::Model, request))
     }
 
-    async fn apply_compression(&mut self, content: String) -> anyhow::Result<TaskRequest> {
-        anyhow::ensure!(
-            !content.trim().is_empty(),
-            "compression runtime returned empty content"
-        );
-        let content = content.trim().to_string();
-        self.emit(
-            COMPRESSION_TASK_TYPE,
-            SessionEventData::CompressionCompleted {
-                content: content.clone(),
-            },
-        )
-        .await?;
-        self.messages
-            .retain(|message| matches!(message, ChatCompletionRequestMessage::System(_)));
-        self.messages.push(summary_chat_message(&content));
-        self.unsaved_messages.push(SessionMessage::summary(content));
+    fn push_with_origin(&mut self, message: ChatCompletionRequestMessage, origin: Origin) {
+        self.message_origins.insert(self.messages.len(), origin);
+        self.messages.push(message);
+    }
 
-        let request = self.model_request()?;
-        anyhow::ensure!(
-            estimated_tokens(&request) <= self.template.model.trigger_compression_size,
-            "compressed model request still exceeds trigger_compression_size ({})",
-            self.template.model.trigger_compression_size
-        );
-        self.next_model_task().await
+    fn push_protected_input(&mut self, message: ChatCompletionRequestMessage, origin: Origin) {
+        self.protected_inputs.push((origin, message.clone()));
+        self.push_with_origin(message, origin);
     }
 
     async fn save_task(&mut self) -> anyhow::Result<TaskRequest> {
@@ -678,12 +619,13 @@ impl SingleAgentPlan {
                 },
             )
             .await?;
-            self.messages.push(ChatCompletionRequestMessage::User(
-                ChatCompletionRequestUserMessage {
+            self.push_protected_input(
+                ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
                     content,
                     ..Default::default()
-                },
-            ));
+                }),
+                Origin::CurrentUser,
+            );
             self.unsaved_messages
                 .push(SessionMessage::user_with_images(input.text, images));
         }
@@ -709,12 +651,20 @@ impl SingleAgentPlan {
             },
         )
         .await?;
-        for message in &self.additional_history {
-            self.messages
-                .push(session_message_to_chat(message, &self.template.model.image_detail).await?);
+        let start = chat_input::history_start(&self.template, &history);
+        let offset = self.messages.len() - (history.len() - start);
+        for (index, message) in history[start..].iter().enumerate() {
+            self.message_origins
+                .insert(index + offset, Origin::from_history(&message.role));
         }
-        self.messages.push(ChatCompletionRequestMessage::User(
-            ChatCompletionRequestUserMessage {
+        for message in &self.additional_history {
+            let chat = session_message_to_chat(message, &self.template.model.image_detail).await?;
+            self.message_origins
+                .insert(self.messages.len(), Origin::from_history(&message.role));
+            self.messages.push(chat);
+        }
+        self.push_protected_input(
+            ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
                 content: user_message_content(
                     &self.input,
                     &self.images,
@@ -722,12 +672,19 @@ impl SingleAgentPlan {
                 )
                 .await?,
                 ..Default::default()
+            }),
+            if self.persist_session {
+                Origin::CurrentUser
+            } else {
+                Origin::TaskInput
             },
-        ));
+        );
         Ok(())
     }
 }
 
+pub(super) mod compression;
+use compression::Origin;
 mod lifecycle;
 mod response;
 mod tool_call;

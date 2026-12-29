@@ -76,13 +76,18 @@ ${FAE_HOST:-~/.fae}/
   },
   "model": {
     "model": "gpt-5",
-    "compression_model": "gpt-5-mini",
     "image_detail": "auto",
-    "trigger_compression_size": 32000,
     "history_turns": 10,
     "max_completion_tokens": 65536,
     "temperature": 0.2,
     "max_tool_iterations": 128
+  },
+  "compression": {
+    "model": "gpt-5-mini",
+    "trigger_compression_size": 32000,
+    "max_context_tokens": 16000,
+    "max_completion_tokens": 1024,
+    "max_segments": 3
   },
   "prompt_sections": [],
   "tools": ["read_file", "execute_command", "memory_update", "todo"],
@@ -125,20 +130,38 @@ ${FAE_HOST:-~/.fae}/
 | 字段 | 规则 |
 | --- | --- |
 | `model.model` | 非空；必须是当前模型服务可用的模型名 |
-| `model.compression_model` | 可选，仅用于自动上下文压缩；省略、设为 `null`、空串或纯空白时使用 `model.model`。指定模型名时去除首尾空白，模型须对当前模型服务可用 |
 | `model.image_detail` | 可省略，默认 `auto`；图片理解精度，可选 `auto`、`low`、`high`、`original` |
-| `model.trigger_compression_size` | 可省略，默认 `32000`；显式值必须大于 0，估算 token 超过该值时先压缩上下文 |
 | `model.history_turns` | 可为 0；控制读取多少轮历史 |
-| `model.max_completion_tokens` | 可省略，默认 `65536`；设为 `null` 时不向模型传递该限制 |
+| `model.max_context_tokens` | 可选，仅供 TUI 显示主模型上下文占比 |
+| `model.max_completion_tokens` | 省略时使用 `32000`；`fae init` 生成的配置显式写入 `65536`；设为 `null` 时不向主模型传递该限制 |
 | `model.temperature` | 可省略或为 `null` |
 | `model.max_tool_iterations` | 可省略，默认 128；显式值必须大于 0 |
 
 `max_tool_iterations` 用于限制单轮连续工具调用，避免 Agent 无限循环。只有确认任务确实需要更多
 步骤时才提高。
 
-Single Agent 通过内置压缩 Runtime 发起独立的压缩模型请求。保存的压缩结果使用 `summary`
-角色。后续请求在最近 `history_turns * 2` 条普通历史的窗口内，从最新 Summary 开始读取；
-窗口之外的 Summary 不会重新加入，`history_turns=0` 时不加载普通历史。
+### Compression 字段
+
+省略与 `model` 同级的 `compression` 时自动压缩仍开启，复用主模型并使用
+128,000 的压缩上下文预算与下表其余默认值。设为 `null` 可关闭。
+
+| 字段 | 规则 |
+| --- | --- |
+| `compression.model` | 可选；去除首尾空白后使用指定模型，省略、`null` 或留空时使用主模型 |
+| `compression.trigger_compression_size` | 默认 `32000`；主模型请求的估算输入严格超过此值时触发压缩 |
+| `compression.max_context_tokens` | 显式配置该对象时必填；填写压缩模型单次请求的输入与输出总上限 |
+| `compression.max_completion_tokens` | 默认 `1024`；压缩模型单段输出上限 |
+| `compression.max_segments` | 默认 `3`；单次压缩的最大段数 |
+
+所有预算字段均须为正数，且能放下压缩提示、输入和摘要预留。升级时移除
+`model.compression_model` 和 `model.trigger_compression_size`。如需保留自定义值，
+把旧值移到新块并补上实际窗口。
+旧字段只要键存在就会报迁移错误，包括值为 `null` 或新旧字段同时存在的情况。
+
+主模型请求经过 Hook 后才判断阈值。压缩模型逐段生成摘要，成功后只应用并保存最终
+`summary`，恢复推理时保留本轮原始文字、图片及已受理的追加输入。后续执行从历史窗口起点
+和最新摘要中的较新位置开始读取。超限分流和模型请求细节见
+[Single Agent 上下文压缩](../../../faeplan/single-agent-compression.md)。
 
 ### 可选能力字段
 

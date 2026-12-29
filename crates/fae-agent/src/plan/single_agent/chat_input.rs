@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn history_start(template: &SingleAgentTemplate, history: &[SessionMessage]) -> usize {
+    let history_start = history
+        .len()
+        .saturating_sub(template.model.history_turns.saturating_mul(2));
+    let summary_start = history
+        .iter()
+        .rposition(|message| message.role == SessionMessageRole::Summary)
+        .unwrap_or(0);
+    history_start.max(summary_start)
+}
+
 pub(super) async fn baseline(
     ctx: &Ctx,
     template: &SingleAgentTemplate,
@@ -8,14 +19,7 @@ pub(super) async fn baseline(
     preview: bool,
     augment_prompt: impl AsyncFnOnce(String) -> anyhow::Result<String>,
 ) -> anyhow::Result<Vec<ChatCompletionRequestMessage>> {
-    let history_start = history
-        .len()
-        .saturating_sub(template.model.history_turns.saturating_mul(2));
-    let summary_start = history
-        .iter()
-        .rposition(|message| message.role == SessionMessageRole::Summary)
-        .unwrap_or(0);
-    let start = history_start.max(summary_start);
+    let start = history_start(template, history);
     let mut prompt = template.prompt.clone();
     if let Some(runtime) = &template.runtime_context {
         let environment = runtime_environment(ctx, template, history.len() - start, start).await;

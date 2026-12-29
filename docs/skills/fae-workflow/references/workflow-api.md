@@ -402,6 +402,9 @@ Query/Add/Delete 不会创建逻辑会话、启动执行或发送 steer/stop；D
 
 `request` 也可以直接是字符串。节点输出是模型返回的压缩文本；对象可用 `model` 指定模型，
 未指定时读取 `FAE_DEFAULT_MODEL`，再回退到 `gpt-4o-mini`。
+这是显式调用的文本压缩节点，发出一次模型请求。Agent 配置中的
+[`compression` 块](../../fae-agent/references/agent-api.md#compression-字段)只控制
+Single Agent 的自动压缩；其阈值、分段预算和历史保存规则不适用于此节点。
 
 其他自定义 runtime：
 
