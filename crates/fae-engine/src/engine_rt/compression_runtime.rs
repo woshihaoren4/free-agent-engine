@@ -1,10 +1,11 @@
 use async_openai::types::chat::{
     ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
-    CreateChatCompletionRequestArgs,
+    CreateChatCompletionRequestArgs, FinishReason,
 };
 use fae_agent::{
-    COMPRESSION_TASK_TYPE, Event, EventType, ModelResponse, RuntimeSelectExec, TaskError, TaskMeta,
-    TaskReq, TaskResp, TaskType, WorkflowActionRequest, WorkflowActionResponse,
+    COMPRESSION_TASK_TYPE, CompressionSegmentOutcome, CompressionSegmentRequest, Event, EventType,
+    ModelResponse, RuntimeSelectExec, TaskError, TaskMeta, TaskReq, TaskResp, TaskType,
+    WorkflowActionRequest, WorkflowActionResponse,
 };
 use serde_json::Value;
 use wd_tools::channel::{Channel, Receiver, Sender};
@@ -69,25 +70,48 @@ impl CompressionRuntime {
         model: String,
         task: TaskReq<WorkflowActionRequest>,
     ) -> anyhow::Result<TaskResp<WorkflowActionResponse>> {
-        if task.req.action != "custom" && task.req.action != "compression" {
+        let internal = task.req.action == CompressionSegmentRequest::ACTION;
+        if !internal && task.req.action != "custom" && task.req.action != "compression" {
             return Err(anyhow::anyhow!(
                 "unsupported workflow action `{}`",
                 task.req.action
             ));
         }
-        let (text, model) = compression_input(&task.req.payload, &model)?;
+        let (text, model, prompt, max_completion_tokens) = if internal {
+            let segment: CompressionSegmentRequest = serde_json::from_value(task.req.payload)?;
+            if !segment.fits() {
+                return Self::respond(
+                    task.ctx,
+                    task.meta,
+                    serde_json::to_value(CompressionSegmentOutcome::TooLarge)?,
+                );
+            }
+            (
+                segment.text,
+                segment.model,
+                CompressionSegmentRequest::PROMPT,
+                Some(segment.max_completion_tokens),
+            )
+        } else {
+            let (text, model) = compression_input(&task.req.payload, &model)?;
+            (text, model, COMPRESSION_PROMPT, None)
+        };
         anyhow::ensure!(!text.trim().is_empty(), "compression text cannot be empty");
         anyhow::ensure!(
             !model.trim().is_empty(),
             "compression model cannot be empty"
         );
 
-        let request = CreateChatCompletionRequestArgs::default()
+        let mut builder = CreateChatCompletionRequestArgs::default();
+        if let Some(max_completion_tokens) = max_completion_tokens {
+            builder.max_completion_tokens(max_completion_tokens);
+        }
+        let request = builder
             .model(model)
             .stream(false)
             .messages([
                 ChatCompletionRequestSystemMessageArgs::default()
-                    .content(COMPRESSION_PROMPT)
+                    .content(prompt)
                     .build()?
                     .into(),
                 ChatCompletionRequestUserMessageArgs::default()
@@ -106,34 +130,93 @@ impl CompressionRuntime {
             },
             req: request,
         };
-        let model_response = task
+        let model_response = match task
             .ctx
             .get_engine()
             .rt()
             .exec::<_, ModelResponse>(model_task)
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if internal && context_too_large(&error) => {
+                return Self::respond(
+                    task.ctx,
+                    task.meta,
+                    serde_json::to_value(CompressionSegmentOutcome::TooLarge)?,
+                );
+            }
+            Err(error) => return Err(error),
+        };
         let response = model_response.resp.into_completed().ok_or_else(|| {
             anyhow::anyhow!("compression requires a non-streaming model response")
         })?;
-        let content = response
+        let choice = response
             .choices
             .into_iter()
-            .find_map(|choice| choice.message.content)
+            .find(|choice| choice.message.content.is_some())
+            .ok_or_else(|| anyhow::anyhow!("model returned no compressed content"))?;
+        if internal {
+            anyhow::ensure!(
+                matches!(choice.finish_reason, Some(FinishReason::Stop) | None),
+                "compression model did not return a complete summary ({:?})",
+                choice.finish_reason,
+            );
+        }
+        let content = choice
+            .message
+            .content
             .filter(|content| !content.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("model returned no compressed content"))?;
+        let output = if internal {
+            serde_json::to_value(CompressionSegmentOutcome::Summary(content))?
+        } else {
+            Value::String(content.trim().to_owned())
+        };
+        Self::respond(task.ctx, task.meta, output)
+    }
 
-        let mut meta = task.meta;
+    fn respond(
+        ctx: fae_agent::Ctx,
+        mut meta: TaskMeta,
+        output: Value,
+    ) -> anyhow::Result<TaskResp<WorkflowActionResponse>> {
         if meta.publisher.is_empty() {
             meta.publisher = Self::ID.to_string();
         }
         Ok(TaskResp {
-            ctx: task.ctx,
+            ctx,
             meta,
-            resp: WorkflowActionResponse {
-                output: Value::String(content.trim().to_string()),
-            },
+            resp: WorkflowActionResponse { output },
         })
     }
+}
+
+fn context_too_large(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        use async_openai::error::OpenAIError;
+        if let Some(fae_agent::Error::AnyError(inner)) = cause.downcast_ref::<fae_agent::Error>() {
+            return context_too_large(inner);
+        }
+        let Some(OpenAIError::ApiError(response)) = cause.downcast_ref::<OpenAIError>() else {
+            return false;
+        };
+        let error = &response.api_error;
+        let is_context_limit = |code: &str| {
+            matches!(
+                code,
+                "context_length_exceeded"
+                    | "context_window_exceeded"
+                    | "max_context_length_exceeded"
+            )
+        };
+        error.code.as_deref().is_some_and(is_context_limit)
+            || error.r#type.as_deref().is_some_and(is_context_limit)
+            || {
+                let message = error.message.to_ascii_lowercase();
+                message.contains("maximum context length")
+                    || message.contains("context window exceeded")
+            }
+    })
 }
 
 fn compression_input(payload: &Value, default_model: &str) -> anyhow::Result<(String, String)> {

@@ -859,15 +859,14 @@ mod tests {
             execution_mode: "chat",
             model: SingleAgentModelConfig {
                 model: "test-model".to_string(),
-                compression_model: None,
                 image_detail: Default::default(),
-                trigger_compression_size: usize::MAX,
                 max_context_tokens: None,
                 history_turns: 10,
                 max_completion_tokens: Some(1024),
                 temperature: None,
                 max_tool_iterations: 16,
             },
+            compression: None,
             tool_definitions: vec![
                 tool_definition(TODO_TOOL_NAME),
                 tool_definition("read_file"),

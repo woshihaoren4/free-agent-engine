@@ -150,9 +150,10 @@ adding a new message or attachments. Set the optional positive integer
 context window to show a percentage. This setting does not affect compression
 or the output limit. Older servers can still be used; they do not send metrics.
 
-When automatic compression runs, the TUI shows live `Compressing context` and
-`Context compressed` notices in the conversation. The first shows the estimated
-tokens and threshold; the second shows the generated summary.
+The TUI shows `Compressing context` when the first compression segment is ready
+to run, with the estimated input tokens and trigger threshold. It shows
+`Context compressed` with the final summary only after the Agent accepts that
+summary for its next model request.
 
 ### Connect the TUI to a remote server
 
@@ -436,11 +437,16 @@ The generated configuration has this shape:
   "model": {
     "model": "gpt-4o-mini",
     "image_detail": "auto",
-    "trigger_compression_size": 32000,
     "history_turns": 10,
     "max_completion_tokens": 65536,
     "temperature": null,
     "max_tool_iterations": 128
+  },
+  "compression": {
+    "trigger_compression_size": 32000,
+    "max_context_tokens": 128000,
+    "max_completion_tokens": 1024,
+    "max_segments": 3
   },
   "prompt_sections": [],
   "tools": [
@@ -475,9 +481,52 @@ The generated configuration has this shape:
 }
 ```
 
-To use a separate model for automatic context compression, set
-`model.compression_model` to its model name. If omitted, `null`, or blank,
-compression uses the main model (`model.model`).
+### Automatic context compression
+
+`fae init` enables automatic compression and uses the main model. Omitting the
+top-level `compression` block uses the same defaults: a 32,000-token trigger,
+a 128,000-token compression budget, up to 1,024 output tokens per segment, and
+at most three segments. Set `"compression": null` to disable it.
+
+To use a dedicated compression model or customize the budget, add or edit the
+block alongside `model`:
+
+```json
+{
+  "compression": {
+    "model": "gpt-4o-mini",
+    "trigger_compression_size": 32000,
+    "max_context_tokens": 16000,
+    "max_completion_tokens": 1024,
+    "max_segments": 3
+  }
+}
+```
+
+Replace `compression.max_context_tokens` with the selected model's actual input
+plus output limit. If `compression.model` is omitted, `null`, or blank, the main
+model is used and the compression limit is still required. The example shows the
+defaults for the trigger, per-segment output cap and segment limit.
+`model.max_context_tokens` only controls the TUI percentage.
+
+When upgrading, remove `model.compression_model` and
+`model.trigger_compression_size` even if they are `null` or the new block is
+already present. To keep custom compression settings, move the old values
+into `compression.model` and `compression.trigger_compression_size`, then fill
+in the required limit. Omit the block to use the defaults. Edit the existing
+config in place to retain your settings.
+
+Chat, `/plan`, and the internal Agents used by `/todo` check the estimated input
+after the request hook, and trigger only when it exceeds the threshold.
+Each segment receives the previous segment's summary; only the final summary
+is applied and saved. The resumed request keeps this execution's original text,
+images, and any additional input accepted during compression.
+
+If your input exceeds the compression budget, split it and retry. When a tool
+result causes the overflow, the Agent can receive a short error for that result
+and continue with its tools. Other context overflows can trigger one brief
+model request without tools to explain the limit. See the
+[compression implementation guide](../../docs/faeplan/single-agent-compression.md) for details.
 
 ## Cron timers
 

@@ -107,11 +107,8 @@ impl Plan for SingleAgentPlan {
                         .ok_or_else(|| {
                             anyhow::anyhow!("expected WorkflowActionResponse after compression")
                         })?;
-                let content = response.resp.output.as_str().ok_or_else(|| {
-                    anyhow::anyhow!("compression runtime returned a non-string output")
-                })?;
                 Ok(PlanNext::Tasks(vec![
-                    self.apply_compression(content.to_string()).await?,
+                    self.handle_compression(response.resp).await?,
                 ]))
             }
             SingleAgentStage::Model => {
@@ -156,7 +153,11 @@ impl Plan for SingleAgentPlan {
                 );
                 self.unsaved_messages.clear();
 
-                let applied = self.apply_execution_inputs().await?;
+                let applied = if self.compression_recovery {
+                    0
+                } else {
+                    self.apply_execution_inputs().await?
+                };
                 if matches!(
                     &*self.ctx.state().current(),
                     crate::ContextState::Succeeded { .. }

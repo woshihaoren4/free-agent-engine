@@ -448,6 +448,7 @@ impl SingleAgentPlanBuilder {
             runtime: Some(rt),
             execution_mode: "chat",
             model: config.model,
+            compression: config.compression,
             tool_definitions,
             tool_routes,
             ancestor_agents: Vec::new(),

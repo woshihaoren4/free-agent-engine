@@ -377,12 +377,10 @@ async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usa
     let (base, mut requests, model_task) = model().await;
     let mut service = Service::start(Some(&base)).await;
     service.init("fae").await;
-    let path = service.home.join("agents/fae_config.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    config["model"]["trigger_compression_size"] = json!(5_000);
-    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut caller = agent(&service).await;
-    let id = start_agent(&mut caller, &"large history ".repeat(1_800)).await;
+    seed_compression_history(&mut caller, &mut requests).await;
+    configure_compression(&service, "compression-test");
+    let id = start_agent(&mut caller, "compression probe").await;
     let (result, compression) = tokio::time::timeout(Duration::from_secs(10), async {
         let mut compression = Vec::new();
         loop {
@@ -415,21 +413,58 @@ async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usa
         (completed_id, CompressionCompleted { content }),
     ] = compression.as_slice()
     else {
-        panic!("expected start and completion notifications, got {compression:?}");
+        panic!(
+            "expected start and completion notifications, got {compression:?}, outcome {result:?}"
+        );
     };
     assert!(*estimated_tokens > 5_000);
-    assert!(!content.is_empty());
+    assert_eq!(content, "summary from segment 3");
     assert_ne!(start_id, completed_id);
-    assert_eq!(client::outcome_result(result).unwrap(), "mock answer");
-    assert!(requests.try_recv().unwrap().contains("large history"));
-    assert!(
-        requests
-            .try_recv()
-            .unwrap()
-            .starts_with("Compressed conversation context:")
+    let output: Value =
+        serde_json::from_str(client::outcome_result(result).unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(
+        output,
+        json!([
+            "Compressed conversation context:\nsummary from segment 3",
+            "compression probe"
+        ])
     );
+    for segment in 1..=3 {
+        let input = read_compression_segment(&mut requests).await;
+        assert_eq!(input["segment"], segment);
+        assert_eq!(input["total_segments"], 3);
+        if segment > 1 {
+            assert_eq!(
+                input["previous_summary"],
+                format!("summary from segment {}", segment - 1)
+            );
+        } else {
+            assert!(input.get("previous_summary").is_none());
+        }
+    }
+    assert_eq!(requests.try_recv().unwrap(), "compression probe");
+    assert!(requests.try_recv().is_err());
+    let ResponsePayload::SessionConversationList(conversation) = caller
+        .request(RequestPayload::SessionConversationList(
+            ConversationListRequest {
+                offset: 0,
+                limit: 100,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("expected saved conversation");
+    };
+    let conversation = serde_json::to_value(conversation.messages)
+        .unwrap()
+        .to_string();
+    assert!(conversation.contains("large history"));
+    assert!(conversation.contains("summary from segment 3"));
+    assert!(!conversation.contains("summary from segment 1"));
+    assert!(!conversation.contains("summary from segment 2"));
     let metrics = execution_metrics(&service, caller.sid(), id).await;
-    assert_eq!(metrics.usage.unwrap().total_tokens, 46);
+    assert_eq!(metrics.usage.unwrap().total_tokens, 92);
     assert!(metrics.usage.unwrap().complete);
     assert!(metrics.next_context_tokens.unwrap() < 5_000);
     start_agent(&mut caller, "omit usage").await;
@@ -439,8 +474,174 @@ async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usa
     assert!(metrics.usage.is_none());
     assert!(metrics.next_context_tokens.is_some());
     assert!(metrics.max_context_tokens.is_none());
+    assert_eq!(requests.try_recv().unwrap(), "omit usage");
+    start_agent(&mut caller, &"large user input ".repeat(2_500)).await;
+    let (_, result) = finish(&mut caller).await;
+    assert!(
+        client::outcome_result(result)
+            .unwrap_err()
+            .to_string()
+            .contains("输入内容过大")
+    );
+    assert!(requests.try_recv().is_err());
     service.stop().await;
     model_task.abort();
+}
+
+fn configure_compression(service: &Service, model: &str) {
+    let path = service.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["compression"] = json!({
+        "model":model,
+        "trigger_compression_size": 5_000,
+        "max_context_tokens": 5_400,
+        "max_completion_tokens": 128
+    });
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+async fn seed_compression_history(caller: &mut Client, requests: &mut mpsc::Receiver<String>) {
+    let history = "large history ".repeat(730);
+    start_agent(caller, &history).await;
+    let (_, result) = finish(caller).await;
+    assert!(client::outcome_result(result).is_ok());
+    assert_eq!(requests.try_recv().unwrap(), history);
+}
+
+async fn read_compression_segment(requests: &mut mpsc::Receiver<String>) -> Value {
+    let text = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_applies_input_accepted_while_a_segment_is_running() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let (base, mut requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let mut caller = agent(&service).await;
+    seed_compression_history(&mut caller, &mut requests).await;
+    configure_compression(&service, "compression-test");
+    let id = start_agent(&mut caller, "compression probe").await;
+    assert_eq!(read_compression_segment(&mut requests).await["segment"], 1);
+    caller
+        .request(RequestPayload::SessionExecutionSteer(
+            ExecutionSteerRequest {
+                execution_id: id,
+                input: client::text_content("steered compression probe"),
+            },
+        ))
+        .await
+        .unwrap();
+    gate.add_permits(4);
+    let (_, result) = finish(&mut caller).await;
+    let output = client::outcome_result(result).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(output.as_str().unwrap()).unwrap(),
+        json!([
+            "Compressed conversation context:\nsummary from segment 3",
+            "compression probe",
+            "steered compression probe"
+        ])
+    );
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_replaces_only_oversized_tool_result_and_allows_a_new_call() {
+    let (base, mut requests, model_task) = model().await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    configure_compression(&service, "compression-test");
+    std::fs::write(service.home.join("large.txt"), "big record ".repeat(3_000)).unwrap();
+    std::fs::write(service.home.join("small.txt"), "small record").unwrap();
+    let mut caller = agent(&service).await;
+    start_agent(&mut caller, "compression tool probe").await;
+    let (_, result) = finish(&mut caller).await;
+    assert_eq!(
+        client::outcome_result(result).unwrap(),
+        "paged read succeeded"
+    );
+    for _ in 0..3 {
+        assert_eq!(requests.try_recv().unwrap(), "compression tool probe");
+    }
+    assert!(requests.try_recv().is_err());
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_cancel_failure_and_provider_limit_do_not_dispatch_a_third_segment() {
+    for model in [
+        "compression-cancel",
+        "compression-fail-second",
+        "compression-context-limit",
+    ] {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let (base, mut requests, model_task) = model_with_gate(Some(gate.clone())).await;
+        let mut service = Service::start(Some(&base)).await;
+        service.init("fae").await;
+        let mut caller = agent(&service).await;
+        seed_compression_history(&mut caller, &mut requests).await;
+        configure_compression(&service, model);
+        let id = start_agent(&mut caller, "compression probe").await;
+        assert_eq!(read_compression_segment(&mut requests).await["segment"], 1);
+        assert_eq!(read_compression_segment(&mut requests).await["segment"], 2);
+        if model == "compression-cancel" {
+            caller
+                .request(RequestPayload::SessionExecutionStop(ExecutionStopRequest {
+                    execution_id: id,
+                    reason: Some("cancel during compression".into()),
+                }))
+                .await
+                .unwrap();
+            assert!(matches!(
+                finish(&mut caller).await.1,
+                ExecutionOutcome::Cancelled { .. }
+            ));
+        } else {
+            gate.add_permits(2);
+            let (_, result) = finish(&mut caller).await;
+            if model == "compression-context-limit" {
+                assert_eq!(
+                    client::outcome_result(result).unwrap(),
+                    "Please split the input."
+                );
+                assert_eq!(requests.try_recv().unwrap(), "compression probe");
+            } else {
+                assert!(
+                    client::outcome_result(result)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("mock compression failure")
+                );
+            }
+        }
+        assert!(requests.try_recv().is_err());
+        let ResponsePayload::SessionConversationList(conversation) = caller
+            .request(RequestPayload::SessionConversationList(
+                ConversationListRequest {
+                    offset: 0,
+                    limit: 100,
+                },
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected saved conversation");
+        };
+        assert!(
+            !serde_json::to_string(&conversation.messages)
+                .unwrap()
+                .contains("summary from segment")
+        );
+        service.stop().await;
+        model_task.abort();
+    }
 }
 
 // Forward real protocol traffic, but disconnect after the first accepted start
