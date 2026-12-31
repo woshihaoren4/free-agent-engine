@@ -1,4 +1,5 @@
 mod coordinator;
+pub mod delegation;
 mod host;
 mod storage;
 #[cfg(test)]

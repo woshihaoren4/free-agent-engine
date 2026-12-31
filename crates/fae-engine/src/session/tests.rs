@@ -233,6 +233,68 @@ async fn engine_execution_retains_public_result_across_rounds() {
 }
 
 #[tokio::test]
+async fn delegated_result_survives_the_next_round_until_acknowledged() {
+    let session = coordinator().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.json");
+    session.bind_snapshot(
+        path.clone(),
+        crate::SessionCatalogEntry::new(
+            session.read_summary(),
+            SessionOwner::from(&settings().target),
+            SessionOrigin::SessionTool,
+        ),
+    );
+    let request = RequestId::new("delegated-run").unwrap();
+    let callback = RequestId::new("delegated-callback").unwrap();
+    let first = session
+        .prepare_admission(
+            settings(),
+            Default::default(),
+            Some(SessionAdmission {
+                request_id: Some(request.clone()),
+                delegation: Some(callback.clone()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    session.running(&first.execution_id).unwrap();
+    session.finishing(&first.execution_id, success()).unwrap();
+    session
+        .cleaned(&first.execution_id, &first.invocation_id)
+        .unwrap();
+    let next = session.prepare(settings()).unwrap();
+    assert_eq!(
+        session.execution(None).unwrap().execution_id,
+        next.execution_id
+    );
+    let stored: crate::SessionCatalogEntry =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        stored.delegations[&request].execution.outcome,
+        Some(success())
+    );
+    assert!(
+        session
+            .acknowledge_delegation(&request, &callback, &next.execution_id)
+            .is_err()
+    );
+    for _ in 0..2 {
+        session
+            .acknowledge_delegation(&request, &callback, &first.execution_id)
+            .unwrap();
+    }
+    let stored: crate::SessionCatalogEntry =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(stored.delegations[&request].acknowledged);
+    assert_eq!(stored.delegations[&request].execution.outcome, None);
+    assert_eq!(
+        session.execution(None).unwrap().execution_id,
+        next.execution_id
+    );
+}
+
+#[tokio::test]
 async fn definitions_are_fixed_within_execution_and_reloaded_for_next_execution() {
     let session = coordinator().await;
     let execution = session.prepare(settings()).unwrap();

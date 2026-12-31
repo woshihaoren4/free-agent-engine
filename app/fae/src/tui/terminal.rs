@@ -311,7 +311,7 @@ impl TerminalUi {
                     restored.render_markdown = true;
                     Some(restored)
                 }
-                Summary => None,
+                Summary | SubAgent => None,
             }
         });
         self.messages.splice(..0, restored);
@@ -1700,14 +1700,9 @@ impl TranscriptLayout {
                     Some((Disclosure::SubAgentInput(entry), 0)),
                 );
                 if delegation.input_expanded {
-                    let args: Option<Value> = call
-                        .arguments
-                        .as_deref()
-                        .and_then(|args| serde_json::from_str(args).ok());
-                    let input = args
-                        .as_ref()
-                        .and_then(|args| args.get("input")?.as_str())
-                        .unwrap_or("(input unavailable)");
+                    let input = call
+                        .delegation_input()
+                        .unwrap_or_else(|| "(input unavailable)".into());
                     layout.add(
                         transcript_paragraph(Text::raw(format!(
                             "  Input: {}",
@@ -3049,11 +3044,13 @@ mod tests {
 
     #[test]
     fn sub_agent_input_and_answer_start_collapsed_and_toggle_independently() {
-        verify_sub_agent_entry(true);
-        verify_sub_agent_entry(false);
+        for name in ["agent", "session"] {
+            verify_sub_agent_entry(name, true);
+            verify_sub_agent_entry(name, false);
+        }
     }
 
-    fn verify_sub_agent_entry(has_task: bool) {
+    fn verify_sub_agent_entry(name: &str, has_task: bool) {
         use fae_agent::protocol::{OutputDelta, OutputSource};
         use fae_agent::{
             InvocationId, InvocationKind, InvocationStatus, InvocationView, PlanInstanceId, TaskId,
@@ -3075,7 +3072,7 @@ mod tests {
             invocation_id: invocation("parent"),
             output_id: "call".into(),
             source: OutputSource::Tool {
-                tool_name: Some("agent".into()),
+                tool_name: Some(name.into()),
             },
             content: vec![],
         };
@@ -3085,7 +3082,9 @@ mod tests {
                 "parent",
                 &SessionEventData::ToolCall {
                     call_id: "call".into(),
-                    arguments: r#"{"agent_id":"worker","input":"private input"}"#.into(),
+                    arguments: if name == "session" {
+                        r#"{"operation":"run","agent_id":"worker","input":[{"type":"text","text":"private input"},{"type":"resource","resource":{"uri":"data:image/png;base64,AAAA","media_type":"image/png"}}]}"#
+                    } else { r#"{"agent_id":"worker","input":"private input"}"# }.into(),
                 },
             )
             .unwrap();
@@ -3225,7 +3224,7 @@ mod tests {
         };
         let index = tools.tool(&call, "parent", &result).unwrap();
         let entry = tools.delegation(&mut messages, &call, index, None);
-        let mut message = tool_transcript_message("parent", Some("agent"), result).unwrap();
+        let mut message = tool_transcript_message("parent", Some(name), result).unwrap();
         message.entry = entry;
         messages.push(message);
         let mut scroll = 0;
@@ -3266,6 +3265,10 @@ mod tests {
         let input = render(&messages, &tools, scroll);
         assert!(input.contains("[-] Sub Agent · worker"));
         assert!(input.contains("Input: private input"));
+        if name == "session" {
+            assert!(input.contains("[image/png]"));
+            assert!(!input.contains("base64"));
+        }
         assert!(input.contains("[+] worker: Assistant") && !input.contains("last line"));
         let layout = TranscriptLayout::agent(&messages, &tools, "parent", false, area);
         let heading = layout.heading_for(Disclosure::SubAgentAnswer(0)).unwrap();

@@ -517,6 +517,7 @@ fn error_code(error: &anyhow::Error) -> ResponseCode {
             SessionControlError::Conflict(_) => ResponseCode::Conflict,
             SessionControlError::NotFound(_) => ResponseCode::NotFound,
             SessionControlError::Invalid(_) => ResponseCode::BadRequest,
+            SessionControlError::Storage(_) => ResponseCode::StorageError,
         };
     }
     let text = error.to_string();

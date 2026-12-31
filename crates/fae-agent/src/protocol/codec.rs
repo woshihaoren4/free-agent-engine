@@ -88,6 +88,15 @@ impl Message {
                 }
                 let event = request.event();
                 match event {
+                    RequestEvent::SessionInspect
+                    | RequestEvent::SessionCatalogList
+                    | RequestEvent::SessionRun
+                    | RequestEvent::SessionDelegation
+                    | RequestEvent::SessionDescUpdate
+                        if self.plan.is_some() || self.call.is_some() =>
+                    {
+                        return Err(ProtocolError::InvalidField("plan/call route"));
+                    }
                     RequestEvent::PlanCall
                         if self.plan.is_none()
                             || self.call.is_some()

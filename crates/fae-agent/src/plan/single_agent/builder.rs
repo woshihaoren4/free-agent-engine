@@ -197,7 +197,9 @@ impl PlanBuilderWithEnv<SingleAgentEnv> for SingleAgentPlanBuilder {
     }
     async fn build(&self, rt: RT, ctx: Ctx, env: SingleAgentEnv) -> anyhow::Result<Box<dyn Plan>> {
         anyhow::ensure!(
-            !env.input.trim().is_empty() || !env.images.is_empty(),
+            !env.input.trim().is_empty()
+                || !env.images.is_empty()
+                || ctx.scope()?.execution_origin.as_deref() == Some("session_callback"),
             "input and images cannot both be empty"
         );
         anyhow::ensure!(!env.user_id.trim().is_empty(), "user_id cannot be empty");
@@ -354,7 +356,12 @@ impl SingleAgentPlanBuilder {
         let configured_tools = config
             .tools
             .iter()
-            .filter(|tool_name| !matches!(tool_name.as_str(), AGENT_TOOL_NAME | WORKFLOW_TOOL_NAME))
+            .filter(|tool_name| {
+                !matches!(
+                    tool_name.as_str(),
+                    AGENT_TOOL_NAME | WORKFLOW_TOOL_NAME | SESSION_TOOL_NAME | "default__session"
+                )
+            })
             .cloned()
             .collect::<Vec<_>>();
         let (mut tool_definitions, mut tool_routes) = if explicit_plan {
@@ -391,22 +398,64 @@ impl SingleAgentPlanBuilder {
             );
         }
         tool_definitions.extend(mcp_definitions);
-        if !sub_agents.is_empty() {
+        if !explicit_plan
+            && (!sub_agents.is_empty()
+                || config
+                    .tools
+                    .iter()
+                    .any(|name| matches!(name.as_str(), SESSION_TOOL_NAME | "default__session")))
+        {
+            let scope = ctx.scope()?;
+            let can_manage = scope.workflow_id.is_none()
+                && scope.node_id.is_none()
+                && scope
+                    .execution
+                    .as_ref()
+                    .is_none_or(|binding| binding.parent_invocation_id.is_none())
+                && scope
+                    .session_tools
+                    .as_ref()
+                    .is_none_or(|access| access.owner.id() == config.agent.name);
+            let sources = sub_agents
+                .iter()
+                .map(|agent| (agent.agent_id.clone(), agent.source.clone()))
+                .collect::<HashMap<_, _>>();
+            let mut targets = sub_agents
+                .iter()
+                .map(|agent| agent.agent_id.clone())
+                .collect::<Vec<_>>();
+            if can_manage {
+                targets.insert(0, config.agent.name.clone());
+            }
             anyhow::ensure!(
                 tool_routes
                     .insert(
-                        AGENT_TOOL_NAME.to_string(),
-                        CallableRoute::Agent {
-                            sources: sub_agents
-                                .iter()
-                                .map(|agent| (agent.agent_id.clone(), agent.source.clone()))
-                                .collect(),
-                        },
+                        SESSION_TOOL_NAME.to_string(),
+                        CallableRoute::Session {
+                            sources: sources.clone()
+                        }
                     )
                     .is_none(),
-                "configured tool name `{AGENT_TOOL_NAME}` conflicts with the sub-agent tool"
+                "configured tool name `{SESSION_TOOL_NAME}` conflicts with the session tool"
             );
-            tool_definitions.push(sub_agent_tool_definition(&sub_agents));
+            if !sources.is_empty() {
+                anyhow::ensure!(
+                    tool_routes
+                        .insert(
+                            AGENT_TOOL_NAME.to_string(),
+                            CallableRoute::Agent { sources }
+                        )
+                        .is_none(),
+                    "configured tool name `{AGENT_TOOL_NAME}` conflicts with the sub-agent compatibility route"
+                );
+            }
+            tool_definitions.push(ChatCompletionTools::Function(
+                async_openai::types::chat::ChatCompletionTool {
+                    function: serde_json::from_value(session_tool_definition(
+                        &targets, can_manage,
+                    ))?,
+                },
+            ));
         }
         if !workflows.is_empty() {
             anyhow::ensure!(
@@ -452,6 +501,7 @@ impl SingleAgentPlanBuilder {
             tool_definitions,
             tool_routes,
             ancestor_agents: Vec::new(),
+            sub_agent_mode: config.sub_agent_mode,
             hook: Arc::new(CompositeSingleAgentHook::default()),
         })
     }
@@ -493,12 +543,14 @@ impl SingleAgentPlanBuilder {
                     token,
                     desc,
                     workspace,
+                    delegation,
                     ..
                 } => {
-                    let target =
-                        CloudSubAgent::new(addr, token, workspace.as_deref()).map_err(|error| {
+                    let mut target = CloudSubAgent::new(addr, token, workspace.as_deref())
+                        .map_err(|error| {
                             anyhow::anyhow!("cloud sub-agent `{agent_id}`: {error}")
                         })?;
+                    target.delegation.clone_from(delegation);
                     (SubAgentRoute::Cloud(target), desc.trim().to_owned())
                 }
             };
@@ -523,6 +575,5 @@ mod tools;
 pub(super) use config::*;
 pub(super) use prompt::*;
 pub(in crate::plan) use tools::CallableRoute;
-pub(super) use tools::{
-    ResolvedSubAgent, ResolvedWorkflow, sub_agent_tool_definition, workflow_tool_definition,
-};
+pub use tools::session_tool_definition;
+pub(super) use tools::{ResolvedSubAgent, ResolvedWorkflow, workflow_tool_definition};

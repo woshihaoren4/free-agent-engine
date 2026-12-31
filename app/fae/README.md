@@ -191,7 +191,8 @@ a fresh session. Messages already posted in Feishu stay visible there.
 `/session new` asks users to send a message outside the thread; `/session id=<id>`
 asks them to reply in the corresponding thread. `/session list [N]` and
 `/session state <name or ID>` can run inside or outside a thread without opening
-a session. They see the sender's sessions for the configured Agent. Durable bindings survive receipt
+a session. With session metadata support, results include status, purpose, and turn
+count, scoped to the sender and chat. Durable bindings survive receipt
 retention and actor eviction. Old chat histories and selection files are retained
 but are not used for newly received messages.
 
@@ -610,16 +611,20 @@ for section priorities. Add custom sections with lowercase English tags through 
 }
 ```
 
-Configured sub-agents are exposed through the `agent` model tool. The
+Configured sub-agents are exposed through the `session` model tool's `run` operation. The
 parent prompt receives only each sub-agent's ID and description. Local Agent
 entries use `agent.desc`; `cloud` entries declare `addr`, `desc`, and an optional
 `token`. An empty token uses `FAE_TUI_TOKEN` from the process running the parent.
 An optional `workspace` overrides the remote execution directory for each call.
+Set `sub_agent_mode` to `"async"` for independent runs that return a `callback_id`
+as soon as they are accepted. The default `"sync"` waits for the result.
+To let an Agent inspect and manage its own sessions, add `"session"` to `tools`;
+it is mounted automatically when sub-agents are configured. The operations are
+`get`, `list`, `run` and `update`.
 See [remote sub-agents](../../docs/faeplan/service-and-session.md#远程子-agent) for configuration
 and session behavior.
 Configured workflows are exposed through the `workflow` model tool, and
-each workflow's ID and non-empty `desc` are added to the parent prompt. Both
-special tools are mounted automatically and should not be listed in `tools`.
+each workflow's ID and non-empty `desc` are added to the parent prompt.
 
 The install script places the bundled
 [`fae_prompt.txt`](../../docs/agents/fae_prompt.txt) at
@@ -723,6 +728,8 @@ blue as the `Session cleaned` notice. The main `* Assistant` title is green. Top
 use their own colors.
 
 Click `[+] Sub Agent · <agent id> (STATUS)` to see the input sent to the child.
+This includes delegated `session.run` calls and legacy `agent` calls.
+Text blocks appear in order; image attachments are shown by media type.
 Its separate `Tools` list labels child calls `<agent id> · <tool name> (STATUS)`.
 The answer has its own entry, `[+] <agent id>: Assistant`, with the entire body
 hidden by default. Click `[+]` to show the full answer or `[-]` to hide it.

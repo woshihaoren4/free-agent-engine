@@ -131,15 +131,17 @@ impl Drop for ConnectionGuard {
     }
 }
 
-pub async fn upgrade(
+pub(super) async fn upgrade(
     stream: TcpStream,
     token: String,
     lark_token: String,
+    delegation_services: Arc<super::registry::DelegationServices>,
 ) -> anyhow::Result<(
     WebSocketStream<TcpStream>,
     String,
     Option<crate::session_host::LarkPrincipal>,
     Capabilities,
+    Option<String>,
 )> {
     let route = Arc::new(std::sync::Mutex::new(String::new()));
     let selected = route.clone();
@@ -147,11 +149,41 @@ pub async fn upgrade(
     let authenticated = principal.clone();
     let capabilities = std::sync::Mutex::new(Capabilities::default());
     let selected_capabilities = &capabilities;
+    let delegation = std::sync::Mutex::new(None);
+    let selected_delegation = &delegation;
     let ws = tokio::time::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::accept_hdr_async_with_config(
             stream,
-            move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            move |request: &Request, mut response: Response| -> Result<Response, ErrorResponse> {
+                if request.uri().path() == fae_agent::SESSION_DELEGATION_ROUTE {
+                    let service = request
+                        .headers()
+                        .get("x-fae-delegation-service")
+                        .and_then(|value| value.to_str().ok());
+                    let credential = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+                    if let (Some(service), Some(credential)) = (service, credential)
+                        && !request.headers().contains_key("origin")
+                        && !request.headers().contains_key("x-fae-lark-principal")
+                        && credential != token.as_bytes()
+                        && credential != lark_token.as_bytes()
+                        && delegation_services.authenticate(service, credential)
+                    {
+                        *selected.lock().unwrap() = request.uri().path().into();
+                        *selected_delegation.lock().unwrap() = Some(service.to_owned());
+                        response
+                            .headers_mut()
+                            .insert("x-fae-session-delegation", "1".parse().unwrap());
+                        return Ok(response);
+                    }
+                    return Err(Response::builder()
+                        .status(403)
+                        .body(Some("Delegation service credentials required".into()))
+                        .unwrap());
+                }
                 let authorization = format!("Bearer {token}");
                 let lark = request.uri().path() == "/api/0.1.0/lark/session";
                 let authorization = if lark {
@@ -206,6 +238,11 @@ pub async fn upgrade(
                     *selected_capabilities.lock().unwrap() =
                         Capabilities::from_query(request.uri().query().unwrap_or_default());
                 }
+                if request.uri().path() != "/api/0.1.0/control" {
+                    response
+                        .headers_mut()
+                        .insert("x-fae-session-metadata", "1".parse().unwrap());
+                }
                 Ok(response)
             },
             Some(
@@ -218,7 +255,13 @@ pub async fn upgrade(
     .await??;
     let path = route.lock().unwrap().clone();
     let principal = principal.lock().unwrap().clone();
-    Ok((ws, path, principal, capabilities.into_inner().unwrap()))
+    Ok((
+        ws,
+        path,
+        principal,
+        capabilities.into_inner().unwrap(),
+        delegation.into_inner().unwrap(),
+    ))
 }
 
 pub fn transport(

@@ -882,6 +882,7 @@ mod tests {
                 ),
             ]),
             ancestor_agents: vec!["test-agent".to_string()],
+            sub_agent_mode: Default::default(),
             hook: Arc::new(TestHook),
         }
     }

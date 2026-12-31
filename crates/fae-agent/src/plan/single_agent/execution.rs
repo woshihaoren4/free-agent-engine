@@ -12,6 +12,7 @@ pub(in crate::plan) struct SingleAgentTemplate {
     pub(in crate::plan) tool_definitions: Vec<ChatCompletionTools>,
     pub(in crate::plan) tool_routes: HashMap<String, CallableRoute>,
     pub(in crate::plan) ancestor_agents: Vec<String>,
+    pub(in crate::plan) sub_agent_mode: SubAgentMode,
     pub(in crate::plan) hook: Arc<dyn SingleAgentHook>,
 }
 
@@ -30,12 +31,6 @@ struct PendingCall {
 }
 
 #[derive(Debug, Deserialize)]
-struct SubAgentCall {
-    agent_id: String,
-    input: String,
-}
-
-#[derive(Debug, Deserialize)]
 struct WorkflowCall {
     workflow_id: String,
 }
@@ -48,6 +43,7 @@ enum SingleAgentStage {
     Model,
     Tools { remaining: usize },
     Save,
+    SaveCallbacks,
 }
 
 type ToolCompletionFormatter = fn(&str) -> anyhow::Result<String>;
@@ -78,6 +74,8 @@ pub(in crate::plan) struct SingleAgentPlan {
     compression_recovery: bool,
     additional_history: Vec<SessionMessage>,
     unsaved_messages: Vec<SessionMessage>,
+    callback_continuation: bool,
+    session_callbacks: Vec<crate::SessionCallback>,
     final_output: String,
     response_id: String,
     model_output_ctx: Option<Ctx>,
@@ -250,6 +248,13 @@ impl SingleAgentPlan {
         terminal_tool_completion: Option<TerminalToolCompletion>,
     ) -> Self {
         let initial_message = SessionMessage::user_with_images(input.clone(), images.clone());
+        let callback_continuation = ctx.scope().ok().is_some_and(|scope| {
+            scope.execution_origin.as_deref() == Some("session_callback")
+                && scope
+                    .execution
+                    .as_ref()
+                    .is_some_and(|binding| binding.parent_invocation_id.is_none())
+        });
         Self {
             id: format!("single_agent-{}", wd_tools::uuid::v4()),
             ctx,
@@ -257,7 +262,7 @@ impl SingleAgentPlan {
             planning: None,
             input,
             // Ephemeral plans contain orchestrator prompts, not a new user input.
-            query_prepared: !persist_session,
+            query_prepared: !persist_session || callback_continuation,
             images,
             turn_id,
             session,
@@ -269,7 +274,13 @@ impl SingleAgentPlan {
             compression_run: None,
             compression_recovery: false,
             additional_history,
-            unsaved_messages: vec![initial_message],
+            unsaved_messages: if callback_continuation {
+                Vec::new()
+            } else {
+                vec![initial_message]
+            },
+            callback_continuation,
+            session_callbacks: Vec::new(),
             final_output: String::new(),
             response_id: String::new(),
             model_output_ctx: None,
@@ -463,6 +474,7 @@ impl SingleAgentPlan {
         mut messages: Vec<ChatCompletionRequestMessage>,
     ) -> anyhow::Result<CreateChatCompletionRequest> {
         let mut tools = self.template.tool_definitions.clone();
+        self.add_callback_prompt(&mut messages)?;
         if let Some(planning) = &self.planning {
             append_planning_prompt(
                 &mut messages,
@@ -513,11 +525,24 @@ impl SingleAgentPlan {
     }
 
     async fn save_task(&mut self) -> anyhow::Result<TaskRequest> {
-        let messages = self
+        self.save_with_callbacks(&[]).await
+    }
+
+    async fn save_with_callbacks(
+        &mut self,
+        callbacks: &[crate::SessionCallback],
+    ) -> anyhow::Result<TaskRequest> {
+        let mut messages = self
             .template
             .hook
             .on_save(&self.hook_context(None), self.unsaved_messages.clone())
             .await?;
+        for callback in callbacks
+            .iter()
+            .filter(|callback| callback.outcome.is_some())
+        {
+            messages.push(SessionMessage::sub_agent(callback)?);
+        }
         Ok(self.task(
             TaskType::Session,
             SessionRequest::Add {
@@ -663,6 +688,9 @@ impl SingleAgentPlan {
                 .insert(self.messages.len(), Origin::from_history(&message.role));
             self.messages.push(chat);
         }
+        if self.callback_continuation {
+            return Ok(());
+        }
         self.push_protected_input(
             ChatCompletionRequestMessage::User(ChatCompletionRequestUserMessage {
                 content: user_message_content(
@@ -683,6 +711,7 @@ impl SingleAgentPlan {
     }
 }
 
+mod callbacks;
 pub(super) mod compression;
 use compression::Origin;
 mod lifecycle;

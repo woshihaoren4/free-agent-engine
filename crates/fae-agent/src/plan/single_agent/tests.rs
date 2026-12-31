@@ -160,6 +160,7 @@ mod tests {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             sub_agents: Vec::new(),
+            sub_agent_mode: Default::default(),
             workflows: Vec::new(),
         }
     }
@@ -1024,27 +1025,14 @@ user-defined rules, and other long-term facts."
     }
 
     #[test]
-    fn sub_agent_tool_restricts_calls_to_configured_agents() {
-        let definition = sub_agent_tool_definition(&[
-            ResolvedSubAgent {
-                agent_id: "researcher".to_string(),
-                desc: "Research focused topics".to_string(),
-                source: SubAgentRoute::Local(SingleAgentSource::AgentId("researcher".to_string())),
-            },
-            ResolvedSubAgent {
-                agent_id: "reviewer".to_string(),
-                desc: "Review code changes".to_string(),
-                source: SubAgentRoute::Local(SingleAgentSource::AgentId("reviewer".to_string())),
-            },
-        ]);
-        let value = serde_json::to_value(definition).unwrap();
-
-        assert_eq!(value["function"]["name"], AGENT_TOOL_NAME);
+    fn delegated_session_tool_limits_operations_and_targets() {
+        let value = session_tool_definition(&["researcher".into(), "reviewer".into()], false);
+        assert_eq!(value["name"], SESSION_TOOL_NAME);
         assert_eq!(
-            value["function"]["parameters"]["properties"]["agent_id"]["enum"],
+            value["parameters"]["properties"]["agent_id"]["enum"],
             serde_json::json!(["researcher", "reviewer"])
         );
-        assert_eq!(value["function"]["strict"], true);
+        assert_eq!(value["parameters"]["properties"]["operation"]["enum"], serde_json::json!(["get", "run"]));
     }
 
     #[test]
@@ -1123,7 +1111,8 @@ user-defined rules, and other long-term facts."
         assert_eq!(request.req.get_tool_name(), AGENT_TOOL_NAME);
         assert!(matches!(
             request.req.take_invocation(),
-            Some(ToolInvocation::Agent(invocation)) if invocation.agent_id == "researcher"
+            Some(ToolInvocation::Session(invocation))
+                if invocation.delegate.as_ref().is_some_and(|delegate| delegate.agent_id == "researcher")
         ));
         Ok(())
     }
@@ -2471,6 +2460,7 @@ user-defined rules, and other long-term facts."
             tool_definitions: Vec::new(),
             tool_routes: HashMap::new(),
             ancestor_agents: vec!["test-agent".to_string()],
+            sub_agent_mode: Default::default(),
             hook: Arc::new(CompositeSingleAgentHook::default()),
         }
     }

@@ -61,10 +61,16 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
     };
     let lark_token = format!("{}{}", wd_tools::uuid::v4(), wd_tools::uuid::v4());
     let timer = fae_engine::TimerRuntime::with_home_dir(home.clone()).await?;
-    let registry =
-        registry::Registry::with_timer(home.clone(), config.instance_id.clone(), timer.handle());
+    let access = registry::ServerAccessConfig::load(&home)?;
+    let registry = registry::Registry::with_timer(
+        home.clone(),
+        config.instance_id.clone(),
+        timer.handle(),
+        access,
+    );
     registry.plugins.load_all().await?;
     registry.initialize_engine().await?;
+    registry.start_callback_reconciliation();
     let services = timer::ServerServices::start(timer, registry.clone()).await?;
     let (shutdown, mut stopping) = watch::channel(false);
     let signal = lifecycle::stop_signal()?;
@@ -95,9 +101,10 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                 let lark_token = lark_token.clone();
                 let shutdown = shutdown.clone();
                 connections.spawn(async move {
-                    let Ok((ws, route, principal, capabilities)) = connection::upgrade(stream, token, lark_token).await else { return };
+                    let Ok((ws, route, principal, capabilities, delegation)) = connection::upgrade(stream, token, lark_token, registry.delegation_services.clone()).await else { return };
                     if route == "/api/0.1.0/lark/session" && !peer.ip().is_loopback() { return; }
                     let open_tui_default = route == crate::protocol::TUI_SESSION_ROUTE;
+                    let origin = if open_tui_default { fae_agent::SessionOrigin::Tui } else if principal.is_some() { fae_agent::SessionOrigin::Lark } else { fae_agent::SessionOrigin::Sdk };
                     let (out, mut input, transport) = connection::transport(ws, capabilities);
                     let _guard = connection::ConnectionGuard(out.clone());
                     let mut attached = std::collections::HashMap::new();
@@ -106,20 +113,39 @@ pub async fn run(home: PathBuf, address: IpAddr, port: u16) -> anyhow::Result<()
                             control::handle(&text, &out, &config, &registry, &shutdown).await;
                             continue;
                         }
-                        use fae_agent::protocol::{RequestMessage, RequestPayload, ResponseMessage, ServerFrame};
+                        use fae_agent::protocol::{RequestMessage, RequestPayload, ResponseMessage, ResponsePayload, ServerFrame};
                         let request = match serde_json::from_str::<RequestMessage>(&text).and_then(|r| r.into_message().map_err(serde::de::Error::custom)) {
                             Ok(request) => request,
-                            // Malformed/other-version frames have no trusted correlation envelope.
-                            Err(_) => { out.close(); break; }
+                            Err(error) => {
+                                if let Some(response) = session_catalog::invalid_request(&text, error) {
+                                    out.send(ServerFrame::Response(response));
+                                    continue;
+                                }
+                                out.close(); break;
+                            }
                         };
                         let Ok(payload) = request.as_request() else { out.close(); break; };
+                        if delegation.is_some() || matches!(payload, RequestPayload::SessionDelegation(_)) {
+                            let result = match (delegation.as_deref(), payload) {
+                                (Some(service), RequestPayload::SessionDelegation(args)) if request.session_id.is_none() => {
+                                    registry.delegate_session(service, args).await.map(ResponsePayload::SessionDelegation)
+                                }
+                                _ => Err(ProtocolError::new("forbidden", "Delegation requires the restricted service route")),
+                            };
+                            let response = match result {
+                                Ok(data) => ResponseMessage::success(&request, None, "OK", Some(data)),
+                                Err(error) => ResponseMessage::error(&request, session::response_code(&error), error.to_string()),
+                            }.unwrap();
+                            out.send(ServerFrame::Response(response));
+                            continue;
+                        }
                         if !payload.event().is_session() {
                             let response = ResponseMessage::error(&request, fae_agent::protocol::ResponseCode::BadRequest, "Expected session operation").unwrap();
                             out.send(ServerFrame::Response(response));
                             continue;
                         }
-                        if matches!(payload, RequestPayload::SessionList(_) | RequestPayload::SessionState(_)) {
-                            let response = match session_catalog::query(&registry, payload, principal.as_ref()).await {
+                        if matches!(payload, RequestPayload::SessionList(_) | RequestPayload::SessionState(_) | RequestPayload::SessionInspect(_) | RequestPayload::SessionCatalogList(_) | RequestPayload::SessionRun(_)) {
+                            let response = match session_catalog::query(&registry, &request, payload, principal.as_ref(), origin).await {
                                 Ok(data) => ResponseMessage::success(&request, None, "OK", Some(data)),
                                 Err(error) => ResponseMessage::error(&request, session::response_code(&error), error.to_string()),
                             }.unwrap();

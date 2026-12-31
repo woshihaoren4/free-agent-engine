@@ -95,7 +95,11 @@ async fn remote_page(
     let ResponsePayload::SessionConversationList(page) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         client.request(RequestPayload::SessionConversationList(
-            ConversationListRequest { offset, limit },
+            ConversationListRequest {
+                offset,
+                limit,
+                include_sub_agent: false,
+            },
         )),
     )
     .await??
@@ -212,7 +216,11 @@ fn decode_line(line: &mut Vec<u8>) -> serde_json::Result<Option<SessionMessage>>
     line.reverse();
     let message: SessionMessage = serde_json::from_slice(line)?;
     line.clear();
-    Ok((message.role != SessionMessageRole::Summary).then_some(message))
+    Ok(matches!(
+        message.role,
+        SessionMessageRole::User | SessionMessageRole::Assistant
+    )
+    .then_some(message))
 }
 
 #[cfg(test)]

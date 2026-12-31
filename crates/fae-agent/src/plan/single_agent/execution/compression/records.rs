@@ -23,6 +23,9 @@ impl Origin {
             SessionMessageRole::User => Self::HistoryUser,
             SessionMessageRole::Summary => Self::Summary,
             SessionMessageRole::Assistant => Self::HistoryAssistant,
+            SessionMessageRole::SubAgent => {
+                unreachable!("callbacks are excluded from model history")
+            }
         }
     }
 }

@@ -79,6 +79,7 @@ pub async fn initialize(home: &Path, args: &InitArgs) -> anyhow::Result<InitResu
         skills: skills.iter().cloned().map(SkillQuery::Name).collect(),
         mcp_servers: Vec::new(),
         sub_agents: Vec::new(),
+        sub_agent_mode: Default::default(),
         workflows: Vec::new(),
     };
     let mut config_bytes = serde_json::to_vec_pretty(&config)?;

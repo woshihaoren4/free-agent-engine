@@ -55,6 +55,95 @@ impl AgentInput {
         self.images = (!images.is_empty()).then_some(images);
         self
     }
+
+    pub async fn from_content(
+        content: &crate::protocol::Content,
+        workspace_grant: Option<&Path>,
+    ) -> Result<Self, crate::SessionManagementError> {
+        use crate::{SessionManagementError as Error, protocol::ContentBlock};
+        let mut text = String::new();
+        let mut images = Vec::new();
+        for block in content {
+            match block {
+                ContentBlock::Text { text: part } => text.push_str(part),
+                ContentBlock::Resource { resource }
+                    if resource.media_type.starts_with("image/") =>
+                {
+                    let uri = &resource.uri;
+                    if uri.starts_with("http://")
+                        || uri.starts_with("https://")
+                        || uri.starts_with("data:image/")
+                    {
+                        images.push(uri.clone());
+                        continue;
+                    }
+                    let mut path = PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri));
+                    if !path.is_absolute() {
+                        return Err(Error::new(
+                            "invalid_message",
+                            "Resource path must be absolute",
+                        ));
+                    }
+                    if let Some(root) = workspace_grant {
+                        path = tokio::fs::canonicalize(path)
+                            .await
+                            .map_err(|e| Error::new("invalid_message", e))?;
+                        if !path.starts_with(root) {
+                            return Err(Error::new(
+                                "forbidden",
+                                "Image is outside the authorized workspace",
+                            ));
+                        }
+                    }
+                    let file = tokio::fs::File::open(&path)
+                        .await
+                        .map_err(|e| Error::new("invalid_message", e))?;
+                    if !file
+                        .metadata()
+                        .await
+                        .map_err(|e| Error::new("invalid_message", e))?
+                        .is_file()
+                    {
+                        return Err(Error::new(
+                            "invalid_message",
+                            "Image resource must be a file",
+                        ));
+                    }
+                    images.push(path.to_string_lossy().into_owned());
+                }
+                _ => {
+                    return Err(Error::new(
+                        "invalid_message",
+                        "Agent input supports text and image resources",
+                    ));
+                }
+            }
+        }
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(Error::new("invalid_message", "Input cannot be empty"));
+        }
+        Ok(Self::text(text).with_images(images))
+    }
+
+    pub async fn portable_content(self) -> anyhow::Result<crate::protocol::Content> {
+        use crate::protocol::{ContentBlock, ResourceRef};
+        let mut input = vec![ContentBlock::Text { text: self.text }];
+        for image in self.images.into_iter().flatten() {
+            let uri = message::resolve_image_url(&image).await?;
+            input.push(ContentBlock::Resource {
+                resource: ResourceRef {
+                    media_type: uri
+                        .strip_prefix("data:")
+                        .and_then(|uri| uri.split_once(';'))
+                        .map_or("image/*", |(media_type, _)| media_type)
+                        .to_string(),
+                    uri,
+                    name: None,
+                },
+            });
+        }
+        Ok(input)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +221,8 @@ pub struct SingleAgentConfig {
     #[serde(default, deserialize_with = "sub_agent::deserialize_sub_agents")]
     pub sub_agents: Vec<SubAgentConfig>,
     #[serde(default)]
+    pub sub_agent_mode: SubAgentMode,
+    #[serde(default)]
     pub workflows: Vec<String>,
 }
 
@@ -163,7 +254,9 @@ pub enum SingleAgentSource {
 
 mod sub_agent;
 use sub_agent::SubAgentRoute;
-pub use sub_agent::{CloudSubAgent, CloudToken, SubAgentConfig};
+pub use sub_agent::{
+    CloudDelegationConfig, CloudSubAgent, CloudToken, SubAgentConfig, SubAgentMode,
+};
 
 const fn default_max_tool_iterations() -> usize {
     128
@@ -200,6 +293,8 @@ pub const COMPRESSION_TASK_TYPE: &str = "workflow.compression";
 pub const DEFAULT_HISTORY_TURNS: usize = 10;
 pub const DEFAULT_USER_ID: &str = "master";
 const AGENT_TOOL_NAME: &str = "agent";
+pub const SESSION_TOOL_NAME: &str = "session";
+pub use builder::session_tool_definition;
 const WORKFLOW_TOOL_NAME: &str = "workflow";
 #[cfg(test)]
 const MEMORY_UPDATE_TOOL_NAME: &str = "memory_update";
@@ -211,6 +306,15 @@ pub struct AgentToolInvocation {
     source: SubAgentRoute,
     parent_agent_name: String,
     ancestor_agents: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionToolInvocation {
+    pub caller_agent_id: String,
+    pub ancestors: Vec<String>,
+    pub mode: SubAgentMode,
+    pub call_id: String,
+    pub delegate: Option<AgentToolInvocation>,
 }
 
 impl AgentToolInvocation {
@@ -379,7 +483,7 @@ impl SingleAgentEnv {
         self
     }
 
-    fn with_ancestor_agents(mut self, ancestor_agents: Vec<String>) -> Self {
+    pub fn with_ancestor_agents(mut self, ancestor_agents: Vec<String>) -> Self {
         self.ancestor_agents = ancestor_agents;
         self
     }

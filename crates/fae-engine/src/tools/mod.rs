@@ -4,12 +4,13 @@ mod file;
 mod http;
 mod memory;
 mod python;
+mod session;
 mod timer;
 mod todo;
 mod volcengine_search;
 mod workflow;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::ToolsRuntime;
 use fae_agent::{Ctx, ToolRequest, ToolResponse, Tools};
@@ -47,6 +48,7 @@ default_tool_names!(
     EXECUTE_PYTHON = "execute_python",
     WORKFLOW = "workflow",
     AGENT = "agent",
+    SESSION = "session",
     MEMORY_UPDATE = "memory_update",
     TODO = "todo",
     TIMER = "timer",
@@ -68,6 +70,7 @@ pub struct DefaultTools {
     execute_python: ExecutePythonTool,
     workflow: WorkflowTool,
     agent: AgentTool,
+    session: session::SessionTool,
     memory_update: MemoryUpdateTool,
     todo: TodoTool,
     timer: TimerTool,
@@ -80,6 +83,11 @@ impl DefaultTools {
             todo: TodoTool::with_host_dir(host_dir),
             ..Default::default()
         }
+    }
+
+    pub fn with_session_runtime(mut self, runtime: Arc<crate::SessionRuntime>) -> Self {
+        self.session.runtime = Some(runtime);
+        self
     }
 }
 
@@ -104,6 +112,7 @@ impl Tools for DefaultTools {
             EXECUTE_PYTHON => self.execute_python.desc(ctx, tool_name).await,
             WORKFLOW => self.workflow.desc(ctx, tool_name).await,
             AGENT => self.agent.desc(ctx, tool_name).await,
+            SESSION => self.session.desc(ctx, tool_name).await,
             MEMORY_UPDATE => self.memory_update.desc(ctx, tool_name).await,
             TODO => self.todo.desc(ctx, tool_name).await,
             TIMER => self.timer.desc(ctx, tool_name).await,
@@ -136,7 +145,16 @@ impl Tools for DefaultTools {
             SEND_HTTP_REQUEST => self.send_http_request.exec(ctx, req).await,
             EXECUTE_PYTHON => self.execute_python.exec(ctx, req).await,
             WORKFLOW => self.workflow.exec(ctx, req).await,
+            AGENT
+                if matches!(
+                    req.invocation(),
+                    Some(fae_agent::ToolInvocation::Session(_))
+                ) =>
+            {
+                self.session.exec(ctx, req).await
+            }
             AGENT => self.agent.exec(ctx, req).await,
+            SESSION => self.session.exec(ctx, req).await,
             MEMORY_UPDATE => self.memory_update.exec(ctx, req).await,
             TODO => self.todo.exec(ctx, req).await,
             TIMER => self.timer.exec(ctx, req).await,

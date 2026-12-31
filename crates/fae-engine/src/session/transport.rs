@@ -15,6 +15,19 @@ pub async fn connect_socket(
     token: &str,
     lark_principal: Option<&str>,
 ) -> anyhow::Result<Socket> {
+    Ok(
+        connect_socket_with_headers(endpoint, token, lark_principal, None)
+            .await?
+            .0,
+    )
+}
+
+pub async fn connect_socket_with_headers(
+    endpoint: &str,
+    token: &str,
+    lark_principal: Option<&str>,
+    delegation_service: Option<&str>,
+) -> anyhow::Result<(Socket, tokio_tungstenite::tungstenite::http::HeaderMap)> {
     let mut request = endpoint.into_client_request()?;
     let mut authorization: HeaderValue = format!("Bearer {token}").parse()?;
     authorization.set_sensitive(true);
@@ -23,6 +36,11 @@ pub async fn connect_socket(
         request
             .headers_mut()
             .insert("x-fae-lark-principal", principal.parse()?);
+    }
+    if let Some(service) = delegation_service {
+        request
+            .headers_mut()
+            .insert("x-fae-delegation-service", service.parse()?);
     }
     // Select a TLS provider without changing the process-wide default.
     let connector = if request.uri().scheme_str() == Some("wss") {
@@ -38,7 +56,7 @@ pub async fn connect_socket(
     } else {
         None
     };
-    let (socket, _) = tokio::time::timeout(
+    let (socket, response) = tokio::time::timeout(
         Duration::from_secs(2),
         tokio_tungstenite::connect_async_tls_with_config(
             request,
@@ -52,7 +70,7 @@ pub async fn connect_socket(
         ),
     )
     .await??;
-    Ok(socket)
+    Ok((socket, response.into_parts().0.headers))
 }
 
 pub struct Transport {

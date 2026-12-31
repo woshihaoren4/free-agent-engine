@@ -235,7 +235,7 @@ async fn model_with_gate(
                         let text = messages.iter().rev()
                             .find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap().to_string();
                         tx.send(text.clone()).await.unwrap();
-                        if let Some(gate) = gate {
+                        if let Some(gate) = gate.filter(|_| !text.starts_with("async:") && !text.starts_with("sync-session:")) {
                             gate.acquire().await.unwrap().forget();
                         }
                         if matches!(text.as_str(), "stream then wait" | "stream before save") {
@@ -271,7 +271,24 @@ async fn model_with_gate(
                             let _ = socket.write_all(response.as_bytes()).await;
                             return;
                         }
-                        let (delta, reason) = if let Some(segment) = segment {
+                        let (delta, reason) = if messages.iter().any(|message| {
+                            message["role"] == "system" && message["content"].as_str()
+                                .is_some_and(|content| content.contains("\"session_callbacks\"") && content.contains("async child"))
+                        }) {
+                            (json!({"role":"assistant","content":"callback received"}), "stop")
+                        } else if let Some(input) = text.strip_prefix("async:")
+                            .or_else(|| text.strip_prefix("sync-session:"))
+                        {
+                            if tool_result {
+                                (json!({"role":"assistant","content":messages.last().unwrap()["content"]}), "stop")
+                            } else {
+                                let mut args = json!({"operation":"run","agent_id":"worker","input":[{"type":"text","text":input}]});
+                                if text.starts_with("sync-session:") {
+                                    args["name"] = json!("Independent review");
+                                }
+                                (json!({"role":"assistant","tool_calls":[{"index":0,"id":"async-1","type":"function","function":{"name":"session","arguments":args.to_string()}}]}), "tool_calls")
+                            }
+                        } else if let Some(segment) = segment {
                             let output = format!("summary from segment {segment}");
                             (json!({"role":"assistant","content":output}), "stop")
                         } else if messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or_default().contains("The content is too large to process")) {

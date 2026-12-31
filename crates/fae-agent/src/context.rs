@@ -202,6 +202,9 @@ pub struct ContextScope {
     /// Session-local execution directory, inherited by tools and child plans.
     pub workspace: Option<std::path::PathBuf>,
     pub execution_origin: Option<String>,
+    pub session_tools: Option<Arc<crate::SessionToolContext>>,
+    /// Purpose captured at admission for the root Agent's prompt.
+    pub session_desc: Option<String>,
     pub timer_execution: Option<Arc<crate::TimerExecutionBinding>>,
     /// Resolve existing prompt metadata without running custom description providers.
     pub prompt_preview: bool,
@@ -223,6 +226,8 @@ impl ContextScope {
             todo: None,
             workspace: None,
             execution_origin: None,
+            session_tools: None,
+            session_desc: None,
             timer_execution: None,
             prompt_preview: false,
         }

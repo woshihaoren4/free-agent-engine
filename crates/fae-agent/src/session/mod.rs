@@ -6,16 +6,20 @@ use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 
+mod callback;
 mod data;
 mod execution;
 mod handle;
 mod id;
+mod management;
 mod usage;
 
+pub use callback::*;
 pub use data::*;
 pub use execution::*;
 pub use handle::*;
 pub use id::*;
+pub use management::*;
 pub use usage::*;
 
 #[cfg(test)]
@@ -80,17 +84,75 @@ pub enum SessionMessageRole {
     User,
     Assistant,
     Summary,
+    #[serde(rename = "sub_agent")]
+    SubAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "SessionMessageWire", into = "SessionMessageWire")]
 pub struct SessionMessage {
     pub role: SessionMessageRole,
     pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionMessageWire {
+    role: SessionMessageRole,
+    content: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<Vec<String>>,
+}
+
+impl TryFrom<SessionMessageWire> for SessionMessage {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: SessionMessageWire) -> std::result::Result<Self, Self::Error> {
+        let content = if wire.role == SessionMessageRole::SubAgent {
+            let callback: SessionCallback = serde_json::from_value(wire.content)?;
+            serde_json::to_string(&callback)?
+        } else {
+            serde_json::from_value(wire.content)?
+        };
+        Ok(Self {
+            role: wire.role,
+            content,
+            images: wire.images,
+        })
+    }
+}
+
+impl From<SessionMessage> for SessionMessageWire {
+    fn from(message: SessionMessage) -> Self {
+        let content = if message.role == SessionMessageRole::SubAgent {
+            serde_json::from_str(&message.content)
+                .unwrap_or(serde_json::Value::String(message.content))
+        } else {
+            serde_json::Value::String(message.content)
+        };
+        Self {
+            role: message.role,
+            content,
+            images: message.images,
+        }
+    }
+}
+
 impl SessionMessage {
+    pub fn sub_agent(callback: &SessionCallback) -> serde_json::Result<Self> {
+        Ok(Self {
+            role: SessionMessageRole::SubAgent,
+            content: serde_json::to_string(callback)?,
+            images: None,
+        })
+    }
+
+    pub fn callback(&self) -> Option<SessionCallback> {
+        (self.role == SessionMessageRole::SubAgent)
+            .then(|| serde_json::from_str(&self.content).ok())
+            .flatten()
+    }
+
     pub fn user(content: impl Into<String>) -> Self {
         Self {
             role: SessionMessageRole::User,

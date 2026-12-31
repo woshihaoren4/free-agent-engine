@@ -219,8 +219,11 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
             .build_tool(&ctx, req.get_tool_name(), req.invocation().is_some())
             .await?;
         let event_sender = self.event_sender.clone();
-        let remote_agent = req.get_tool_name() == crate::tools::AGENT
-            && matches!(req.invocation(), Some(ToolInvocation::Agent(agent)) if agent.is_cloud());
+        let propagate_stop = match req.invocation() {
+            Some(ToolInvocation::Session(_)) => true,
+            Some(ToolInvocation::Agent(agent)) => agent.is_cloud(),
+            None => false,
+        };
 
         tokio::spawn(async move {
             let _ = ctx.append_stack(fae_agent::ContextStackDraft::new(
@@ -239,10 +242,10 @@ impl RuntimeSelectExec<ToolRequest, ToolResponse, String, Value> for ToolsRuntim
                 tokio::select! {
                     result = &mut execution => result,
                     reason = ctx.cancellation() => {
-                        // The remote invocation must finish its stop RPC before
+                        // A delegated invocation can propagate stop before
                         // its future is dropped. Keep the grace period bounded
                         // even when a tool hook wraps the invocation.
-                        if remote_agent {
+                        if propagate_stop {
                             let grace = crate::tools::REMOTE_AGENT_STOP_TIMEOUT + std::time::Duration::from_secs(1);
                             let _ = tokio::time::timeout(grace, &mut execution).await;
                         }

@@ -118,6 +118,7 @@ async fn history_message(
             })
         }
         SessionMessageRole::Summary => summary_chat_message(&message.content),
+        SessionMessageRole::SubAgent => anyhow::bail!("Callback data requires session_callbacks"),
     })
 }
 
@@ -167,7 +168,7 @@ async fn user_content(
     Ok(ChatCompletionRequestUserMessageContent::Array(parts))
 }
 
-async fn resolve_image_url(image: &str) -> anyhow::Result<String> {
+pub(super) async fn resolve_image_url(image: &str) -> anyhow::Result<String> {
     if image.starts_with("http://")
         || image.starts_with("https://")
         || image.starts_with("data:image/")

@@ -1,6 +1,6 @@
 use fae_agent::{
-    Ctx, SingleAgentEnv, TaskMeta, TaskReq, TaskType, ToolInvocation, ToolRequest, ToolResponse,
-    Tools, to_plan_ty,
+    AgentInput, AgentToolInvocation, Ctx, SessionId, SingleAgentEnv, TaskMeta, TaskReq, TaskType,
+    ToolInvocation, ToolRequest, ToolResponse, Tools, to_plan_ty,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -109,7 +109,15 @@ impl Tools for AgentTool {
                     "cloud sub-agent cannot override its execution session".into(),
                 ));
             }
-            return match remote::call(ctx, target, session_id, &args.agent_id, args.input).await {
+            return match remote::call(
+                ctx,
+                target,
+                session_id,
+                &args.agent_id,
+                AgentInput::text(args.input).portable_content().await?,
+            )
+            .await
+            {
                 Ok(output) => result(output),
                 Err(error) => Ok(ToolResponse::with_error(
                     error
@@ -124,6 +132,7 @@ impl Tools for AgentTool {
             Some(ToolInvocation::Agent(invocation)) => {
                 invocation.into_env(ctx, &args.agent_id, args.input)?
             }
+            Some(ToolInvocation::Session(_)) => unreachable!("Session dispatch uses SessionTool"),
             None => {
                 let scope = ctx.scope()?;
                 if let Some(parent) = &scope.session {
@@ -159,27 +168,78 @@ impl Tools for AgentTool {
             env = env.with_session_id(binding.session.key().session_id.to_string());
         }
 
-        let engine = ctx.get_engine();
-        let (child_ctx, plan) = engine
-            .fork_call(ctx, to_plan_ty::<SingleAgentEnv>(), Box::new(env))
-            .await?;
-        engine
-            .rt()
-            .exec::<_, ()>(TaskReq {
-                ctx: child_ctx.clone(),
-                meta: TaskMeta {
-                    ty: TaskType::Plan,
-                    ..Default::default()
-                },
-                req: plan,
-            })
-            .await?;
-
-        result(session.result().await?)
+        execute(ctx, env, session).await
     }
 }
 
-fn result(output: Value) -> anyhow::Result<ToolResponse> {
+pub(super) async fn delegate(
+    ctx: &Ctx,
+    invocation: AgentToolInvocation,
+    agent_id: &str,
+    input: AgentInput,
+    session_override: Option<&SessionId>,
+) -> anyhow::Result<ToolResponse> {
+    if let Some(target) = invocation.cloud_target(agent_id)? {
+        let scope = ctx.scope()?;
+        let session_id = scope
+            .execution
+            .as_ref()
+            .map(|binding| binding.session.key().session_id)
+            .or_else(|| {
+                scope
+                    .session
+                    .as_ref()
+                    .and_then(|session| fae_agent::SessionId::new(session.session_id.clone()).ok())
+            })
+            .ok_or_else(|| anyhow::anyhow!("cloud sub-agent requires a caller session ID"))?;
+        return result(
+            remote::call(
+                ctx,
+                target,
+                session_id,
+                agent_id,
+                input.portable_content().await?,
+            )
+            .await?,
+        );
+    }
+    let (mut env, session) = invocation.into_env(ctx, agent_id, input.text)?;
+    if let Some(session_id) = session_override {
+        env = env.with_session_id(session_id.to_string());
+    }
+    execute(
+        ctx,
+        env.with_images(input.images.unwrap_or_default()),
+        session,
+    )
+    .await
+}
+
+async fn execute(
+    ctx: &Ctx,
+    env: SingleAgentEnv,
+    session: fae_agent::CommonSession,
+) -> anyhow::Result<ToolResponse> {
+    let engine = ctx.get_engine();
+    let (child_ctx, plan) = engine
+        .fork_call(ctx, to_plan_ty::<SingleAgentEnv>(), Box::new(env))
+        .await?;
+    engine
+        .rt()
+        .exec::<_, ()>(TaskReq {
+            ctx: child_ctx.clone(),
+            meta: TaskMeta {
+                ty: TaskType::Plan,
+                ..Default::default()
+            },
+            req: plan,
+        })
+        .await?;
+
+    result(session.result().await?)
+}
+
+pub(super) fn result(output: Value) -> anyhow::Result<ToolResponse> {
     let output = match output {
         Value::String(output) => output,
         output => serde_json::to_string(&output)?,

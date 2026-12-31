@@ -1,7 +1,7 @@
 use crate::{protocol::ServerConfig, session_host::LarkPrincipal, token::TokenSource};
 use fae_agent::{ExecutionId, RequestId, SessionId, protocol::*};
 pub use fae_engine::session::transport::{ResponseError, outcome_result};
-use fae_engine::session::transport::{Socket, Transport, connect_socket, response_data};
+use fae_engine::session::transport::{Socket, Transport, response_data};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -23,7 +23,11 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    fn local(home: &Path, config: &ServerConfig, principal: Option<LarkPrincipal>) -> Self {
+    pub(crate) fn local(
+        home: &Path,
+        config: &ServerConfig,
+        principal: Option<LarkPrincipal>,
+    ) -> Self {
         let token = if principal.is_some() {
             TokenSource::File(home.join("lark/lark.token"))
         } else {
@@ -87,6 +91,13 @@ impl Connection {
     }
 
     async fn connect(&self, route: &str) -> anyhow::Result<Socket> {
+        Ok(self.connect_with_headers(route).await?.0)
+    }
+
+    async fn connect_with_headers(
+        &self,
+        route: &str,
+    ) -> anyhow::Result<(Socket, tokio_tungstenite::tungstenite::http::HeaderMap)> {
         let endpoint = match &self.target {
             Target::Local { config, .. } => config.endpoint(route),
             Target::Remote { origin } => format!("{origin}{route}"),
@@ -97,11 +108,46 @@ impl Connection {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        connect_socket(&endpoint, token.as_str(), principal.as_deref()).await
+        fae_engine::session::transport::connect_socket_with_headers(
+            &endpoint,
+            token.as_str(),
+            principal.as_deref(),
+            None,
+        )
+        .await
     }
 
-    pub(crate) async fn query(&self, body: RequestPayload) -> anyhow::Result<ResponsePayload> {
-        let mut socket = Transport::new(self.connect(self.session_route()).await?);
+    pub(crate) async fn query_metadata(
+        &self,
+        first: RequestPayload,
+        on_missing: Option<RequestPayload>,
+        legacy: RequestPayload,
+    ) -> anyhow::Result<ResponsePayload> {
+        let (socket, headers) = self.connect_with_headers(self.session_route()).await?;
+        let mut socket = Transport::new(socket);
+        if headers
+            .get("x-fae-session-metadata")
+            .is_none_or(|value| value.as_bytes() != b"1")
+        {
+            return Self::query_on(&mut socket, legacy).await;
+        }
+        match Self::query_on(&mut socket, first).await {
+            Err(error)
+                if on_missing.is_some()
+                    && error
+                        .downcast_ref::<ResponseError>()
+                        .is_some_and(|error| error.code == ResponseCode::NotFound) =>
+            {
+                Self::query_on(&mut socket, on_missing.unwrap()).await
+            }
+            result => result,
+        }
+    }
+
+    async fn query_on(
+        socket: &mut Transport,
+        body: RequestPayload,
+    ) -> anyhow::Result<ResponsePayload> {
         let request = Message::request(RequestId::new(wd_tools::uuid::v4())?, None, body)?;
         socket.send(&request).await?;
         let ServerFrame::Response(response) =
@@ -135,16 +181,6 @@ pub async fn control(
     };
     validate_response(&request, &response)?;
     response_data(&request, response)
-}
-pub(crate) async fn query_sessions(
-    home: &Path,
-    config: &ServerConfig,
-    principal: Option<&LarkPrincipal>,
-    body: RequestPayload,
-) -> anyhow::Result<ResponsePayload> {
-    Connection::local(home, config, principal.cloned())
-        .query(body)
-        .await
 }
 pub async fn hello(home: &Path, config: &ServerConfig) -> anyhow::Result<HelloResult> {
     anyhow::ensure!(

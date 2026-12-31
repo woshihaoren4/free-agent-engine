@@ -688,6 +688,12 @@ impl Context for EngineContext {
             todo: spec.todo.resolve(&parent.todo, spec.execution),
             workspace: parent.workspace.clone().or(spec.workspace),
             execution_origin: parent.execution_origin.clone(),
+            session_tools: parent.session_tools.clone(),
+            session_desc: if spec.execution {
+                None
+            } else {
+                parent.session_desc.clone()
+            },
             timer_execution,
         };
         Self::validate(&scope)?;

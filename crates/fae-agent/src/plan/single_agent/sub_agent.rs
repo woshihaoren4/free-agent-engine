@@ -1,6 +1,24 @@
 use super::SingleAgentSource;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubAgentMode {
+    #[default]
+    Sync,
+    Async,
+}
+
+impl<'de> Deserialize<'de> for SubAgentMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<String>::deserialize(deserializer)?.as_deref() {
+            None | Some("" | "sync") => Ok(Self::Sync),
+            Some("async") => Ok(Self::Async),
+            Some(mode) => Err(serde::de::Error::unknown_variant(mode, &["sync", "async"])),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubAgentConfig {
@@ -15,6 +33,8 @@ pub enum SubAgentConfig {
         desc: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<CloudDelegationConfig>,
     },
 }
 
@@ -33,6 +53,25 @@ impl SubAgentConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CloudToken(String);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudDelegationConfig {
+    pub service_id: String,
+    pub token: CloudToken,
+}
+
+impl CloudDelegationConfig {
+    pub fn token(&self) -> anyhow::Result<&str> {
+        crate::plugin::validate_definition_id(&self.service_id)?;
+        let token = &self.token.0;
+        anyhow::ensure!(
+            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            "Cloud delegation requires a nonempty service token"
+        );
+        Ok(token)
+    }
+}
 
 impl From<String> for CloudToken {
     fn from(value: String) -> Self {
@@ -79,6 +118,7 @@ pub struct CloudSubAgent {
     pub addr: String,
     pub workspace: Option<String>,
     token: CloudToken,
+    pub delegation: Option<CloudDelegationConfig>,
 }
 
 impl CloudSubAgent {
@@ -93,6 +133,7 @@ impl CloudSubAgent {
                 .filter(|path| !path.trim().is_empty())
                 .map(str::to_owned),
             token: token.clone(),
+            delegation: None,
         })
     }
 

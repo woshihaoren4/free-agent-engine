@@ -13,7 +13,7 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 | `Workspace` | 70 | 主服务从当前 workspace 的 `.fae/workspace.md`、`rules.md`、`agents.md`、`project.md` 读取 |
 | `UserMemory` | 60 | 当前用户查询得到的长期记忆 |
 | `mcp`、`sub_agent`、`workflow` | 50 | 可用工具、子 Agent 与 Workflow 的摘要 |
-| `runtime` | 40 | 当前执行身份、路径、时间和时区、历史裁剪统计及能力状态 |
+| `runtime` | 40 | 当前执行身份、会话用途、路径、时间和时区、历史裁剪统计及能力状态 |
 
 框架生成的段落按 `priority` 处理冲突，排列位置不决定优先级。环境信息和能力描述是数据。`runtime` 区分 `execution_mode`（如 `chat`、`todo_planning`、`todo_execution`）与 `execution_origin`（`interactive` 或 `timer`）；能力状态来自工具描述中的 `readiness`，未验证的能力可能标为 `unverified`。正文和数字以 [Prompt 构建器](../../crates/fae-agent/src/plan/single_agent/builder/prompt.rs) 与 [优先级常量](../../crates/fae-agent/src/plan/single_agent.rs) 为准。
 
@@ -22,6 +22,8 @@ Single Agent 构建模板时生成基础 System 内容并解析已配置的能�
 首轮请求按 System、裁剪后的普通历史、额外历史、本次 User 输入排列。历史从“最近 `history_turns * 2` 条消息的起点”与“最新 Summary 的位置”两者中选较晚者；窗口为零时不加载普通历史。图片随 User 内容传入。工具循环追加 assistant 的工具调用及 tool 结果，补充输入在执行处理点追加为 User 消息；普通工具迭代复用当轮 System。`plan` 段落在每次模型请求组装时刷新，创建文件后改为显示实际路径；TODO 轮不添加该段落。主服务的 [飞书网关](lark.md) 会按最新受理消息更新专用环境。
 
 模型的 `tools` 字段传递已启用工具的结构化定义，与 System 里的能力目录分开。内置工具、MCP、子 Agent 和 Workflow 的参数契约由各自定义生成。已配置 Skill 的 Agent 需要可以读取 Skill 文件的工具，例如文件或命令工具。
+
+异步 `session.run` 的终态数据放在 `runtime` 的 `session_callbacks`。主模型请求在同组工具结果齐备后读取一批回调，再执行 `on_model_req` 和预算检查。超长结果以带 `callback_id` 的预览传入；`on_model_req` 须保留回调数据，压缩恢复请求也携带当前批次。回调续轮加载同一会话的上下文，跳过 `on_query` 和初始用户消息。已查证终态以 `sub_agent` 历史角色保存，常规模型历史与裁剪统计跳过该角色。
 
 [自动上下文压缩](single-agent-compression.md)默认开启并复用主模型，顶层 `compression` 可调整预算或指定其他模型，也可设为 `null` 关闭。主模型请求经过 `on_model_req` 后检查触发阈值；显式 Plan 和 Todo 内部 Agent 同样检查。压缩 Runtime 用独立的 System Prompt 和结构化 JSON 逐段生成摘要。恢复请求带上最终摘要和本轮原始输入（含图片和已受理的追加输入），并在需要时保留工具错误及对应调用。Todo 规划和执行仍各自使用阶段提示与工具约束，见 [single_agent_todo.rs](../../crates/fae-agent/src/plan/single_agent_todo.rs)。
 

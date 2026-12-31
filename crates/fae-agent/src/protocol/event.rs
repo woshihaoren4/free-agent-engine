@@ -3,7 +3,11 @@ use serde_json::Value;
 
 use super::payload::*;
 use super::plugin::*;
-use crate::SessionConfig;
+use crate::{
+    SessionCatalogPage, SessionCatalogRequest, SessionConfig, SessionDelegationRequest,
+    SessionDelegationResult, SessionDescUpdateRequest, SessionGetRequest, SessionMetadata,
+    SessionRunAccepted, SessionRunRequest,
+};
 
 // One registration fixes the event, payload schema and response schema together.
 macro_rules! requests {
@@ -32,7 +36,7 @@ macro_rules! requests {
             }
             pub fn requires_session(self) -> bool {
                 self.is_session()
-                    && !matches!(self, Self::SessionCreate | Self::SessionList | Self::SessionState)
+                    && !matches!(self, Self::SessionCreate | Self::SessionList | Self::SessionState | Self::SessionInspect | Self::SessionCatalogList | Self::SessionRun | Self::SessionDelegation)
             }
             pub fn is_plugin(self) -> bool {
                 self.as_str().starts_with("/request/plugin/")
@@ -79,6 +83,11 @@ requests! {
     SessionGet => "session/get", Empty, SessionSummary;
     SessionList => "session/list", SessionListRequest, Vec<SessionListItem>;
     SessionState => "session/state", SessionStateRequest, SessionStateResult;
+    SessionInspect => "session/inspect", SessionGetRequest, SessionMetadata;
+    SessionCatalogList => "session/catalog/list", SessionCatalogRequest, SessionCatalogPage;
+    SessionRun => "session/run", SessionRunRequest, SessionRunAccepted;
+    SessionDelegation => "session/delegation", SessionDelegationRequest, SessionDelegationResult;
+    SessionDescUpdate => "session/desc/update", SessionDescUpdateRequest, SessionMetadata;
     SessionConfigUpdate => "session/config/update", ConfigUpdateRequest, SessionConfig;
     SessionConversationList => "session/conversation/list", ConversationListRequest, ConversationPage;
     SessionConversationClear => "session/conversation/clear", Empty, ConversationClearResult;

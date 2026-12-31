@@ -54,6 +54,16 @@ pub struct LarkHook {
 }
 
 impl LarkHook {
+    pub(crate) fn session_channel(&self) -> fae_agent::SessionChannelAccess {
+        fae_agent::SessionChannelAccess {
+            app_id: self.binding.app_id.clone(),
+            tenant_key: self.binding.tenant_key.clone(),
+            chat_type: self.binding.chat_type.clone(),
+            chat_id: self.binding.chat_id.clone(),
+            thread_id: self.binding.thread_id.clone(),
+        }
+    }
+
     pub fn new(agent_id: String, session_id: String, binding: SessionBinding) -> Self {
         let environment = json!({
             "channel": "lark/飞书/feishu",

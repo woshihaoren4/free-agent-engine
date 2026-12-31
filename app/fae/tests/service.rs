@@ -20,6 +20,368 @@ fn create(service: &Service, target: PlanTarget) -> SessionCreateRequest {
         channels: vec![],
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_metadata_tracks_committed_run_and_description() {
+    use fae_agent::{
+        SessionCatalogRequest, SessionDescUpdateRequest, SessionGetRequest, SessionOwner,
+        SessionRunRequest, SessionStatus, SessionTimeRange,
+    };
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, mut model_requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let mut client = agent(&service).await;
+    let id = SessionId::new(client.sid()).unwrap();
+    let owner = SessionOwner::Agent {
+        agent_id: "fae".into(),
+    };
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let inspect = || {
+        ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionInspect(SessionGetRequest {
+                owner: owner.clone(),
+                session_id: Some(id.clone()),
+                name: None,
+                user_id: None,
+            }),
+        )
+        .unwrap()
+    };
+    let request = inspect();
+    let Some(ResponsePayload::SessionInspect(new)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(new.status, SessionStatus::New);
+    assert_eq!(new.turn_count.accepted, 0);
+    assert!(new.turn_count.exact);
+    assert_eq!(new.desc, None);
+
+    let run = ProtocolMessage::request(
+        RequestId::new("run-metadata").unwrap(),
+        None,
+        RequestPayload::SessionRun(SessionRunRequest {
+            session_id: Some(id.clone()),
+            agent_id: None,
+            input: client::text_content("metadata input"),
+            steer: false,
+            name: None,
+            desc: Some("track release verification".into()),
+            workspace: None,
+        }),
+    )
+    .unwrap();
+    let Some(ResponsePayload::SessionRun(first)) =
+        exchange(&mut socket, &run).await.decode_for(&run).unwrap()
+    else {
+        panic!()
+    };
+    let Some(ResponsePayload::SessionRun(replay)) =
+        exchange(&mut socket, &run).await.decode_for(&run).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(first, replay);
+    assert_eq!(first.session_id, id);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), model_requests.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("metadata input")
+    );
+
+    let request = inspect();
+    let Some(ResponsePayload::SessionInspect(active)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(active.status, SessionStatus::Running);
+    assert_eq!(
+        active.active_execution.unwrap().execution_id,
+        first.execution_id
+    );
+    assert_eq!(active.turn_count.accepted, 1);
+    assert_eq!(active.desc.as_deref(), Some("track release verification"));
+
+    let response = client
+        .request(RequestPayload::SessionDescUpdate(
+            SessionDescUpdateRequest {
+                desc: Some("verified release checklist".into()),
+            },
+        ))
+        .await
+        .unwrap();
+    let ResponsePayload::SessionDescUpdate(updated) = response else {
+        panic!()
+    };
+    assert_eq!(updated.status, SessionStatus::Running);
+    assert_eq!(updated.desc.as_deref(), Some("verified release checklist"));
+    assert!(
+        client
+            .request(RequestPayload::SessionArchive(Empty {}))
+            .await
+            .is_err()
+    );
+
+    gate.add_permits(1);
+    assert_eq!(finish(&mut client).await.0, first.execution_id);
+    let request = inspect();
+    let Some(ResponsePayload::SessionInspect(waiting)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(waiting.status, SessionStatus::Waiting);
+    assert_eq!(
+        waiting.latest_execution.unwrap().status,
+        ExecutionStatus::Succeeded
+    );
+    assert!(waiting.active_execution.is_none());
+    assert_eq!(waiting.turn_count.accepted, 1);
+
+    let list = ProtocolMessage::request(
+        RequestId::new("list-metadata").unwrap(),
+        None,
+        RequestPayload::SessionCatalogList(SessionCatalogRequest {
+            owner: owner.clone(),
+            user_id: None,
+            status: Some(SessionStatus::Waiting),
+            time: Some(SessionTimeRange {
+                from: Some(waiting.last_used_at),
+                to: None,
+            }),
+            regex: Some("(?m)^verified release".into()),
+            limit: Some(1),
+            cursor: None,
+        }),
+    )
+    .unwrap();
+    let Some(ResponsePayload::SessionCatalogList(page)) = exchange(&mut socket, &list)
+        .await
+        .decode_for(&list)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].session_id, id);
+    assert!(page.next_cursor.is_none());
+
+    client
+        .request(RequestPayload::SessionDescUpdate(
+            SessionDescUpdateRequest { desc: None },
+        ))
+        .await
+        .unwrap();
+    client
+        .request(RequestPayload::SessionArchive(Empty {}))
+        .await
+        .unwrap();
+    let request = inspect();
+    let Some(ResponsePayload::SessionInspect(archived)) = exchange(&mut socket, &request)
+        .await
+        .decode_for(&request)
+        .unwrap()
+    else {
+        panic!("expected archived metadata");
+    };
+    assert_eq!(archived.status, SessionStatus::Archived);
+    let restart = ProtocolMessage::request(
+        RequestId::new("run-after-archive").unwrap(),
+        None,
+        RequestPayload::SessionRun(SessionRunRequest {
+            session_id: Some(id.clone()),
+            agent_id: None,
+            input: client::text_content("this session is archived"),
+            steer: false,
+            name: None,
+            desc: None,
+            workspace: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        exchange(&mut socket, &restart).await.code,
+        ResponseCode::Conflict
+    );
+    service.stop().await;
+    let entry = fae_engine::SessionRuntime::with_host_dir(&service.home)
+        .read_session_entry("fae", "master", id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.desc, None);
+    assert_eq!(entry.turns().accepted, 1);
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_run_and_steer_replay_preserve_admission_after_restart() {
+    use fae_agent::SessionRunRequest;
+
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, mut model_requests, model_task) = model_with_gate(Some(gate)).await;
+    let mut service = Service::start(Some(&base)).await;
+    service.init("fae").await;
+    let make_request = |id, session_id, input, steer| {
+        ProtocolMessage::request(
+            RequestId::new(id).unwrap(),
+            None,
+            RequestPayload::SessionRun(SessionRunRequest {
+                session_id,
+                agent_id: Some("fae".into()),
+                input: client::text_content(input),
+                steer,
+                name: None,
+                desc: None,
+                workspace: None,
+            }),
+        )
+        .unwrap()
+    };
+    let run = make_request("durable-run", None, "first input", false);
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let Some(ResponsePayload::SessionRun(accepted)) =
+        exchange(&mut socket, &run).await.decode_for(&run).unwrap()
+    else {
+        panic!("expected a run receipt");
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), model_requests.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("first input")
+    );
+    let steer = make_request(
+        "durable-steer",
+        Some(accepted.session_id.clone()),
+        "supplemental input",
+        true,
+    );
+    let Some(ResponsePayload::SessionRun(steered)) = exchange(&mut socket, &steer)
+        .await
+        .decode_for(&steer)
+        .unwrap()
+    else {
+        panic!("expected a steer receipt");
+    };
+    assert!(steered.steered);
+    assert_eq!(accepted.execution_id, steered.execution_id);
+
+    service.child.kill().unwrap();
+    service.child.wait().unwrap();
+    drop(socket);
+    let home = std::mem::take(&mut service.home);
+    let mut service = Service::start_with_home(Some(&base), Some(&home)).await;
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    for (request, expected) in [(&run, &accepted), (&steer, &steered)] {
+        let Some(ResponsePayload::SessionRun(replayed)) = exchange(&mut socket, request)
+            .await
+            .decode_for(request)
+            .unwrap()
+        else {
+            panic!("expected the original receipt");
+        };
+        assert_eq!(&replayed, expected);
+    }
+    let changed = make_request("durable-run", None, "changed input", false);
+    let rejection = exchange(&mut socket, &changed).await;
+    assert_eq!(rejection.code, ResponseCode::Conflict);
+    let entry = fae_engine::SessionRuntime::with_host_dir(&service.home)
+        .read_session_entry("fae", "master", accepted.session_id.as_str())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.turns().accepted, 1);
+    assert_eq!(
+        entry.latest_error_code.as_deref(),
+        Some("service_interrupted")
+    );
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_run_storage_failure_keeps_unaccepted_session_new() {
+    let mut service = Service::start(None).await;
+    service.init("fae").await;
+    let client = agent(&service).await;
+    let sid = SessionId::new(client.sid()).unwrap();
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let snapshot = runtime
+        .session_config_path("fae", "master", sid.as_str())
+        .unwrap();
+    let original = std::fs::read(&snapshot).unwrap();
+    std::fs::remove_file(&snapshot).unwrap();
+    std::fs::create_dir(&snapshot).unwrap();
+    let mut socket = client::connect(&service.home, &service.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let run = ProtocolMessage::request(
+        RequestId::new("run-storage-failure").unwrap(),
+        None,
+        RequestPayload::SessionRun(fae_agent::SessionRunRequest {
+            session_id: Some(sid.clone()),
+            agent_id: Some("fae".into()),
+            input: client::text_content("must not start"),
+            steer: false,
+            name: Some("must not rename".into()),
+            desc: Some("must not persist".into()),
+            workspace: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        exchange(&mut socket, &run).await.code,
+        ResponseCode::StorageError
+    );
+    std::fs::remove_dir(&snapshot).unwrap();
+    std::fs::write(&snapshot, original).unwrap();
+    let inspect = ProtocolMessage::request(
+        RequestId::new("inspect-after-save-failure").unwrap(),
+        None,
+        RequestPayload::SessionInspect(fae_agent::SessionGetRequest {
+            owner: fae_agent::SessionOwner::Agent {
+                agent_id: "fae".into(),
+            },
+            session_id: Some(sid),
+            name: None,
+            user_id: None,
+        }),
+    )
+    .unwrap();
+    let Some(ResponsePayload::SessionInspect(metadata)) = exchange(&mut socket, &inspect)
+        .await
+        .decode_for(&inspect)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(metadata.status, fae_agent::SessionStatus::New);
+    assert_eq!(metadata.name, "test session");
+    assert_eq!(metadata.desc, None);
+    assert_eq!(metadata.turn_count.accepted, 0);
+    service.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_catalog_orders_usage_and_resolves_names_without_touching_sessions() {
     let mut service = Service::start(None).await;
@@ -449,6 +811,7 @@ async fn execution_metrics_count_nonstreaming_compression_and_handle_missing_usa
             ConversationListRequest {
                 offset: 0,
                 limit: 100,
+                include_sub_agent: false,
             },
         ))
         .await
@@ -627,6 +990,7 @@ async fn compression_cancel_failure_and_provider_limit_do_not_dispatch_a_third_s
                 ConversationListRequest {
                     offset: 0,
                     limit: 100,
+                    include_sub_agent: false,
                 },
             ))
             .await
@@ -694,7 +1058,7 @@ async fn lose_first_cloud_start_reply(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_agent_tool_carries_the_task_id_owning_child_output() {
+async fn local_session_run_carries_the_task_id_owning_child_output() {
     use fae_agent::protocol::OutputSource;
     use std::collections::HashMap;
     let (base, _requests, model_task) = model().await;
@@ -707,7 +1071,7 @@ async fn local_agent_tool_carries_the_task_id_owning_child_output() {
     std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
 
     let mut client = agent(&service).await;
-    start_agent(&mut client, "local:delegate:child input").await;
+    start_agent(&mut client, "async:child input").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut invocations = HashMap::new();
         let mut task = None;
@@ -721,7 +1085,7 @@ async fn local_agent_tool_carries_the_task_id_owning_child_output() {
                     if let OutputSource::Tool {
                         tool_name: Some(name),
                     } = &delta.source
-                        && name == "agent"
+                        && name == "session"
                         && let [ContentBlock::Json { value }] = delta.content.as_slice()
                         && let fae_agent::SessionEventData::ToolCall { .. } =
                             serde_json::from_value(value.clone()).unwrap()
@@ -759,6 +1123,285 @@ async fn local_agent_tool_carries_the_task_id_owning_child_output() {
     .await
     .unwrap();
     service.stop().await;
+    model_task.abort();
+}
+
+async fn configure_local_delegation(service: &Service, mode: &str) {
+    service.init("fae").await;
+    service.init("worker").await;
+    let path = service.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["sub_agents"] = json!([{"type":"local","id":"worker"}]);
+    config["sub_agent_mode"] = json!(mode);
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_session_run_waits_for_independent_worker_result() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, mut requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut service = Service::start(Some(&base)).await;
+    configure_local_delegation(&service, "sync").await;
+    let mut caller = agent(&service).await;
+    let parent_id = start_agent(&mut caller, "sync-session:independent input").await;
+    for expected in ["sync-session:independent input", "independent input"] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), finish(&mut caller))
+            .await
+            .is_err()
+    );
+    gate.add_permits(1);
+    let (id, outcome) = finish(&mut caller).await;
+    assert_eq!(id, parent_id);
+    assert_eq!(client::outcome_result(outcome).unwrap(), "mock answer");
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let catalog = runtime
+        .session_catalog("worker", caller.info.user_info.user_id.as_str())
+        .unwrap()
+        .into_entries();
+    assert_eq!(catalog.len(), 1);
+    let child = &catalog[0];
+    assert_ne!(
+        child.summary.session_config.session_id.as_str(),
+        caller.sid()
+    );
+    assert_eq!(child.summary.session_config.name, "Independent review");
+    assert_eq!(child.turns().accepted, 1);
+    assert_eq!(child.delegations.len(), 1);
+    assert!(child.delegations.values().all(|fact| fact.acknowledged));
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_session_run_returns_before_sub_agent_and_resumes_parent() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, _requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut service = Service::start(Some(&base)).await;
+    configure_local_delegation(&service, "async").await;
+
+    let mut caller = agent(&service).await;
+    let parent_id = start_agent(&mut caller, "async:async child").await;
+    let (id, outcome) = finish(&mut caller).await;
+    assert_eq!(id, parent_id);
+    let outcome = client::outcome_result(outcome).unwrap();
+    let started: Value = serde_json::from_str(outcome.as_str().unwrap()).unwrap();
+    assert_eq!(started["status"], "started");
+    assert_ne!(started["session_id"], caller.sid());
+    gate.add_permits(1);
+    let (continued, outcome) = finish(&mut caller).await;
+    assert_ne!(continued, parent_id);
+    assert_eq!(
+        client::outcome_result(outcome).unwrap(),
+        "callback received"
+    );
+    for (include_sub_agent, expected) in [(false, 3), (true, 4)] {
+        let ResponsePayload::SessionConversationList(history) = caller
+            .request(RequestPayload::SessionConversationList(
+                ConversationListRequest {
+                    offset: 0,
+                    limit: 10,
+                    include_sub_agent,
+                },
+            ))
+            .await
+            .unwrap()
+        else {
+            panic!("expected conversation")
+        };
+        assert_eq!(history.messages.len(), expected);
+        if include_sub_agent {
+            let callback = history.messages[2].callback().unwrap();
+            assert_eq!(callback.agent_id, "worker");
+            assert_eq!(callback.callback_id.as_str(), started["callback_id"]);
+            assert_eq!(
+                callback.execution_id.unwrap().as_str(),
+                started["execution_id"]
+            );
+        }
+    }
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let entry = runtime
+        .read_session_entry("fae", caller.info.user_info.user_id.as_str(), caller.sid())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.turns().accepted, 1);
+    assert!(entry.callbacks.values().all(|record| record.processed));
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_session_recovers_original_child_after_service_restart() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, mut requests, model_task) = model_with_gate(Some(gate)).await;
+    let mut service = Service::start(Some(&base)).await;
+    configure_local_delegation(&service, "async").await;
+    let mut caller = agent(&service).await;
+    let session = caller.sid().to_owned();
+    let user = caller.info.user_info.user_id.clone();
+    start_agent(&mut caller, "async:async child").await;
+    let outcome = client::outcome_result(finish(&mut caller).await.1).unwrap();
+    let started: Value = serde_json::from_str(outcome.as_str().unwrap()).unwrap();
+    assert_eq!(started["status"], "started", "{started}");
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    service.child.kill().unwrap();
+    service.child.wait().unwrap();
+    let home = std::mem::take(&mut service.home);
+    drop(caller);
+    let mut service = Service::start_with_home(Some(&base), Some(&home)).await;
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&service.home);
+    let entry = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = runtime
+                .read_session_entry("fae", user.as_str(), &session)
+                .unwrap()
+                .unwrap();
+            if entry.callbacks.values().any(|record| record.processed) {
+                break entry;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(entry.turns().accepted, 1);
+    let record = entry.callbacks.values().next().unwrap();
+    assert_eq!(
+        record.result.execution_id.as_ref().unwrap().as_str(),
+        started["execution_id"]
+    );
+    assert!(
+        matches!(record.result.outcome, Some(ExecutionOutcome::Failed { ref error })
+        if error.code == "service_interrupted")
+    );
+    let fae_agent::SessionResponse::History { messages, .. } = runtime
+        .query_history("fae", user.as_str(), &session, None, None, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected history")
+    };
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|item| item.callback().is_some())
+            .count(),
+        1
+    );
+    let child = runtime
+        .read_session_entry(
+            "worker",
+            user.as_str(),
+            started["session_id"].as_str().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.turns().accepted, 1);
+    service.stop().await;
+    model_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_cloud_delegation_uses_its_own_credential_and_inherited_user() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (base, _requests, model_task) = model_with_gate(Some(gate.clone())).await;
+    let mut parent = Service::start(Some(&base)).await;
+    parent.init("fae").await;
+    let home = std::env::temp_dir().join(format!("fae-service-test-{}", wd_tools::uuid::v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    std::fs::write(
+        home.join("server.conf"),
+        serde_json::to_vec(&json!({
+            "delegation_services": {
+                "parent": {"token": "test-delegate-credential", "agents": {"worker": home}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut remote = Service::start_with_home(Some(&base), Some(&home)).await;
+    remote.init("worker").await;
+    let path = parent.home.join("agents/fae_config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["agent"]["user_id"] = json!("alice");
+    config["sub_agents"] = json!([{
+        "type": "cloud",
+        "id": "worker",
+        "addr": format!("ws://{}:{}", remote.config.address, remote.config.port),
+        "desc": "Test asynchronous delegation",
+        "delegation": {"service_id": "parent", "token": "test-delegate-credential"},
+    }]);
+    config["sub_agent_mode"] = json!("async");
+    std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let mut caller = agent(&parent).await;
+    let original = start_agent(&mut caller, "async:async child").await;
+    let (id, result) = finish(&mut caller).await;
+    assert_eq!(id, original);
+    let started = client::outcome_result(result).unwrap();
+    let started: Value = serde_json::from_str(started.as_str().unwrap()).unwrap();
+    assert_eq!(started["status"], "started", "{started}");
+    let session = started["session_id"].as_str().unwrap();
+    let runtime = fae_engine::SessionRuntime::with_host_dir(&remote.home);
+    let entry = runtime
+        .read_session_entry("worker", "alice", session)
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.turns().accepted, 1);
+    assert!(
+        runtime
+            .read_session_entry("worker", "master", session)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client::connect(
+            &remote.home,
+            &remote.config,
+            fae_agent::SESSION_DELEGATION_ROUTE
+        )
+        .await
+        .is_err()
+    );
+    let mut shared = client::connect(&remote.home, &remote.config, "/api/0.1.0/session")
+        .await
+        .unwrap();
+    let get = ProtocolMessage::request(
+        RequestId::new("shared-token-delegated-session").unwrap(),
+        Some(SessionId::new(session).unwrap()),
+        RequestPayload::SessionGet(Empty {}),
+    )
+    .unwrap();
+    assert_eq!(
+        exchange(&mut shared, &get).await.code,
+        ResponseCode::NotFound
+    );
+    gate.add_permits(1);
+    let (_, result) = finish(&mut caller).await;
+    assert_eq!(client::outcome_result(result).unwrap(), "callback received");
+    let entry = runtime
+        .read_session_entry("worker", "alice", session)
+        .unwrap()
+        .unwrap();
+    assert!(entry.delegations.values().all(|fact| fact.acknowledged));
+    parent.stop().await;
+    remote.stop().await;
     model_task.abort();
 }
 
@@ -1246,6 +1889,7 @@ async fn session_clean_evicts_history_config_and_cached_requests_for_only_one_se
             ConversationListRequest {
                 offset: 0,
                 limit: 100,
+                include_sub_agent: false,
             },
         ))
         .await
@@ -1859,6 +2503,7 @@ async fn named_session_create_opens_existing_session_without_losing_history() {
             ConversationListRequest {
                 offset: 0,
                 limit: 10,
+                include_sub_agent: false,
             },
         ))
         .await
@@ -1951,6 +2596,7 @@ async fn agents_use_public_content_multiple_starts_stop_and_existing_history_par
             ConversationListRequest {
                 offset: 0,
                 limit: 100,
+                include_sub_agent: false,
             },
         ))
         .await
@@ -2026,6 +2672,7 @@ async fn agents_use_public_content_multiple_starts_stop_and_existing_history_par
             ConversationListRequest {
                 offset: 0,
                 limit: 100,
+                include_sub_agent: false,
             },
         ))
         .await
@@ -2120,7 +2767,10 @@ async fn expired_resume_does_not_create_or_start_a_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance() {
     let (base, mut requests, model_task) = model().await;
-    let mut service = Service::start(Some(&base)).await;
+    let home = std::env::temp_dir().join(format!("fae-lark-admin-{}", wd_tools::uuid::v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("server.conf"), r#"{"admin_user_ids":["admin"]}"#).unwrap();
+    let mut service = Service::start_with_home(Some(&base), Some(&home)).await;
     service.init("fae").await;
     let path = service.home.join("agents/fae_config.json");
     let mut config: serde_json::Value =
@@ -2178,6 +2828,8 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
         ("alice", "group", 2),
         ("bob", "group", 0),
         ("alice", "another_group", 2),
+        ("admin", "group", 0),
+        ("admin", "another_group", 0),
     ] {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut connection = service
@@ -2209,6 +2861,46 @@ async fn lark_identity_is_host_metadata_and_public_request_id_tracks_acceptance(
         if expected == 2 {
             assert_eq!(rows[0].session_id.as_str(), "omt_public");
             assert_eq!(rows[1].session_id.as_str(), local.sid());
+        }
+        let inspect = ProtocolMessage::request(
+            RequestId::new(wd_tools::uuid::v4()).unwrap(),
+            None,
+            RequestPayload::SessionInspect(fae_agent::SessionGetRequest {
+                owner: fae_agent::SessionOwner::Agent {
+                    agent_id: "fae".into(),
+                },
+                session_id: Some(SessionId::new("omt_public").unwrap()),
+                name: None,
+                user_id: Some(fae_agent::UserId::new("alice").unwrap()),
+            }),
+        )
+        .unwrap();
+        let response = exchange(&mut socket, &inspect).await;
+        match (user, chat) {
+            ("bob", _) => assert_eq!(response.code, ResponseCode::Forbidden),
+            (_, "another_group") => assert_eq!(response.code, ResponseCode::NotFound),
+            _ => {
+                let Some(ResponsePayload::SessionInspect(metadata)) =
+                    response.decode_for(&inspect).unwrap()
+                else {
+                    panic!("expected scoped session metadata");
+                };
+                assert_eq!(metadata.user_info.user_id.as_str(), "alice");
+            }
+        }
+        if user == "admin" && chat == "group" {
+            let update = ProtocolMessage::request(
+                RequestId::new(wd_tools::uuid::v4()).unwrap(),
+                Some(SessionId::new("omt_public").unwrap()),
+                RequestPayload::SessionDescUpdate(fae_agent::SessionDescUpdateRequest {
+                    desc: Some("unauthorized cross-user edit".into()),
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                exchange(&mut socket, &update).await.code,
+                ResponseCode::NotFound
+            );
         }
     }
     let rid = fae::lark::identity::receipt_id("cli_test", "tenant", "message");
@@ -2441,6 +3133,7 @@ async fn retained_context_and_target_partitions_follow_coordinator_facts() {
             ConversationListRequest {
                 offset: 0,
                 limit: 100,
+                include_sub_agent: false,
             },
         ))
         .await

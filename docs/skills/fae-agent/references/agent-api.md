@@ -170,13 +170,14 @@ ${FAE_HOST:-~/.fae}/
 | `tools` | Agent 可直接调用的内置工具 | `[]` |
 | `skills` | 注入到 Agent 上下文的 Skill | `[]` |
 | `mcp_servers` | Agent 可访问的 MCP server | `[]` |
-| `sub_agents` | 可通过 `agent` 工具调用的 `local` 或 `cloud` 子 Agent 配置 | `[]` |
+| `sub_agents` | 可通过 `session.run` 调用的 `local` 或 `cloud` 子 Agent 配置 | `[]` |
+| `sub_agent_mode` | `sync` 等待结果；`async` 受理后返回 `callback_id`，随后投递终态 | `sync`（省略、`null` 或 `""`） |
 | `workflows` | 可通过 `workflow` 工具调用的 Workflow ID | `[]` |
 | `prompt_sections` | 额外的 `{ "tag", "text" }` prompt 区段 | `[]` |
 
-`sub_agents` 非空时自动挂载 `agent` 工具，`workflows` 非空时自动挂载 `workflow` 工具。
-每个已配置 workflow 的 ID 和非空 `desc` 会组装到模型 prompt 的 `<workflow>` 段。
-这两个专用工具不应出现在 `tools` 中；即使旧配置仍保留对应名称，也只按资源列表决定是否挂载。
+`sub_agents` 非空时自动挂载 `session`，也可在 `tools` 中显式启用。
+操作为 `get`、`list`、`run` 与 `update`；`get(callback_id)` 可查自身发起的回调。
+`workflows` 非空时自动挂载 `workflow`，相应 ID 和非空 `desc` 写入模型的 `<workflow>` 段。
 
 ### 子 Agent 字段
 
@@ -190,10 +191,11 @@ ${FAE_HOST:-~/.fae}/
 | `addr` | 不填 | 必填，`ws://host:port` 或 `wss://host:port`，端口必须显式指定；不加会话路由、查询参数、片段或用户信息 |
 | `token` | 不填 | 可选字符串；省略或设为 `""` 时读取父执行进程的 `FAE_TUI_TOKEN` |
 | `workspace` | 不填 | 可选；非空时必须是远端已存在的绝对目录，只覆盖本次执行。省略、设为 `null` 或留空时使用远端会话的默认工作区 |
+| `delegation` | 不填 | 独立云端运行所需的 `{ "service_id": "...", "token": "..." }`；由远端服务配置授权目标及工作区 |
 
 `id` 必须是单个非空路径组件，同一数组内跨类型也不能重复。`local` 不可引用父 Agent 自身。
 旧 ID 字符串仍能读取，含义等同于 `{"type":"local","id":"对应 ID"}`；新增和更新时统一写对象。
-父 Agent 的 `<sub_agent>` 区段只包含子 Agent ID 和描述。远端调用沿用父会话 ID，目标服务必须支持按指定 ID 打开或创建会话。
+父 Agent 的 `<sub_agent>` 区段包含子 Agent ID 和描述。默认同步委派可共享父会话 ID；异步和显式独立执行使用目标会话 ID。独立云端委派的服务配置见 [远程子 Agent](../../../faeplan/service-and-session.md#远程子-agent)。
 
 ## 4. System Prompt
 
@@ -547,8 +549,7 @@ ${FAE_HOST:-~/.fae}/session/<agent_id>/<user_id>/<session_id>.jsonl
 - 历史文件是否存在且属于当前 Agent。
 
 不同任务创建不同 Session；继续任务时使用已有 ID。历史仍按原目标、用户、会话分区保存，
-同目录 `<session_id>.json` 保存会话工作区默认值；不要把 Execution/Invocation ID
-当作历史文件名，也不要把这些文件当作执行恢复快照。
+同目录 `<session_id>.json` 保存默认工作区、用途、轮次及回调状态。异步子 Agent 的已确认终态以 `sub_agent` 角色写入发起 Agent 的历史分区，由 `session_callbacks` 投递模型。
 
 ## 11. 验证配置
 

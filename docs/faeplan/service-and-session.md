@@ -29,10 +29,12 @@ Agent TUI 在会话 WebSocket 地址上加 `?thinking=1&metrics=1`，并按 `0.1
 
 ## 执行与存储
 
+TUI 将委派给子 Agent 的 `session.run` 和旧 `agent` 调用显示为一级条目 `[+] Sub Agent · <agent id>`。点击可展开本次输入；同一执行树内的子工具列在该条目下，子 Agent 的回答默认折叠，可单独展开。
+
 | 概念 | 职责 |
 | --- | --- |
 | Session / `ContextData` | 逻辑身份是 `(可信 user_id, session_id)`；跨执行保存会话配置和可查询视图 |
-| Execution | 一次显式 `start`；固定目标定义与指纹、workspace 和 Engine 代际，同一 Session 同时最多一个 |
+| Execution | 一次显式 `start`、`run` 或内部回调续轮；固定目标定义与指纹、workspace 和 Engine 代际，同一 Session 同时最多一个 |
 | Invocation / `Ctx` | 顶层 Plan、子 Plan、Runtime 等调用构成执行树；派生调用继承可信身份和工作区，使用独立局部作用域 |
 | Plan / Runtime | Plan 决定下一批任务、推进或结束；Runtime 按 ID 和任务类型执行具体操作 |
 
@@ -40,13 +42,15 @@ Agent TUI 在会话 WebSocket 地址上加 `?thinking=1&metrics=1`，并按 `0.1
 
 新 Agent 会话未指定名称时保持为空，直到第一条非空文本查询被受理后再命名，最多相当于 30 个中文字符（英文字母按半个计算）。已确定的名称会保存，后续输入不会覆盖。旧快照若未明确保存命名状态且仍使用 Agent ID 占位，会从第一条历史查询恢复名称。
 
-执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和本地子 Agent 在同一次 Execution 中派生 Invocation；[远程子 Agent](#远程子-agent) 在远端启动独立 Execution；Timer 为每次触发创建新 Session。
+执行通常从 `Preparing` 进入 `Running`、`Finishing` 和 `Succeeded`、`Failed` 或 `Cancelled`。取消进入 `Stopping`；终态在 Plan、后代调用与资源清理后提交，未处理的输入标为 `NotApplied`，此后释放活跃槽。Workflow 节点和本地同步委派可在一次 Execution 中派生 Invocation；独立委派和 Timer 使用自己的 Execution。
+
+`session/run` 将普通运行和补充输入的受理回执写入会话快照。服务重启后重放原请求仍返回原会话 ID 和执行 ID；新一轮运行需要新的请求 ID。
 
 `start` 上的目标、workspace 和执行选项只覆盖本次执行。空闲时可更新默认配置、清除历史或归档；归档后仍可读和订阅。workspace 必须是有效的绝对目录，服务可复用已保存的目录，新会话无配置时回退到服务当前目录；本地 TUI 默认传入客户端当前目录。运行中的工具和本地子调用使用固定 workspace，不切换进程 cwd。
 
 ### 远程子 Agent
 
-在父 Agent 配置顶层声明 `sub_agents`，模型通过 `agent({"agent_id":"…","input":"…"})` 委派，只能看到已配置的 ID 和职责描述。
+在父 Agent 配置顶层声明 `sub_agents`，模型通过 `session` 工具的 `run` 操作委派，传入 `agent_id` 和文本或图片内容块。模型只看到已配置的 ID 和职责描述。父配置的 `sub_agent_mode` 默认是 `sync`，设置为 `async` 后，独立执行受理即返回 `callback_id`，清理完成后按发起会话和实际 Agent 投递终态。
 
 ```json
 {
@@ -67,7 +71,23 @@ Agent TUI 在会话 WebSocket 地址上加 `?thinking=1&metrics=1`，并按 `0.1
 - `cloud` 的 `id` 由远端服务解析，`desc` 去除首尾空白后不能为空，`addr` 为带显式端口的 `ws://` 或 `wss://` 源地址。`token` 省略或为 `""` 时读取父进程的 `FAE_TUI_TOKEN`，不读取 token 文件或在鉴权失败后换凭证。路由和凭证不进入 Prompt，凭证在日志和错误中脱敏。
 - `workspace` 省略、为 `null` 或为空时使用远端会话的默认目录；非空时必须是远端已有的绝对目录，只覆盖本次执行。远端从目标配置解析用户；父用户、工作区和历史不传输，必要上下文放入 `input`。
 
-委派通过公共会话路由，用父 `session_id` [打开或创建会话](#websocket-协议-010)，核对返回的 ID 和 Agent 目标，再用独立 `request_id` 发送 `execution/start`。远端启动自己的根 Execution；客户端按 `execution_id` 用 `execution/get` 查询终态，不订阅中间输出。同一会话并发执行会返回忙；远程委派绕回仍在执行的同一会话也会被拒绝。
+同步共享会话模式通过公共会话路由，用父 `session_id` [打开或创建会话](#websocket-协议-010)，再以独立 `request_id` 提交 `execution/start`。远端使用目标配置中的用户身份。客户端按 `execution_id` 用 `execution/get` 查询终态。
+
+独立云端委派使用 `/api/0.1.0/delegation/session`，服务在握手返回 `x-fae-session-delegation: 1`。父 Agent 的云端条目配置 `"delegation":{"service_id":"parent","token":"<委派凭证>"}`。远端的 `<FAE_HOME>/server.conf` 为该服务授予目标 Agent 和工作区根目录，例如：
+
+```json
+{
+  "delegation_services": {
+    "parent": {
+      "token": "<委派凭证>",
+      "agents": {"researcher": "/srv/research"},
+      "lark_apps": {"<app_id>": "<tenant_key>"}
+    }
+  }
+}
+```
+
+远端按发起方的可信用户、渠道和目标受理。`lark_apps` 可省略，配置后按应用和租户接收飞书渠道调用。受理、查询、停止及确认使用稳定的请求 ID 与回调 ID。异步调用独立统计用量，回调恢复按原请求查证终态。
 
 父执行取消或委派等待达到 10 分钟时，客户端最多用 5 秒尝试停止远端执行。若 `start` 回包丢失，用 `execution/get` 的 `input_request_id` 查到受理记录后再发 `execution/stop`。网络异常时只读恢复，不重发 `start`；无法确认时返回状态未知。关闭 WebSocket 不会停止远端执行。
 
@@ -86,7 +106,7 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 | 路径（相对于 FAE home） | 内容 |
 | --- | --- |
 | `session/<target>/<user>/<session>.jsonl` | 会话历史；子 Agent 按实际 Agent 分区，Workflow 不自动汇总各节点历史 |
-| `session/<target>/<user>/<session>.json` | Session 配置与最近一次状态快照；活动执行由服务进程管理 |
+| `session/<target>/<user>/<session>.json` | 配置、用途、轮次、最近执行、委派受理及回调状态 |
 | `memory/<user>.jsonl` | 用户长期记忆，与会话历史分开 |
 | `requests/<hash>.json` | 宿主写入的外部请求受理事实，用于恢复时判定是否已经受理 |
 
@@ -118,6 +138,8 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 
 对已知会话的后续操作使用响应关联的 `session.session_id`。`/request/session/list` 和 `/request/session/state` 不需要会话信封：`session` 传 `null`，请求 `payload` 分别为 `{"agent_id":"fae","limit":10}` 和 `{"agent_id":"fae","name":"default"}`。列表按最近使用时间倒序，`limit` 为 1–100；状态支持精确名称或 ID，重名时可用列表中的 ID。
 
+握手响应头 `x-fae-session-metadata: 1` 表示支持 `session/inspect`、`session/catalog/list`、`session/run` 和 `session/desc/update`。目录按可信用户和目标查找在线、离线会话；`server.conf` 的 `admin_user_ids` 为已认证用户开放跨用户元信息查询。目录请求和 `run` 使用空会话信封；描述更新使用已打开会话的信封，`{"desc":null}` 清空描述。历史分页的 `include_sub_agent: true` 返回结构化的子 Agent 终态回执。完整字段、状态映射和工作区约束见 [Session 设计](session-design.md)。
+
 会话 Runtime 将配置和状态快照存到 `<FAE Home>/session/<agent_id>/<user_id>/<session_id>.json`，`.jsonl` 对话历史位于同一目录。TUI 和飞书使用相同的存储和查询规则，按 Agent 和用户 ID 区分会话。新建、打开会话及执行或更新配置会记录使用时间，列表和状态查询不会改变排序。离线会话可查看最后保存的配置和执行摘要；只有历史或工作区文件的会话使用文件修改时间，未保存的状态无法查询。
 
 下表列出公共请求前缀及其操作名；完整字段见 [协议事件](../../crates/fae-agent/src/protocol/event.rs)、[业务类型](../../crates/fae-agent/src/protocol/payload.rs) 与 [信封校验](../../crates/fae-agent/src/protocol/codec.rs)。
@@ -125,12 +147,12 @@ TUI 和飞书用 `/plan <需求>` 开启规划轮；会话 API 使用 `/request/
 | 前缀 | 操作 |
 | --- | --- |
 | `/request/engine/` | `hello`、`status`、`initialize`、`shutdown`、`plugin/show`、`plugin/install`、`plugin/uninstall` |
-| `/request/session/` | `create`、`get`、`list`、`state`、`config/update`、`conversation/list`、`conversation/clear`、`clean`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
-
-`/clean` 和 `/session clean` 调用 `session/clean`。会话空闲时，该接口删除配置快照、历史文件和可按会话定位的 Todo 文件，关闭旧会话并清除执行回放和请求缓存。工作区中的 Plan 文件及其内容会保留。`conversation/clear` 仍只清除当前对话分区的历史。
+| `/request/session/` | `create`、`get`、`list`、`state`、`inspect`、`catalog/list`、`run`、`desc/update`、`config/update`、`conversation/list`、`conversation/clear`、`clean`、`execution/start`、`execution/steer`、`execution/stop`、`execution/get`、`subscribe`、`unsubscribe`、`archive` |
 | `/request/plan/` | `call` |
 | `/request/runtime/` | `exec`、`select` |
 | `/request/stream/` | `next`、`close` |
+
+`/clean` 和 `/session clean` 调用 `session/clean`。会话空闲时，该接口删除配置快照、回调记录、历史文件和可按会话定位的 Todo 文件，关闭旧会话并清除执行回放和请求缓存。工作区中的 Plan 文件及其内容会保留。`conversation/clear` 清除当前对话历史并停用此会话已有回调的模型投递。
 
 推送使用 `/event/session/…`。事件的 `session` 包含 `session_id`、`stream_id`、`seq`；客户端用 `execution_id`、`invocation_id`、`output_id` 和 `source` 关联输出。订阅返回 `snapshot` 和 `snapshot_seq`；同一服务实例内可提交 `stream_id`、`after_seq` 续收。回放上限为 4096 项或 16 MiB，游标越界返回 `resume_gap`。服务重启不会重跑中断的 Execution，客户端也不会自动重发未确认的写请求。
 

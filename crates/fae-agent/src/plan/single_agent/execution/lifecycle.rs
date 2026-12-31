@@ -37,19 +37,21 @@ impl Plan for SingleAgentPlan {
             self.unsaved_messages[0] =
                 SessionMessage::user_with_images(self.input.clone(), self.images.clone());
         }
-        if self.unsaved_messages.is_empty() {
+        if self.unsaved_messages.is_empty() && !self.callback_continuation {
             self.unsaved_messages.push(SessionMessage::user_with_images(
                 self.input.clone(),
                 self.images.clone(),
             ));
         }
-        self.emit(
-            self.template.agent.name.clone(),
-            SessionEventData::TurnStarted {
-                input: self.input.clone(),
-            },
-        )
-        .await?;
+        if !self.callback_continuation {
+            self.emit(
+                self.template.agent.name.clone(),
+                SessionEventData::TurnStarted {
+                    input: self.input.clone(),
+                },
+            )
+            .await?;
+        }
         Ok(PlanNext::Tasks(vec![self.memory_task()]))
     }
 
@@ -168,6 +170,12 @@ impl Plan for SingleAgentPlan {
                 if applied > 0 {
                     Ok(PlanNext::Tasks(vec![self.next_model_task().await?]))
                 } else {
+                    let callbacks = self.claim_callbacks(true)?;
+                    if !callbacks.is_empty() {
+                        return Ok(PlanNext::Tasks(vec![
+                            self.prepare_callbacks(callbacks).await?,
+                        ]));
+                    }
                     self.finish_on_drop = true;
                     self.ctx
                         .submit_result(Value::String(self.final_output.clone()))?;
@@ -180,6 +188,18 @@ impl Plan for SingleAgentPlan {
                     .await?;
                     Ok(PlanNext::End)
                 }
+            }
+            SingleAgentStage::SaveCallbacks => {
+                let response = TaskResp::<SessionResponse>::try_from_response(&mut task_result)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("expected SessionResponse after callback save")
+                    })?;
+                anyhow::ensure!(
+                    matches!(response.resp, SessionResponse::Added { .. }),
+                    "expected session add response"
+                );
+                self.unsaved_messages.clear();
+                Ok(PlanNext::Tasks(vec![self.build_model_task().await?]))
             }
         }
     }

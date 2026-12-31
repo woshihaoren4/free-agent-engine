@@ -19,7 +19,7 @@ pub(super) async fn call(
     target: &CloudSubAgent,
     session_id: SessionId,
     agent_id: &str,
-    input: String,
+    input: Content,
 ) -> anyhow::Result<serde_json::Value> {
     let client = RemoteSession {
         endpoint: format!("{}{SESSION_ROUTE}", target.addr),
@@ -98,7 +98,7 @@ impl RemoteSession {
 
     async fn execute(
         &self,
-        input: String,
+        input: Content,
         workspace: Option<String>,
         run: &mut RemoteRun,
     ) -> anyhow::Result<serde_json::Value> {
@@ -134,7 +134,7 @@ impl RemoteSession {
                 &mut socket,
                 request_id,
                 RequestPayload::SessionExecutionStart(ExecutionStartRequest {
-                    input: vec![ContentBlock::Text { text: input }],
+                    input,
                     target: None,
                     workspace,
                     options: None,

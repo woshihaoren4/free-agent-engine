@@ -1,13 +1,14 @@
 use std::{fmt::Write, path::Path};
 
 use fae_agent::{
-    AgentMode, ChannelBinding, ExecutionStatus, PlanTarget, SessionLifecycle, Timestamp,
-    protocol::*,
+    AgentMode, ChannelBinding, ExecutionStatus, PlanTarget, SessionCatalogRequest,
+    SessionGetRequest, SessionId, SessionLifecycle, SessionMetadata, SessionOrigin, SessionOwner,
+    SessionStatus, Timestamp, UserId, protocol::*,
 };
 
 use crate::{app::client, protocol::ServerConfig, session_host::LarkPrincipal};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Query {
     List(usize),
     State(String),
@@ -69,10 +70,57 @@ impl Query {
         principal: Option<&LarkPrincipal>,
         agent_id: &str,
     ) -> anyhow::Result<String> {
-        Self::format(client::query_sessions(home, server, principal, self.request(agent_id)).await?)
+        let connection = client::Connection::local(home, server, principal.cloned());
+        let user = principal
+            .map(|principal| UserId::new(principal.user_id.clone()))
+            .transpose()?;
+        self.run_on(&connection, agent_id, user).await
     }
 
-    pub(crate) fn request(self, agent_id: &str) -> RequestPayload {
+    pub(crate) async fn run_on(
+        self,
+        connection: &client::Connection,
+        agent_id: &str,
+        user_id: Option<UserId>,
+    ) -> anyhow::Result<String> {
+        let legacy = self.clone().request(agent_id);
+        let owner = SessionOwner::Agent {
+            agent_id: agent_id.into(),
+        };
+        let (first, on_missing) = match self {
+            Self::List(limit) => (
+                RequestPayload::SessionCatalogList(SessionCatalogRequest {
+                    owner,
+                    user_id,
+                    limit: Some(limit),
+                    status: None,
+                    time: None,
+                    regex: None,
+                    cursor: None,
+                }),
+                None,
+            ),
+            Self::State(value) => {
+                let mut request = SessionGetRequest {
+                    owner,
+                    user_id,
+                    session_id: None,
+                    name: Some(value.clone()),
+                };
+                let by_name = RequestPayload::SessionInspect(request.clone());
+                if let Ok(id) = SessionId::new(value) {
+                    request.session_id = Some(id);
+                    request.name = None;
+                    (RequestPayload::SessionInspect(request), Some(by_name))
+                } else {
+                    (by_name, None)
+                }
+            }
+        };
+        Self::format(connection.query_metadata(first, on_missing, legacy).await?)
+    }
+
+    fn request(self, agent_id: &str) -> RequestPayload {
         let agent_id = agent_id.to_owned();
         match self {
             Self::List(limit) => {
@@ -84,13 +132,96 @@ impl Query {
         }
     }
 
-    pub(crate) fn format(response: ResponsePayload) -> anyhow::Result<String> {
+    fn format(response: ResponsePayload) -> anyhow::Result<String> {
         match response {
             ResponsePayload::SessionList(sessions) => Ok(format_list(&sessions)),
             ResponsePayload::SessionState(state) => Ok(format_state(&state)),
+            ResponsePayload::SessionInspect(metadata) => Ok(format_metadata(&metadata)),
+            ResponsePayload::SessionCatalogList(page) => {
+                let mut list = format_list(
+                    &page
+                        .items
+                        .iter()
+                        .map(|entry| SessionListItem {
+                            session_id: entry.session_id.clone(),
+                            name: entry.name.clone(),
+                            last_used_at: entry.last_used_at.clone(),
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                if !page.items.is_empty() {
+                    for (index, entry) in page.items.iter().enumerate() {
+                        write!(
+                            list,
+                            "\n{}. {} · {} · {}",
+                            index + 1,
+                            metadata_status(entry.status),
+                            format_turns(entry),
+                            entry.desc.as_deref().unwrap_or("未设置用途")
+                        )
+                        .unwrap();
+                    }
+                }
+                Ok(list)
+            }
             _ => anyhow::bail!("无效的会话查询响应"),
         }
     }
+}
+
+fn metadata_status(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::New => "未开始",
+        SessionStatus::Running => "运行中",
+        SessionStatus::Waiting => "空闲",
+        SessionStatus::Archived => "已归档",
+    }
+}
+
+fn format_turns(metadata: &SessionMetadata) -> String {
+    let turns = metadata.turn_count;
+    format!(
+        "{}{} 轮",
+        if turns.exact { "" } else { "至少 " },
+        turns.accepted
+    )
+}
+
+fn format_metadata(metadata: &SessionMetadata) -> String {
+    let environment = &metadata.environment;
+    let origin = match environment.origin {
+        SessionOrigin::Tui => "TUI",
+        SessionOrigin::Lark => "飞书",
+        SessionOrigin::Sdk => "SDK",
+        SessionOrigin::Timer => "Timer",
+        SessionOrigin::SessionTool => "session.run",
+        SessionOrigin::Unknown => "未知",
+    };
+    let mut text = format!(
+        "会话：{}\nID：{}\n状态：{}\n用途：{}\n轮次：{}\n目标：{}\n来源：{}\n工作区：{}\n最近使用：{}",
+        metadata.name,
+        metadata.session_id,
+        metadata_status(metadata.status),
+        metadata.desc.as_deref().unwrap_or("未设置"),
+        format_turns(metadata),
+        metadata.target.id(),
+        origin,
+        environment.workspace,
+        format_time(&metadata.last_used_at),
+    );
+    if let Some(workspace) = &environment.active_workspace {
+        write!(text, "\n本轮工作区：{workspace}").unwrap();
+    }
+    if let Some(execution) = &metadata.latest_execution {
+        write!(
+            text,
+            "\n最近执行：{} ({})",
+            execution_status(execution.status),
+            execution.execution_id
+        )
+        .unwrap();
+    }
+    text
 }
 
 fn format_time(time: &Timestamp) -> String {

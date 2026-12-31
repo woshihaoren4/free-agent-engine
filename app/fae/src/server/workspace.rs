@@ -11,10 +11,7 @@ use super::registry::Key;
 use crate::protocol::ProtocolError;
 
 /// Resolve the workspace from the request or the stored session configuration.
-pub struct SessionWorkspace {
-    runtime: fae_engine::SessionRuntime,
-    key: Key,
-}
+pub struct SessionWorkspace;
 
 impl SessionWorkspace {
     pub fn new(home: &Path, key: &Key) -> Result<Self, ProtocolError> {
@@ -22,10 +19,7 @@ impl SessionWorkspace {
         runtime
             .session_config_path(&key.target, &key.user, &key.session)
             .map_err(|e| ProtocolError::new("invalid_session_id", e))?;
-        Ok(Self {
-            runtime,
-            key: key.clone(),
-        })
+        Ok(Self)
     }
 
     pub fn resolve(
@@ -47,12 +41,6 @@ impl SessionWorkspace {
         workspace
             .canonicalize()
             .map_err(|e| ProtocolError::new("invalid_workspace", e))
-    }
-
-    pub fn saved(&self) -> Result<Option<fae_engine::StoredSessionConfig>, ProtocolError> {
-        self.runtime
-            .read_session_config(&self.key.target, &self.key.user, &self.key.session)
-            .map_err(|e| ProtocolError::new("storage_failed", e))
     }
 }
 

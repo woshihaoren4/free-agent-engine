@@ -10,15 +10,17 @@ use crate::{
 };
 use fae_agent::{
     AgentMode, ContextData, ExecutionId, ExecutionOutcome, ExecutionSettings, ExecutionStatus,
-    MemoryView, PlanDocument, PlanTarget, PlanningContext, RequestId, SessionConfig,
-    SessionControlError, SessionControlEvent, SessionHandle, SessionId, SessionLifecycle,
-    SessionOperation, SessionReservation, SingleAgentEnv, SingleAgentPlanBuilder, UserId, UserInfo,
-    WorkflowEnv, WorkspaceBinding, create_plan_document, find_plan_document, plan_filename_suffix,
-    protocol::*,
+    MemoryView, PlanDocument, PlanTarget, PlanningContext, RequestId, SessionAdmission,
+    SessionChannelAccess, SessionConfig, SessionControlError, SessionControlEvent, SessionHandle,
+    SessionId, SessionLifecycle, SessionManagementRequest, SessionManagementResponse,
+    SessionMetadataUpdate, SessionOperation, SessionOrigin, SessionOwner, SessionReservation,
+    SessionRunAccepted, SessionRunRequest, SingleAgentEnv, SingleAgentPlanBuilder, UserId,
+    UserInfo, WorkflowEnv, WorkspaceBinding, create_plan_document, find_plan_document,
+    plan_filename_suffix, protocol::*,
 };
 use fae_engine::{
-    EngineAdapters, SessionCoordinator, SessionRuntime, StoredSessionConfig, TodoTool,
-    name_from_query,
+    EngineAdapters, SessionAccess, SessionCatalogEntry, SessionCoordinator, SessionRuntime,
+    StoredSessionConfig, TodoTool, name_from_query,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -28,6 +30,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub(super) mod management;
 mod metrics;
 
 pub enum Command {
@@ -54,6 +57,14 @@ pub enum Command {
         occurrence: fae_agent::TimerOccurrence,
         reply: oneshot::Sender<Result<String, ProtocolError>>,
     },
+    Managed {
+        access: SessionAccess,
+        request: SessionManagementRequest,
+        reply: oneshot::Sender<Result<SessionManagementResponse, ProtocolError>>,
+    },
+    MaintainCallbacks {
+        reply: oneshot::Sender<Result<(), ProtocolError>>,
+    },
     Stop(Option<oneshot::Sender<anyhow::Result<()>>>),
 }
 
@@ -65,11 +76,13 @@ pub struct Actor {
     target: DefinitionTarget,
     info: SessionFacts,
     initial_config: Option<SessionConfig>,
-    name_pending: bool,
-    history_targets: BTreeSet<String>,
+    saved_snapshot: Option<SessionCatalogEntry>,
+    origin: SessionOrigin,
+    published: bool,
     handle: Option<SessionHandle>,
     builder: SingleAgentPlanBuilder,
     lark_hook: Option<crate::lark::hook::LarkHook>,
+    internal_channel: Option<SessionChannelAccess>,
     engine: Option<EngineAdapters>,
     coordinator: Option<Arc<SessionCoordinator>>,
     snapshot: Option<Arc<fae_agent::plugin::PluginSnapshot>>,
@@ -122,21 +135,22 @@ impl Actor {
             channels: vec![],
             plan_file_dir: None,
         };
-        let name_pending = config.name.is_empty();
         let thinking_replay = matches!(target, DefinitionTarget::Agent { .. }).then(Replay::new);
         Self {
             registry,
             commands: tx.downgrade(),
-            history_targets: BTreeSet::from([key.target.clone()]),
             key,
             stream,
             target,
             info,
             initial_config: Some(config),
-            name_pending,
+            saved_snapshot: None,
+            origin: SessionOrigin::Sdk,
+            published: false,
             handle: None,
             builder,
             lark_hook: None,
+            internal_channel: None,
             engine: None,
             coordinator: None,
             snapshot: None,
@@ -153,8 +167,7 @@ impl Actor {
     }
     pub fn configure(&mut self, create: &SessionCreateRequest, saved: Option<StoredSessionConfig>) {
         let config = self.initial_config.as_mut().expect("not running");
-        self.name_pending = create.name.trim().is_empty();
-        config.name = if self.name_pending {
+        config.name = if create.name.trim().is_empty() {
             String::new()
         } else {
             create.name.clone()
@@ -164,28 +177,36 @@ impl Actor {
         config.channels = create.channels.clone();
         match saved {
             Some(StoredSessionConfig::Snapshot(entry)) => {
-                self.name_pending = entry.name_pending.unwrap_or(false);
-                let saved = entry.summary.session_config;
-                self.history_targets.extend(entry.history_targets);
-                self.history_targets
-                    .insert(saved.target.definition_id().into());
-                config.name = saved.name;
-                if saved.target == config.target {
-                    if saved.workspace.root == config.workspace.root {
-                        config.plan_file_dir = saved.plan_file_dir;
-                    }
-                    config.options = saved.options;
-                    config.lifecycle = saved.lifecycle;
-                    config.created_at = saved.created_at;
+                let saved = &entry.summary.session_config;
+                config.name.clone_from(&saved.name);
+                if saved.workspace.root == config.workspace.root {
+                    config.plan_file_dir.clone_from(&saved.plan_file_dir);
                 }
+                config.target.clone_from(&saved.target);
+                config.options.clone_from(&saved.options);
+                if config.channels.is_empty() {
+                    config.channels.clone_from(&saved.channels);
+                }
+                config.lifecycle = saved.lifecycle;
+                config.created_at.clone_from(&saved.created_at);
+                config.updated_at.clone_from(&saved.updated_at);
+                self.saved_snapshot = Some(*entry);
             }
             Some(StoredSessionConfig::Workspace(_)) | None => {}
         }
     }
     pub fn reserve_internal_round(&mut self) {
         self.round_reserved = true;
+        self.origin = SessionOrigin::Timer;
+    }
+    pub fn set_origin(&mut self, origin: SessionOrigin) {
+        self.origin = origin;
+    }
+    pub fn set_internal_channel(&mut self, channel: Option<SessionChannelAccess>) {
+        self.internal_channel = channel;
     }
     pub fn bind_lark_environment(&mut self, binding: LarkPrincipal) {
+        self.origin = SessionOrigin::Lark;
         let hook = crate::lark::hook::LarkHook::new(
             self.info.target_id.clone(),
             self.info.session_id.clone(),
@@ -200,34 +221,50 @@ impl Actor {
     fn summary(&self) -> SessionSummary {
         self.handle().read_summary()
     }
-    fn record_session_use(&self) {
-        if let Err(error) = self.save_session(self.summary(), self.name_pending) {
-            eprintln!("save session catalog for {}: {error:#}", self.key.session);
-        }
-    }
-    fn save_session(
-        &self,
-        summary: SessionSummary,
-        name_pending: bool,
-    ) -> Result<(), ProtocolError> {
-        SessionRuntime::with_host_dir(&self.registry.home)
-            .save_session(
-                &self.key.target,
-                &self.key.user,
-                summary,
-                name_pending,
-                self.history_targets.iter().cloned().collect(),
-            )
-            .map_err(|error| ProtocolError::new("storage_failed", error))
+    fn record_session_use(&self) -> Result<(), ProtocolError> {
+        self.coordinator
+            .as_ref()
+            .unwrap()
+            .record_use()
+            .map_err(control_error)
     }
     fn active(&self) -> Option<ExecutionId> {
         self.summary().active_execution
+    }
+    fn saved_admission(
+        &self,
+        request_id: &RequestId,
+    ) -> Option<(ExecutionSummary, Option<String>)> {
+        let (entry, _) = self.coordinator.as_ref()?.catalog_entry()?;
+        if entry.latest_input_request_id.as_ref() != Some(request_id) {
+            return None;
+        }
+        Some((
+            entry.summary.context.latest_execution?,
+            entry.latest_error_code,
+        ))
+    }
+    fn publish_handle(&mut self) {
+        if !self.published {
+            self.registry
+                .bind_coordinator(&self.key, self.coordinator.as_ref().unwrap().clone());
+            self.published = true;
+        }
     }
     async fn clean(&self) -> anyhow::Result<()> {
         let runtime = SessionRuntime::with_host_dir(&self.registry.home);
         let config = self.summary().session_config;
         let target = config.target.definition_id();
-        let mut targets = self.history_targets.clone();
+        let mut targets: BTreeSet<_> = self
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .catalog_entry()
+            .unwrap()
+            .0
+            .history_targets
+            .into_iter()
+            .collect();
         targets.insert(target.into());
         // Older snapshots did not record execution target overrides. Generated
         // IDs are unique; the shared literal `default` requires explicit ownership.
@@ -286,7 +323,7 @@ impl Actor {
         execution_id: &ExecutionId,
         path: &str,
     ) -> anyhow::Result<PlanDocument> {
-        let mut summary = self.summary();
+        let summary = self.summary();
         anyhow::ensure!(
             summary.active_execution.as_ref() == Some(execution_id),
             "plan document creation requires the active execution"
@@ -310,15 +347,11 @@ impl Actor {
             &self.key.session,
         )
         .await?;
-        let result = self.coordinator.as_ref().unwrap().save_plan_file_dir(
-            execution_id,
-            doc.directory.to_string_lossy().into_owned(),
-            |config| {
-                summary.session_config = config.clone();
-                self.save_session(summary, self.name_pending)
-                    .map_err(anyhow::Error::msg)
-            },
-        );
+        let result = self
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .save_plan_file_dir(execution_id, doc.directory.to_string_lossy().into_owned());
         if let Err(error) = result {
             let _ = tokio::fs::remove_file(&doc.file).await;
             return Err(error);
@@ -416,12 +449,15 @@ impl Actor {
         &mut self,
         settings: ExecutionSettings,
         content: Content,
-        request_id: Option<RequestId>,
+        mut admission: SessionAdmission,
+        origin: Option<String>,
     ) -> Result<String, ProtocolError> {
         let config = self.summary().session_config;
         let own_workspace =
             settings.target == config.target && settings.workspace == config.workspace.root;
-        let interactive_agent = self.timer_occurrence.is_none()
+        let continuation = admission.callback_continuation;
+        let interactive_agent = !continuation
+            && self.timer_occurrence.is_none()
             && matches!(&config.target, PlanTarget::Agent { .. })
             && own_workspace;
         let explicit_plan = settings.options.mode == Some(AgentMode::Plan);
@@ -433,7 +469,12 @@ impl Actor {
         }
         // Validate input before creating the Preparing execution.
         let input = match &settings.target {
-            PlanTarget::Agent { .. } => Some(input_data(&content).await?),
+            PlanTarget::Agent { .. } if continuation => Some(fae_agent::AgentInput::default()),
+            PlanTarget::Agent { .. } => Some(
+                fae_agent::AgentInput::from_content(&content, admission.workspace_grant.as_deref())
+                    .await
+                    .map_err(|error| ProtocolError::new(&error.code, error.message))?,
+            ),
             PlanTarget::Workflow { .. } => {
                 if settings.options.mode.is_some() {
                     return Err(ProtocolError::new(
@@ -493,6 +534,7 @@ impl Actor {
                 self.registry.timer.clone(),
                 self.registry.plugins.clone(),
                 snapshot.clone(),
+                self.registry.session_runtime(),
             )
             .await
             .map_err(|e| ProtocolError::new("internal_error", e))?;
@@ -532,44 +574,41 @@ impl Actor {
             })),
             _ => None,
         };
+        let channel = self.session_channel();
         let environment = fae_agent::ExecutionEnvironment {
-            origin: self.timer_occurrence.as_ref().map(|_| "timer".into()),
+            origin: self
+                .timer_occurrence
+                .as_ref()
+                .map(|_| "timer".into())
+                .or(origin),
             timer,
+            session_tools: Some(Arc::new(fae_agent::SessionToolContext {
+                owner: self.key.owner(),
+                origin: self.origin,
+                metadata_admin: self.lark_hook.is_some() && self.registry.is_admin(&self.key.user),
+                channel,
+                workspace_grant: admission
+                    .workspace_grant
+                    .take()
+                    .unwrap_or_else(|| settings.workspace.clone().into()),
+            })),
         };
-        let execution = match self
-            .handle()
-            .prepare_with_environment(settings.clone(), environment)
-        {
-            Ok(execution) => execution,
-            Err(error) => {
-                self.registry.finish_round(&self.key);
-                return Err(control_error(error));
-            }
-        };
-        if let Some(request_id) = request_id {
-            execution
-                .session
-                .report(
-                    &execution.execution_id,
-                    fae_agent::ExecutionReport::InitialInputAccepted(request_id),
-                )
-                .map_err(control_error)?;
-        }
-        if self.name_pending
-            && let Some(name) = input
-                .as_ref()
-                .and_then(|input| name_from_query(&input.text))
-            && self
-                .coordinator
-                .as_ref()
-                .unwrap()
-                .name_from_initial_query(&execution.execution_id, name)
-        {
-            self.name_pending = false;
-        }
-        self.history_targets
-            .insert(settings.target.definition_id().into());
-        self.record_session_use();
+        let ancestors = std::mem::take(&mut admission.ancestor_agents);
+        admission.automatic_name = input
+            .as_ref()
+            .and_then(|input| name_from_query(&input.text));
+        let execution =
+            match self
+                .handle()
+                .prepare_admission(settings.clone(), environment, Some(admission))
+            {
+                Ok(execution) => execution,
+                Err(error) => {
+                    self.registry.finish_round(&self.key);
+                    return Err(control_error(error));
+                }
+            };
+        self.publish_handle();
         let id = execution.execution_id.to_string();
         let engine = self.engine.as_ref().unwrap().engine.clone();
         let user = self.key.user.clone();
@@ -599,7 +638,8 @@ impl Actor {
                     let (env, _) = SingleAgentEnv::new_with_user_id(source, input.text, user);
                     let mut env = env
                         .with_images(input.images.unwrap_or_default())
-                        .with_session_id(session_id);
+                        .with_session_id(session_id)
+                        .with_ancestor_agents(ancestors);
                     env.mode = settings.options.mode.map(|mode| mode.as_str().into());
                     if let Some(planning) = planning {
                         env = env.with_planning_context(planning);
@@ -645,17 +685,31 @@ impl Actor {
         if let Some(receipt) =
             super::acceptance::read(&self.registry.home, id, &self.key, Some(&digest))?
         {
-            if receipt.uncertain {
-                return Err(ProtocolError::new(
-                    "acceptance_unknown",
-                    "Acceptance is unknown; do not retry",
-                ));
-            }
-            let execution_id =
-                ExecutionId::new(receipt.round_id.ok_or_else(|| {
-                    ProtocolError::new("acceptance_unknown", "Missing execution")
-                })?)
-                .unwrap();
+            let recovered = (!receipt.supplemented)
+                .then(|| self.saved_admission(request.request_id.as_ref().unwrap()))
+                .flatten();
+            let execution_id = if receipt.uncertain {
+                let (execution, _) = recovered.ok_or_else(|| {
+                    ProtocolError::new("acceptance_unknown", "Acceptance is unknown; do not retry")
+                })?;
+                super::acceptance::write(
+                    &self.registry.home,
+                    id,
+                    &self.key,
+                    digest,
+                    Some(execution.execution_id.to_string()),
+                    false,
+                    false,
+                )?;
+                execution.execution_id
+            } else {
+                ExecutionId::new(
+                    receipt.round_id.ok_or_else(|| {
+                        ProtocolError::new("acceptance_unknown", "Missing execution")
+                    })?,
+                )
+                .unwrap()
+            };
             return Ok(Some(if receipt.supplemented {
                 ResponsePayload::SessionExecutionSteer(InputAccepted {
                     execution_id,
@@ -704,6 +758,18 @@ impl Actor {
         match body {
             RequestPayload::SessionCreate(_) => Ok(ResponsePayload::SessionCreate(self.summary())),
             RequestPayload::SessionGet(_) => Ok(ResponsePayload::SessionGet(self.summary())),
+            RequestPayload::SessionDescUpdate(args) => {
+                self.handle()
+                    .update_metadata(SessionMetadataUpdate {
+                        desc: Some(args.desc.clone()),
+                        ..Default::default()
+                    })
+                    .map_err(control_error)?;
+                let SessionManagementResponse::Metadata(metadata) = self.metadata() else {
+                    unreachable!()
+                };
+                Ok(ResponsePayload::SessionDescUpdate(*metadata))
+            }
             RequestPayload::SessionSubscribe(cursor) => {
                 let thinking = out.thinking && self.thinking_replay.is_some();
                 let stream_id = self.stream_id(thinking);
@@ -729,9 +795,6 @@ impl Actor {
                 self.subscribers
                     .insert(subscription_id.clone(), out.clone());
                 self.registry.subscribed(&self.key, &out.id);
-                if cursor.stream_id.is_none() {
-                    self.record_session_use();
-                }
                 // Response is queued before replay and live events.
                 let data = ResponsePayload::SessionSubscribe(SubscribeResult {
                     subscription_id,
@@ -804,7 +867,15 @@ impl Actor {
                     return Ok(response);
                 }
                 let id = self
-                    .start(settings, args.input.clone(), request.request_id.clone())
+                    .start(
+                        settings,
+                        args.input.clone(),
+                        SessionAdmission {
+                            request_id: request.request_id.clone(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
                     .await?;
                 let execution_id = ExecutionId::new(id.clone()).unwrap();
                 if self.lark_hook.is_some() {
@@ -897,19 +968,29 @@ impl Actor {
                     } else {
                         None
                     };
-                    let execution_id =
-                        input.as_ref().map(|i| i.execution_id.clone()).or_else(|| {
+                    let saved = self.saved_admission(rid);
+                    let execution_id = input
+                        .as_ref()
+                        .map(|i| i.execution_id.clone())
+                        .or_else(|| {
                             receipt
                                 .as_ref()
                                 .and_then(|r| r.round_id.as_ref())
                                 .and_then(|id| ExecutionId::new(id.clone()).ok())
+                        })
+                        .or_else(|| {
+                            saved
+                                .as_ref()
+                                .map(|(execution, _)| execution.execution_id.clone())
                         });
-                    let certainty =
-                        if input.is_some() || receipt.as_ref().is_some_and(|r| !r.uncertain) {
-                            AcceptanceCertainty::Known
-                        } else {
-                            AcceptanceCertainty::Unknown
-                        };
+                    let certainty = if input.is_some()
+                        || saved.is_some()
+                        || receipt.as_ref().is_some_and(|r| !r.uncertain)
+                    {
+                        AcceptanceCertainty::Known
+                    } else {
+                        AcceptanceCertainty::Unknown
+                    };
                     if let Some(id) = &execution_id {
                         execution = execution.filter(|e| &e.execution_id == id);
                     }
@@ -917,7 +998,12 @@ impl Actor {
                         .as_ref()
                         .and_then(|r| r.outcome.as_ref())
                         .map(StoredOutcome::public)
-                        .or_else(|| execution.as_ref().and_then(|e| e.outcome.clone()));
+                        .or_else(|| execution.as_ref().and_then(|e| e.outcome.clone()))
+                        .or_else(|| saved.as_ref().and_then(|(_, code)| {
+                            (code.as_deref() == Some("service_interrupted")).then(|| ExecutionOutcome::Failed {
+                                error: ErrorInfo { code: "service_interrupted".into(), message: "The local service restarted before execution completed".into() }
+                            })
+                        }));
                     Some(AcceptanceFact {
                         request_id: rid.clone(),
                         certainty,
@@ -935,53 +1021,13 @@ impl Actor {
                 }))
             }
             RequestPayload::SessionConversationList(args) => {
-                if args.limit > 100 {
-                    return Err(ProtocolError::new(
-                        "invalid_message",
-                        "History page limit is 100",
-                    ));
-                }
-                let key = self.storage_key();
-                let response = SessionRuntime::with_host_dir(&self.registry.home)
-                    .query_page(
-                        &key.target,
-                        &key.user,
-                        &key.session,
-                        Some(args.limit),
-                        Some(args.offset),
-                    )
-                    .await
-                    .map_err(|e| ProtocolError::new("internal_error", e))?;
-                let fae_agent::SessionResponse::History { messages, .. } = response else {
-                    unreachable!()
-                };
-                let next_offset = (messages.len() == args.limit && args.limit > 0)
-                    .then_some(args.offset + messages.len());
-                Ok(ResponsePayload::SessionConversationList(ConversationPage {
-                    partition: ConversationPartition {
-                        target_id: key.target,
-                        user_id: key.user,
-                        session_id: self.handle().key().session_id,
-                    },
-                    offset: args.offset,
-                    next_offset,
-                    messages,
-                }))
+                Ok(ResponsePayload::SessionConversationList(
+                    self.history(args.offset, args.limit, args.include_sub_agent)
+                        .await?,
+                ))
             }
             RequestPayload::SessionConversationClear(_) => {
-                let reservation =
-                    SessionReservation::new(self.handle().clone(), SessionOperation::Clear)
-                        .map_err(control_error)?;
-                let key = self.storage_key();
-                self.registry.begin_clean(&key)?;
-                let result = SessionRuntime::with_host_dir(&self.registry.home)
-                    .delete(&key.target, &key.user, &key.session)
-                    .await;
-                self.registry.end_clean(&key);
-                result.map_err(|e| ProtocolError::new("internal_error", e))?;
-                self.handle()
-                    .commit_clear(reservation.token())
-                    .map_err(control_error)?;
+                self.clear_conversation().await?;
                 Ok(ResponsePayload::SessionConversationClear(
                     ConversationClearResult { cleared: true },
                 ))
@@ -997,57 +1043,10 @@ impl Actor {
                     cleared: true,
                 }))
             }
-            RequestPayload::SessionConfigUpdate(args) => {
-                let reservation =
-                    SessionReservation::new(self.handle().clone(), SessionOperation::Configure)
-                        .map_err(control_error)?;
-                let mut update = args.clone();
-                let mut proposed = self.summary();
-                let config = &mut proposed.session_config;
-                if let Some(target) = &update.target {
-                    if target != &config.target
-                        && (self.lark_hook.is_some()
-                            || config.channels.iter().any(|channel| {
-                                matches!(channel, fae_agent::ChannelBinding::Lark { .. })
-                            }))
-                    {
-                        return Err(ProtocolError::new(
-                            "session_binding_conflict",
-                            "Lark session target is immutable",
-                        ));
-                    }
-                    self.validate_target(target).await?;
-                    if target != &config.target {
-                        config.plan_file_dir = None;
-                    }
-                    config.target = target.clone();
-                }
-                if let Some(workspace) = &update.workspace {
-                    let store =
-                        super::workspace::SessionWorkspace::new(&self.registry.home, &self.key)?;
-                    let path = store.resolve(Some(std::path::Path::new(workspace)), None)?;
-                    if path != std::path::Path::new(&config.workspace.root) {
-                        config.plan_file_dir = None;
-                    }
-                    config.workspace.root = path.to_string_lossy().into();
-                    update.workspace = Some(config.workspace.root.clone());
-                }
-                if let Some(name) = &update.name {
-                    config.name.clone_from(name);
-                }
-                if let Some(options) = &update.options {
-                    config.options.clone_from(options);
-                }
-                // Persist before committing so storage errors leave the live configuration unchanged.
-                let name_pending = self.name_pending && update.name.is_none();
-                self.save_session(proposed, name_pending)?;
-                let config = self
-                    .handle()
-                    .commit_config(reservation.token(), update)
-                    .map_err(control_error)?;
-                self.name_pending = name_pending;
-                Ok(ResponsePayload::SessionConfigUpdate(config))
-            }
+            RequestPayload::SessionConfigUpdate(args) => Ok(ResponsePayload::SessionConfigUpdate(
+                self.update(None, args.clone(), SessionMetadataUpdate::default())
+                    .await?,
+            )),
             RequestPayload::SessionArchive(_) => {
                 self.handle().archive().map_err(control_error)?;
                 Ok(ResponsePayload::SessionArchive(self.summary()))
@@ -1204,7 +1203,6 @@ impl Actor {
                     }
                 }
                 self.stop |= self.registry.finish_round(&self.key);
-                self.record_session_use();
                 EventPayload::ExecutionFinished(ExecutionFinished {
                     execution_id,
                     outcome,
@@ -1226,6 +1224,7 @@ impl Actor {
             self.registry.timer.clone(),
             self.registry.plugins.clone(),
             snapshot.clone(),
+            self.registry.session_runtime(),
         )
         .await;
         let engine = match engine {
@@ -1244,6 +1243,12 @@ impl Actor {
                             );
                         }
                         Command::InternalStart { reply, .. } => {
+                            let _ = reply.send(Err(ProtocolError::new(
+                                "internal_error",
+                                format!("{error:#}"),
+                            )));
+                        }
+                        Command::Managed { reply, .. } => {
                             let _ = reply.send(Err(ProtocolError::new(
                                 "internal_error",
                                 format!("{error:#}"),
@@ -1274,8 +1279,32 @@ impl Actor {
             &self.registry.home,
         )));
         let handle = coordinator.handle();
+        let summary = handle.read_summary();
+        let owner = match self.key.kind.as_str() {
+            "workflow" => SessionOwner::Workflow {
+                workflow_id: self.key.target.clone(),
+            },
+            "plugin_plan" => SessionOwner::PluginPlan {
+                plan_id: self.key.target.clone(),
+            },
+            _ => SessionOwner::Agent {
+                agent_id: self.key.target.clone(),
+            },
+        };
+        let runtime = SessionRuntime::with_host_dir(&self.registry.home);
+        let path = runtime
+            .session_config_path(&self.key.target, &self.key.user, &self.key.session)
+            .expect("validated session path");
+        let mut entry = self.saved_snapshot.take().unwrap_or_else(|| {
+            SessionCatalogEntry::new(summary.clone(), owner.clone(), self.origin)
+        });
+        entry.owner = Some(owner);
+        if self.internal_channel.is_some() {
+            entry.internal_channel.clone_from(&self.internal_channel);
+        }
+        entry.summary.session_config = summary.session_config;
+        coordinator.bind_snapshot(path, entry);
         let mut events = handle.subscribe();
-        self.registry.bind_handle(&self.key, handle.clone());
         self.handle = Some(handle);
         self.coordinator = Some(coordinator);
         self.snapshot = Some(snapshot);
@@ -1301,13 +1330,16 @@ impl Actor {
                     reply,
                 } => {
                     let summary = self.summary();
-                    let response = match self.save_session(summary.clone(), self.name_pending) {
-                        Ok(()) => ResponseMessage::success(
-                            &request,
-                            Some(self.handle().key().session_id),
-                            "OK",
-                            Some(ResponsePayload::SessionCreate(summary)),
-                        ),
+                    let response = match self.record_session_use() {
+                        Ok(()) => {
+                            self.publish_handle();
+                            ResponseMessage::success(
+                                &request,
+                                Some(self.handle().key().session_id),
+                                "OK",
+                                Some(ResponsePayload::SessionCreate(summary)),
+                            )
+                        }
                         Err(error) => {
                             self.stop = true;
                             ResponseMessage::error(
@@ -1343,12 +1375,11 @@ impl Actor {
                             | ResponsePayload::SessionExecutionStop(ExecutionStopResult {
                                 accepted: true,
                                 ..
-                            })
-                            | ResponsePayload::SessionConversationClear(_)
-                            | ResponsePayload::SessionConfigUpdate(_)
-                            | ResponsePayload::SessionArchive(_))
+                            }))
                     ) {
-                        self.record_session_use();
+                        if let Err(error) = self.record_session_use() {
+                            eprintln!("save session use for {}: {error}", self.key.session);
+                        }
                     }
                     let response = match result {
                         Ok(data) => ResponseMessage::success(
@@ -1397,6 +1428,7 @@ impl Actor {
                                 definitions: vec![],
                             },
                             vec![ContentBlock::Text { text: input }],
+                            SessionAdmission::default(),
                             None,
                         )
                         .await;
@@ -1404,6 +1436,24 @@ impl Actor {
                         self.stop = true;
                     }
                     let _ = reply.send(result);
+                }
+                Command::Managed {
+                    access,
+                    request,
+                    reply,
+                } => {
+                    let result = self.manage(&access, request).await;
+                    if !self.published {
+                        if result.is_ok() && !self.stop {
+                            self.publish_handle();
+                        } else {
+                            self.stop = true;
+                        }
+                    }
+                    let _ = reply.send(result);
+                }
+                Command::MaintainCallbacks { reply } => {
+                    let _ = reply.send(self.maintain_callbacks().await);
                 }
                 Command::Control(event) => self.control_event(event).await,
                 Command::CreatePlanDocument {
@@ -1426,7 +1476,12 @@ impl Actor {
                 }
             }
             if self.stop && self.active().is_none() {
-                break;
+                let result = self.coordinator.as_ref().unwrap().retry_snapshot();
+                if result.is_ok() || self.registry.state.lock().unwrap().stopping {
+                    break;
+                }
+                self.stop = false;
+                self.registry.keep_open(&self.key);
             }
         }
         if clean_reply.is_some() {
@@ -1520,54 +1575,9 @@ mod naming_tests {
 }
 
 pub async fn input_data(content: &Content) -> Result<fae_agent::AgentInput, ProtocolError> {
-    let mut text = String::new();
-    let mut images = vec![];
-    for block in content {
-        match block {
-            ContentBlock::Text { text: part } => text.push_str(part),
-            ContentBlock::Resource { resource } => {
-                let path = resource
-                    .uri
-                    .strip_prefix("file://")
-                    .unwrap_or(&resource.uri);
-                if !path.starts_with("https://")
-                    && !path.starts_with("http://")
-                    && !path.starts_with("data:")
-                {
-                    if !std::path::Path::new(path).is_absolute() {
-                        return Err(ProtocolError::new(
-                            "invalid_message",
-                            "Resource path must be absolute",
-                        ));
-                    }
-                    tokio::fs::File::open(path)
-                        .await
-                        .map_err(|e| ProtocolError::new("invalid_message", e))?;
-                }
-                if resource.media_type.starts_with("image/") {
-                    images.push(path.to_string());
-                } else {
-                    return Err(ProtocolError::new(
-                        "invalid_message",
-                        "Agent input supports text and image resources",
-                    ));
-                }
-            }
-            ContentBlock::Json { .. } => {
-                return Err(ProtocolError::new(
-                    "invalid_message",
-                    "Agent input requires text or resources",
-                ));
-            }
-        }
-    }
-    if text.trim().is_empty() && images.is_empty() {
-        return Err(ProtocolError::new(
-            "invalid_message",
-            "Input cannot be empty",
-        ));
-    }
-    Ok(fae_agent::AgentInput::text(text).with_images(images))
+    fae_agent::AgentInput::from_content(content, None)
+        .await
+        .map_err(|error| ProtocolError::new(&error.code, error.message))
 }
 fn workflow_input(content: &Content) -> Result<serde_json::Value, ProtocolError> {
     match content.as_slice() {
@@ -1596,5 +1606,6 @@ fn control_error(error: SessionControlError) -> ProtocolError {
         SessionControlError::Conflict(message) => ProtocolError::new("session_busy", message),
         SessionControlError::NotFound(message) => ProtocolError::new("session_not_found", message),
         SessionControlError::Invalid(message) => ProtocolError::new("invalid_message", message),
+        SessionControlError::Storage(message) => ProtocolError::new("storage_failed", message),
     }
 }

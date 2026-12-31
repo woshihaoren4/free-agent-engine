@@ -1,4 +1,8 @@
 use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 
 use fae_agent::{Event, EventType, RuntimeSelectExec, TaskError, TaskReq, TaskResp, TaskType};
 pub use fae_agent::{
@@ -10,11 +14,29 @@ use wd_tools::channel::{Channel, Receiver, Sender};
 pub const FAE_HOST_ENV: &str = "FAE_HOST";
 pub const DEFAULT_FAE_HOST_DIR: &str = ".fae";
 
+mod management;
+pub use management::*;
+
+type HistoryLock = tokio::sync::Mutex<()>;
+
+fn history_lock(path: &Path) -> Arc<HistoryLock> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<HistoryLock>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap();
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(HistoryLock::default());
+    locks.insert(path.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
 #[derive(Debug)]
 pub struct SessionRuntime {
     host_dir: PathBuf,
     event_sender: Sender<Event>,
     event_receiver: Receiver<Event>,
+    management_host: Option<Weak<dyn SessionManagementHost>>,
 }
 
 impl Default for SessionRuntime {
@@ -36,11 +58,17 @@ impl SessionRuntime {
             host_dir: host_dir.into(),
             event_sender,
             event_receiver,
+            management_host: None,
         }
     }
 
     pub fn host_dir(&self) -> &Path {
         &self.host_dir
+    }
+
+    pub fn with_management_host(mut self, host: Weak<dyn SessionManagementHost>) -> Self {
+        self.management_host = Some(host);
+        self
     }
 
     pub fn session_path(
@@ -69,6 +97,28 @@ impl SessionRuntime {
         messages: &[SessionMessage],
     ) -> fae_agent::Result<SessionResponse> {
         let path = self.session_path(agent_id, user_id, session_id)?;
+        let lock = history_lock(&path);
+        let _guard = lock.lock().await;
+        let mut known = HashSet::new();
+        let has_callbacks = messages
+            .iter()
+            .any(|message| message.role == SessionMessageRole::SubAgent);
+        if has_callbacks {
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => {
+                    let mut lines = BufReader::new(file).lines();
+                    while let Some(line) = lines.next_line().await.map_err(anyhow::Error::from)? {
+                        if let Ok(message) = serde_json::from_str::<SessionMessage>(&line)
+                            && let Some(callback) = message.callback()
+                        {
+                            known.insert(callback.callback_id);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(anyhow::Error::from(error).into()),
+            }
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -82,18 +132,64 @@ impl SessionRuntime {
             .await
             .map_err(anyhow::Error::from)?;
 
+        let mut added = 0;
         for message in messages {
+            if let Some(callback) = message.callback()
+                && !known.insert(callback.callback_id)
+            {
+                continue;
+            }
             let mut line = serde_json::to_vec(message).map_err(anyhow::Error::from)?;
             line.push(b'\n');
             file.write_all(&line).await.map_err(anyhow::Error::from)?;
+            added += 1;
         }
 
         file.flush().await.map_err(anyhow::Error::from)?;
+        if has_callbacks {
+            file.sync_data().await.map_err(anyhow::Error::from)?;
+        }
 
-        Ok(SessionResponse::Added {
-            path,
-            added: messages.len(),
+        Ok(SessionResponse::Added { path, added })
+    }
+
+    pub async fn clear_callback_messages(
+        &self,
+        agent_id: &str,
+        user_id: &str,
+        session_id: &str,
+        callbacks: HashSet<fae_agent::RequestId>,
+    ) -> fae_agent::Result<()> {
+        let path = self.session_path(agent_id, user_id, session_id)?;
+        let lock = history_lock(&path);
+        let _guard = lock.lock().await;
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            use std::io::{BufRead, BufReader, Write};
+            let file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            for line in BufReader::new(file).split(b'\n') {
+                let line = line?;
+                if serde_json::from_slice::<SessionMessage>(&line)
+                    .ok()
+                    .and_then(|message| message.callback())
+                    .is_some_and(|callback| callbacks.contains(&callback.callback_id))
+                {
+                    continue;
+                }
+                temp.write_all(&line)?;
+                temp.write_all(b"\n")?;
+            }
+            temp.as_file().sync_all()?;
+            temp.persist(path)?;
+            Ok(())
         })
+        .await
+        .map_err(anyhow::Error::from)??;
+        Ok(())
     }
 
     pub async fn delete(
@@ -103,6 +199,8 @@ impl SessionRuntime {
         session_id: &str,
     ) -> fae_agent::Result<SessionResponse> {
         let path = self.session_path(agent_id, user_id, session_id)?;
+        let lock = history_lock(&path);
+        let _guard = lock.lock().await;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(SessionResponse::Deleted {
                 path,
@@ -136,7 +234,22 @@ impl SessionRuntime {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> fae_agent::Result<SessionResponse> {
+        self.query_history(agent_id, user_id, session_id, limit, offset, false)
+            .await
+    }
+
+    pub async fn query_history(
+        &self,
+        agent_id: &str,
+        user_id: &str,
+        session_id: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        include_sub_agent: bool,
+    ) -> fae_agent::Result<SessionResponse> {
         let path = self.session_path(agent_id, user_id, session_id)?;
+        let lock = history_lock(&path);
+        let _guard = lock.lock().await;
         let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -157,6 +270,11 @@ impl SessionRuntime {
                 continue;
             }
 
+            let message: SessionMessage =
+                serde_json::from_str(&line).map_err(anyhow::Error::from)?;
+            if !include_sub_agent && message.role == SessionMessageRole::SubAgent {
+                continue;
+            }
             if seen < offset {
                 seen += 1;
                 continue;
@@ -166,8 +284,7 @@ impl SessionRuntime {
                 break;
             }
 
-            messages
-                .push(serde_json::from_str::<SessionMessage>(&line).map_err(anyhow::Error::from)?);
+            messages.push(message);
             seen += 1;
         }
 

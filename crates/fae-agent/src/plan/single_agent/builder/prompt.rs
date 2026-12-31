@@ -26,6 +26,7 @@ pub(in crate::plan) struct SingleAgentRuntimeContext {
     prompt_file: PathBuf,
     workspace: Option<PathBuf>,
     execution_origin: Option<String>,
+    session_desc: Option<String>,
     timer_execution: Option<Arc<crate::TimerExecutionBinding>>,
 }
 
@@ -45,6 +46,7 @@ impl SingleAgentRuntimeContext {
             prompt_file: absolute_path(prompt_file),
             workspace: None,
             execution_origin: None,
+            session_desc: None,
             timer_execution: None,
         }
     }
@@ -61,6 +63,7 @@ impl SingleAgentRuntimeContext {
             })
             .or_else(|| std::env::current_dir().ok());
         self.execution_origin = scope.execution_origin.clone();
+        self.session_desc.clone_from(&scope.session_desc);
         self.timer_execution = scope.timer_execution.clone();
     }
 
@@ -148,6 +151,9 @@ impl SingleAgentRuntimeContext {
                 "path": path(&PathBuf::from(home).join(".agents/skills")),
                 "purpose": "Contains user-wide skills and their SKILL.md instructions. Searched when a skill is not found in the FAE skills directory during loading by name."
             });
+        }
+        if let Some(desc) = &self.session_desc {
+            value["session_desc"] = Value::String(desc.clone());
         }
         if let Some(environment) = environment.as_object() {
             value
@@ -325,7 +331,7 @@ fn sub_agents_prompt(agents: &[ResolvedSubAgent]) -> String {
         return String::new();
     }
     let mut text = String::from(
-        "Delegate to a listed sub-agent when its described expertise matches the task and delegation is expected to help. Include the task, relevant context, constraints, and expected result in the input. Use only configured agent IDs and check the returned result before relying on it.\n",
+        "Use session with operation run to delegate to a listed sub-agent. Include the task, relevant context, constraints, and expected result in text or image content blocks. Use only configured Agent IDs and check the returned result before relying on it. An asynchronous run returns a callback_id; the result arrives in session_callbacks.\n",
     );
     for agent in agents {
         text.push_str(&format!("- {}: {}\n", agent.agent_id, agent.desc));

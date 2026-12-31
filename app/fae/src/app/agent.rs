@@ -333,9 +333,7 @@ async fn show_session_query(
     connection: &Connection,
     agent_id: &str,
 ) {
-    let result =
-        async { session_command::Query::format(connection.query(query?.request(agent_id)).await?) }
-            .await;
+    let result = async { query?.run_on(connection, agent_id, None).await }.await;
     match result {
         Ok(text) => ui.push_query_result(&text),
         Err(error) => ui.push_error(format!("{error:#}")),

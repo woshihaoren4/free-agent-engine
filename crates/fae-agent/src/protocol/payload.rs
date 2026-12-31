@@ -282,6 +282,8 @@ pub struct ConfigUpdateRequest {
 pub struct ConversationListRequest {
     pub offset: usize,
     pub limit: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_sub_agent: bool,
 }
 
 /// The actual existing history partition, including child Agent partitions.

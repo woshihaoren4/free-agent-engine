@@ -4,7 +4,7 @@ mod mcp_runtime;
 mod memory_runtime;
 mod model_runtime;
 mod plan_runtime;
-mod session_catalog;
+pub(crate) mod session_catalog;
 mod session_runtime;
 mod skill_runtime;
 mod timer_runtime;

@@ -20,6 +20,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+mod management;
+pub(super) use management::{DelegationServices, ServerAccessConfig};
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StorageBinding {
     pub kind: String,
@@ -44,10 +47,12 @@ struct StoredLarkBinding {
 }
 pub struct Entry {
     pub handle: Option<fae_agent::SessionHandle>,
+    pub coordinator: Option<Arc<fae_engine::SessionCoordinator>>,
     pub timer: bool,
     pub closed: tokio::sync::watch::Receiver<Option<String>>,
     pub key: Key,
     pub open: StoredSessionSpec,
+    allow_sdk_access: bool,
     pub stream: String,
     pub tx: mpsc::Sender<Command>,
     pub leased: bool,
@@ -93,6 +98,11 @@ pub struct Registry {
         )>,
     >,
     requests: Mutex<HashMap<String, Arc<tokio::sync::Mutex<super::replay::Requests>>>>,
+    run_requests: Mutex<HashMap<String, Arc<tokio::sync::Mutex<super::replay::Requests>>>>,
+    management_open: tokio::sync::Mutex<()>,
+    callback_parents: Mutex<HashSet<Key>>,
+    admin_user_ids: HashSet<String>,
+    pub(super) delegation_services: Arc<management::DelegationServices>,
     pub home: PathBuf,
     pub instance: String,
     pub state: Mutex<State>,
@@ -108,9 +118,15 @@ impl Registry {
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(super::replay::Requests::new())))
             .clone()
     }
-    pub fn bind_handle(&self, key: &Key, handle: fae_agent::SessionHandle) {
+    pub fn bind_coordinator(&self, key: &Key, coordinator: Arc<fae_engine::SessionCoordinator>) {
         if let Some(entry) = self.state.lock().unwrap().entries.get_mut(&key.logical()) {
-            entry.handle = Some(handle);
+            entry.handle = Some(coordinator.handle());
+            entry.coordinator = Some(coordinator);
+        }
+    }
+    pub fn keep_open(&self, key: &Key) {
+        if let Some(entry) = self.state.lock().unwrap().entries.get_mut(&key.logical()) {
+            entry.closing = false;
         }
     }
     pub fn new(home: PathBuf, instance: String) -> Arc<Self> {
@@ -118,6 +134,11 @@ impl Registry {
             boundary_results: Arc::new(Mutex::new(HashMap::new())),
             engine: tokio::sync::Mutex::new(Vec::new()),
             requests: Mutex::new(HashMap::new()),
+            run_requests: Mutex::new(HashMap::new()),
+            management_open: tokio::sync::Mutex::new(()),
+            callback_parents: Mutex::new(HashSet::new()),
+            admin_user_ids: HashSet::new(),
+            delegation_services: Arc::default(),
             plugins: Arc::new(fae_agent::plugin::PluginManager::new(home.clone())),
             home,
             instance,
@@ -125,15 +146,21 @@ impl Registry {
             timer: None,
         })
     }
-    pub fn with_timer(
+    pub(super) fn with_timer(
         home: PathBuf,
         instance: String,
         timer: fae_engine::TimerHandle,
+        access: ServerAccessConfig,
     ) -> Arc<Self> {
         Arc::new(Self {
             boundary_results: Arc::new(Mutex::new(HashMap::new())),
             engine: tokio::sync::Mutex::new(Vec::new()),
             requests: Mutex::new(HashMap::new()),
+            run_requests: Mutex::new(HashMap::new()),
+            management_open: tokio::sync::Mutex::new(()),
+            callback_parents: Mutex::new(HashSet::new()),
+            admin_user_ids: access.admin_user_ids,
+            delegation_services: Arc::new(access.delegation_services),
             plugins: Arc::new(fae_agent::plugin::PluginManager::new(home.clone())),
             home,
             instance,
@@ -141,7 +168,7 @@ impl Registry {
             timer: Some(timer),
         })
     }
-    pub async fn current_engine(&self) -> anyhow::Result<fae_engine::EngineAdapters> {
+    pub async fn current_engine(self: &Arc<Self>) -> anyhow::Result<fae_engine::EngineAdapters> {
         let snapshot = self.plugins.snapshot();
         let mut current = self.engine.lock().await;
         if let Some((_, adapters)) = current.iter().find(|(s, _)| Arc::ptr_eq(s, &snapshot)) {
@@ -155,7 +182,7 @@ impl Registry {
         Ok(adapters)
     }
     async fn build_generation(
-        &self,
+        self: &Arc<Self>,
         snapshot: Arc<fae_agent::plugin::PluginSnapshot>,
     ) -> anyhow::Result<fae_engine::EngineAdapters> {
         super::engine::build_engine_with_snapshot(
@@ -164,6 +191,7 @@ impl Registry {
             self.timer.clone(),
             self.plugins.clone(),
             snapshot,
+            self.session_runtime(),
         )
         .await
     }
@@ -342,7 +370,7 @@ impl Registry {
                 && !entry.closing
                 && match principal {
                     Some(p) => entry.open.binding.as_ref() == Some(p),
-                    None => entry.open.binding.is_none(),
+                    None => entry.allow_sdk_access && entry.open.binding.is_none(),
                 }
         });
         let entry = matches
@@ -478,7 +506,11 @@ impl Registry {
                 state
                     .entries
                     .values()
-                    .find(|entry| entry.key.session == session && entry.open.binding.is_none())
+                    .find(|entry| {
+                        entry.key.session == session
+                            && entry.allow_sdk_access
+                            && entry.open.binding.is_none()
+                    })
                     .map(|entry| {
                         if entry.key != key || entry.closing {
                             return Err(ProtocolError::new(
@@ -496,12 +528,6 @@ impl Registry {
             if let Some((handle, tx)) = existing {
                 use fae_agent::protocol::{ResponseMessage, ResponsePayload, ServerFrame};
                 let summary = handle.read_summary();
-                if explicit_id.is_some() && summary.session_config.target != create.target {
-                    return Err(ProtocolError::new(
-                        "session_binding_conflict",
-                        "Session belongs to another target",
-                    ));
-                }
                 let response = ResponseMessage::success(
                     &request,
                     Some(handle.key().session_id),
@@ -515,10 +541,24 @@ impl Registry {
             }
         }
         let store = SessionWorkspace::new(&self.home, &key)?;
-        let saved = store.saved()?;
-        if explicit_id.is_some()
-            && let Some(StoredSessionConfig::Snapshot(entry)) = &saved
-            && entry.summary.session_config.target != create.target
+        let saved = fae_engine::SessionRuntime::with_host_dir(&self.home)
+            .read_session_entry(&key.target, &key.user, &key.session)
+            .map_err(|e| ProtocolError::new("storage_failed", e))?;
+        if principal.is_none()
+            && saved
+                .as_ref()
+                .is_some_and(|entry| entry.internal_channel.is_some())
+        {
+            return Err(ProtocolError::new(
+                "session_not_found",
+                "Session does not exist",
+            ));
+        }
+        if let Some(entry) = &saved
+            && entry
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.id() != key.target || owner != &key.owner())
         {
             return Err(ProtocolError::new(
                 "session_binding_conflict",
@@ -527,7 +567,10 @@ impl Registry {
         }
         let workspace = store.resolve(
             create.workspace.as_deref().map(std::path::Path::new),
-            saved.as_ref().map(|value| value.workspace()),
+            saved
+                .as_ref()
+                .map(|entry| std::path::Path::new(&entry.summary.session_config.workspace.root))
+                .filter(|path| !path.as_os_str().is_empty()),
         )?;
         let open = StoredSessionSpec {
             target: definition.clone(),
@@ -536,69 +579,14 @@ impl Registry {
             binding: principal.clone(),
             resume: None,
         };
-        let stream = wd_tools::uuid::v4();
-        let (tx, rx) = mpsc::channel(512);
-        let (done, closed) = tokio::sync::watch::channel(None);
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.stopping || state.entries.len() >= 32 {
-                return Err(ProtocolError::new(
-                    "resource_exhausted",
-                    "At most 32 sessions may be retained",
-                ));
-            }
-            if state.entries.values().any(|e| {
-                e.key.session == session
-                    && (e.key.user == user || (open_or_create && e.open.binding.is_none()))
-            }) {
-                return Err(ProtocolError::new(
-                    "session_binding_conflict",
-                    "Session already exists; use get",
-                ));
-            }
-            self.persist_lark_binding(&open, &key)?;
-            state.entries.insert(
-                key.logical(),
-                Entry {
-                    handle: None,
-                    timer: false,
-                    closed,
-                    key: key.clone(),
-                    open,
-                    stream: stream.clone(),
-                    tx: tx.clone(),
-                    leased: false,
-                    leases: HashSet::new(),
-                    pending_admission: false,
-                    admission_target: None,
-                    closing: false,
-                    disconnected: Some(Instant::now()),
-                },
-            );
-        }
-        let info = SessionFacts {
-            target_id: target,
-            name: create.name.clone(),
-            user_id: user,
-            model,
-            session_id: session,
-            workspace,
+        let origin = if tui_session_route {
+            fae_agent::SessionOrigin::Tui
+        } else {
+            fae_agent::SessionOrigin::Sdk
         };
-        let mut actor = Actor::new(
-            self.clone(),
-            key.clone(),
-            stream,
-            definition,
-            info,
-            builder,
-            tx.clone(),
-            done,
-        );
-        actor.configure(create, saved);
-        if let Some(binding) = principal {
-            actor.bind_lark_environment(binding);
-        }
-        tokio::spawn(actor.run(rx));
+        let saved = saved.map(|entry| StoredSessionConfig::Snapshot(Box::new(entry)));
+        let tx =
+            self.register_actor(key.clone(), open, model, create, saved, origin, None, true)?;
         let (reply, completed) = oneshot::channel();
         tx.send(Command::Create {
             request,
@@ -612,6 +600,94 @@ impl Registry {
             .map_err(|e| ProtocolError::new("internal_error", e))?;
         requests.push(rid, content, response);
         Ok((key, tx))
+    }
+
+    fn register_actor(
+        self: &Arc<Self>,
+        key: Key,
+        open: StoredSessionSpec,
+        model: String,
+        create: &fae_agent::protocol::SessionCreateRequest,
+        saved: Option<StoredSessionConfig>,
+        origin: fae_agent::SessionOrigin,
+        internal_channel: Option<fae_agent::SessionChannelAccess>,
+        allow_sdk_access: bool,
+    ) -> Result<mpsc::Sender<Command>, ProtocolError> {
+        let stream = wd_tools::uuid::v4();
+        let (tx, rx) = mpsc::channel(512);
+        let (done, closed) = tokio::sync::watch::channel(None);
+        let workspace = open.workspace.clone().expect("resolved session workspace");
+        let definition = open.target.clone();
+        let principal = open.binding.clone();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stopping || state.entries.len() >= 32 {
+                return Err(ProtocolError::new(
+                    "resource_exhausted",
+                    "At most 32 sessions may be retained",
+                ));
+            }
+            if state.entries.values().any(|e| {
+                e.key.session == key.session
+                    && (e.key.user == key.user
+                        || (create.session_id.is_some()
+                            && origin != fae_agent::SessionOrigin::SessionTool
+                            && principal.is_none()
+                            && e.open.binding.is_none()))
+            }) {
+                return Err(ProtocolError::new(
+                    "session_binding_conflict",
+                    "Session already exists; use get",
+                ));
+            }
+            self.persist_lark_binding(&open, &key)?;
+            state.entries.insert(
+                key.logical(),
+                Entry {
+                    handle: None,
+                    coordinator: None,
+                    timer: false,
+                    closed,
+                    key: key.clone(),
+                    open,
+                    allow_sdk_access,
+                    stream: stream.clone(),
+                    tx: tx.clone(),
+                    leased: false,
+                    leases: HashSet::new(),
+                    pending_admission: false,
+                    admission_target: None,
+                    closing: false,
+                    disconnected: Some(Instant::now()),
+                },
+            );
+        }
+        let info = SessionFacts {
+            target_id: key.target.clone(),
+            name: create.name.clone(),
+            user_id: key.user.clone(),
+            model,
+            session_id: key.session.clone(),
+            workspace,
+        };
+        let mut actor = Actor::new(
+            self.clone(),
+            key.clone(),
+            stream,
+            definition,
+            info,
+            SingleAgentPlanBuilder::with_home_dir(&self.home),
+            tx.clone(),
+            done,
+        );
+        actor.configure(create, saved);
+        actor.set_origin(origin);
+        actor.set_internal_channel(internal_channel);
+        if let Some(binding) = principal {
+            actor.bind_lark_environment(binding);
+        }
+        tokio::spawn(actor.run(rx));
+        Ok(tx)
     }
     pub fn timer_capacity(&self) -> bool {
         let state = self.state.lock().unwrap();
@@ -709,10 +785,12 @@ impl Registry {
                 key.logical(),
                 Entry {
                     handle: None,
+                    coordinator: None,
                     timer: true,
                     closed,
                     key: key.clone(),
                     open,
+                    allow_sdk_access: true,
                     stream: stream.clone(),
                     tx: tx.clone(),
                     leased: false,

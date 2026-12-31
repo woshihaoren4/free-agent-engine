@@ -1,6 +1,6 @@
 # FAE 实现文档
 
-这组文档以仓库当前实现为准。使用和安装命令见 [FAE CLI](../../app/fae/README.md)，Python 接口和示例见 [插件 SDK](../../python/fae-plugin-py/README.md)。
+下表以仓库当前实现为准。使用和安装命令见 [FAE CLI](../../app/fae/README.md)，Python 接口和示例见 [插件 SDK](../../python/fae-plugin-py/README.md)。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -11,3 +11,7 @@
 | [定时器](timer.md) | Cron、工具契约、持久化与触发后的新会话 |
 | [图片能力](fae-image.md) | `fae-image` 的读写、编辑、绘制、分析与 `fae img` 文本预览 |
 | [Single Agent 上下文压缩](single-agent-compression.md) | 独立配置、分段预算、超限恢复与本轮输入保留 |
+
+## 设计提案
+
+- [Session 重设计](session-design.md)：会话状态、元信息、Runtime 管理接口与 Agent 工具。

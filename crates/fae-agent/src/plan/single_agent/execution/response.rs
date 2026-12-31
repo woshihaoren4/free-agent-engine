@@ -200,6 +200,12 @@ impl SingleAgentPlan {
                 return Ok(PlanNext::Tasks(vec![self.save_task().await?]));
             }
 
+            let callbacks = self.claim_callbacks(true)?;
+            if !callbacks.is_empty() {
+                return Ok(PlanNext::Tasks(vec![
+                    self.prepare_callbacks(callbacks).await?,
+                ]));
+            }
             self.finish_on_drop = true;
             self.ctx
                 .submit_result(Value::String(self.final_output.clone()))?;
@@ -265,7 +271,7 @@ impl SingleAgentPlan {
                     .unwrap_or(false);
             if !matches!(
                 self.template.tool_routes.get(&tool_name),
-                Some(CallableRoute::Agent { .. })
+                Some(CallableRoute::Agent { .. } | CallableRoute::Session { .. })
             ) {
                 self.emit(
                     tool_name.clone(),
@@ -356,27 +362,29 @@ impl SingleAgentPlan {
                     self.task(TaskType::Mcp, McpRequest::new(server, tool_name, arguments)),
                     PendingCallKind::Mcp,
                 )),
-                CallableRoute::Agent { sources } => {
-                    let call: SubAgentCall = serde_json::from_str(&arguments).map_err(|error| {
-                        anyhow::anyhow!("invalid `{AGENT_TOOL_NAME}` arguments: {error}")
-                    })?;
-                    anyhow::ensure!(
-                        !call.input.trim().is_empty(),
-                        "sub-agent input cannot be empty"
-                    );
-                    let source = sources.get(&call.agent_id).cloned().ok_or_else(|| {
-                        anyhow::anyhow!("sub-agent `{}` is not configured", call.agent_id)
-                    })?;
-                    let invocation = AgentToolInvocation::for_sub_agent(
-                        call.agent_id,
-                        source,
-                        self.template.agent.name.clone(),
-                        self.template.ancestor_agents.clone(),
-                    );
+                CallableRoute::Agent { sources } | CallableRoute::Session { sources } => {
+                    let args = serde_json::from_str::<Value>(&arguments).unwrap_or_default();
+                    let delegate = args["agent_id"].as_str().and_then(|agent_id| {
+                        sources.get(agent_id).cloned().map(|source| {
+                            AgentToolInvocation::for_sub_agent(
+                                agent_id.to_string(),
+                                source,
+                                self.template.agent.name.clone(),
+                                self.template.ancestor_agents.clone(),
+                            )
+                        })
+                    });
                     let task = self
                         .tool_task(
-                            ToolRequest::new(AGENT_TOOL_NAME.to_string(), arguments.clone())
-                                .with_invocation(ToolInvocation::Agent(invocation)),
+                            ToolRequest::new(tool_name.clone(), arguments.clone()).with_invocation(
+                                ToolInvocation::Session(SessionToolInvocation {
+                                    caller_agent_id: self.template.agent.name.clone(),
+                                    ancestors: self.template.ancestor_agents.clone(),
+                                    mode: self.template.sub_agent_mode,
+                                    call_id: call_id.clone(),
+                                    delegate,
+                                }),
+                            ),
                         )
                         .await?;
                     self.emit_with_task(

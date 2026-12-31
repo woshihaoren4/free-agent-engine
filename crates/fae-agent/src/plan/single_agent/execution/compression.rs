@@ -236,10 +236,23 @@ impl SingleAgentPlan {
         &self,
         request: CreateChatCompletionRequest,
     ) -> anyhow::Result<CreateChatCompletionRequest> {
-        self.template
+        let callbacks = request
+            .messages
+            .iter()
+            .filter(|message| super::callbacks::is_callback_prompt(message))
+            .cloned()
+            .collect::<Vec<_>>();
+        let request = self
+            .template
             .hook
             .on_model_req(&self.hook_context(None), request)
-            .await
+            .await?;
+        ensure_subsequence(
+            &request.messages,
+            callbacks.iter(),
+            "on_model_req removed or modified session callbacks",
+        )?;
+        Ok(request)
     }
 
     pub(super) async fn next_model_task(&mut self) -> anyhow::Result<TaskRequest> {
@@ -248,6 +261,14 @@ impl SingleAgentPlan {
             !self.ctx.state().current().is_terminal(),
             "input context finished"
         );
+        let callbacks = self.claim_callbacks(false)?;
+        if !callbacks.is_empty() {
+            return self.prepare_callbacks(callbacks).await;
+        }
+        self.build_model_task().await
+    }
+
+    pub(super) async fn build_model_task(&mut self) -> anyhow::Result<TaskRequest> {
         let request = self.model_hook(self.model_request()?).await?;
         let Some(config) = self.template.compression.clone() else {
             return self.send_model_task(request).await;
@@ -497,6 +518,8 @@ impl SingleAgentPlan {
             .min(512)
             .min((limit / 4).min(512) as u32);
         let system = self.system_messages();
+        let mut callbacks = Vec::new();
+        self.add_callback_prompt(&mut callbacks)?;
         let prompt = ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
             content: RECOVERY_PROMPT.into(),
             ..Default::default()
@@ -518,6 +541,7 @@ impl SingleAgentPlan {
             } else {
                 Vec::new()
             };
+            messages.extend(callbacks.iter().cloned());
             messages.push(prompt.clone());
             if keep_input {
                 messages.extend(inputs.iter().cloned());

@@ -76,6 +76,7 @@ pub(super) struct Call {
     pub(super) expanded: bool,
     owner: Option<Entry>,
     delegation: Option<Entry>,
+    is_delegation: bool,
     updated: usize,
 }
 
@@ -83,6 +84,43 @@ impl Call {
     pub(super) fn name(&self) -> &str {
         self.name.as_deref().unwrap_or("tool")
     }
+
+    pub(super) fn delegation_input(&self) -> Option<String> {
+        let args: serde_json::Value = serde_json::from_str(self.arguments.as_deref()?).ok()?;
+        let input = args.get("input")?;
+        if let Some(text) = input.as_str() {
+            return Some(text.to_owned());
+        }
+        let blocks: Vec<ContentBlock> = serde_json::from_value(input.clone()).ok()?;
+        Some(
+            blocks
+                .into_iter()
+                .map(|block| match block {
+                    ContentBlock::Text { text } => text,
+                    ContentBlock::Resource { resource } => format!("[{}]", resource.media_type),
+                    ContentBlock::Json { value } => value.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+fn is_agent_call(name: Option<&str>, agent: &str, event: &SessionEventData) -> bool {
+    if name == Some("agent") {
+        return true;
+    }
+    let SessionEventData::ToolCall { arguments, .. } = event else {
+        return false;
+    };
+    name == Some("session")
+        && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|args| {
+            args["operation"] == "run"
+                && args["steer"] != true
+                && args["agent_id"]
+                    .as_str()
+                    .is_some_and(|target| !target.is_empty() && target != agent)
+        })
 }
 
 #[derive(Default)]
@@ -297,6 +335,7 @@ impl ToolDisplay {
         );
         let name = tool_name.as_ref().filter(|name| !name.trim().is_empty());
         self.clock += 1;
+        let is_delegation = is_agent_call(name.map(String::as_str), agent, event);
         let index = *self.keys.entry(key).or_insert_with(|| {
             let index = self.calls.len();
             self.calls.push(Call {
@@ -309,9 +348,10 @@ impl ToolDisplay {
                 expanded: false,
                 owner: None,
                 delegation: None,
+                is_delegation,
                 updated: self.clock,
             });
-            if name.is_none_or(|name| name != "agent") {
+            if !is_delegation {
                 self.pending
                     .entry(delta.execution_id.clone())
                     .or_default()
@@ -319,7 +359,15 @@ impl ToolDisplay {
             }
             index
         });
+        if is_delegation && !self.calls[index].is_delegation {
+            // A replay can supply the arguments after an output-only event.
+            self.detach_call(index);
+            if let Some(pending) = self.pending.get_mut(&delta.execution_id) {
+                pending.retain(|(_, call)| *call != index);
+            }
+        }
         let call = &mut self.calls[index];
+        call.is_delegation |= is_delegation;
         if name.is_some() {
             call.name = name.cloned();
         }
@@ -361,7 +409,7 @@ impl ToolDisplay {
         task: Option<TaskId>,
     ) -> Option<Entry> {
         let call_state = &mut self.calls[call];
-        if call_state.name() != "agent" {
+        if !call_state.is_delegation {
             return None;
         }
         let new = call_state.delegation.is_none();
@@ -383,7 +431,12 @@ impl ToolDisplay {
             .and_then(|args| args.get("agent_id")?.as_str().map(str::to_owned));
         let target_changed = target != delegation.target;
         delegation.target = target;
-        if call_state.result.is_some() {
+        if let Some(result) = &call_state.result
+            && !(call_state.name() == "session"
+                && serde_json::from_str::<serde_json::Value>(result).is_ok_and(|receipt| {
+                    receipt["status"] == "started" && receipt["callback_id"].is_string()
+                }))
+        {
             delegation.result_entry.get_or_insert(message_entry);
         }
         let show_at_message = new || delegation.result_entry == Some(message_entry);
@@ -478,9 +531,7 @@ impl ToolDisplay {
         let moves: Vec<_> = self
             .keys
             .iter()
-            .filter(|((exec, _, _), index)| {
-                exec == execution && self.calls[**index].name() != "agent"
-            })
+            .filter(|((exec, _, _), index)| exec == execution && !self.calls[**index].is_delegation)
             .filter_map(|((exec, inv, _), &index)| {
                 let previous = self.calls[index].owner?;
                 let owner = self.delegation_owner(&(exec.clone(), inv.clone()));
@@ -489,28 +540,34 @@ impl ToolDisplay {
                 {
                     return None;
                 }
-                Some((inv.clone(), index, previous))
+                Some((inv.clone(), index))
             })
             .collect();
-        for (invocation, index, previous) in moves {
-            let list = self.lists.get_mut(&previous).expect("attached tool list");
-            list.calls.retain(|&call| call != index);
-            if let Some(&recent) = list
-                .calls
-                .iter()
-                .max_by_key(|&&call| self.calls[call].updated)
-            {
-                list.recent = recent;
-            } else {
-                self.lists.remove(&previous);
-            }
-            self.calls[index].owner = None;
+        for (invocation, index) in moves {
+            self.detach_call(index);
             self.pending
                 .entry(execution.clone())
                 .or_default()
                 .push((invocation, index));
         }
         self.attach_pending(execution, None);
+    }
+
+    fn detach_call(&mut self, index: usize) {
+        let Some(owner) = self.calls[index].owner.take() else {
+            return;
+        };
+        let list = self.lists.get_mut(&owner).expect("attached tool list");
+        list.calls.retain(|&call| call != index);
+        if let Some(&recent) = list
+            .calls
+            .iter()
+            .max_by_key(|&&call| self.calls[call].updated)
+        {
+            list.recent = recent;
+        } else {
+            self.lists.remove(&owner);
+        }
     }
 
     fn owner(&self, execution: &ExecutionId, invocation: &InvocationId) -> Option<Entry> {
@@ -609,6 +666,23 @@ mod tests {
 
     fn id(value: &str) -> InvocationId {
         InvocationId::new(value).unwrap()
+    }
+
+    #[test]
+    fn session_management_calls_stay_in_the_callers_tool_list() {
+        for args in [
+            r#"{"operation":"get"}"#,
+            r#"{"operation":"list"}"#,
+            r#"{"operation":"update","name":"title"}"#,
+            r#"{"operation":"run","agent_id":"worker","steer":true}"#,
+            r#"{"operation":"run","agent_id":"parent"}"#,
+        ] {
+            let event = SessionEventData::ToolCall {
+                call_id: "call".into(),
+                arguments: args.into(),
+            };
+            assert!(!is_agent_call(Some("session"), "parent", &event));
+        }
     }
 
     fn invocation(

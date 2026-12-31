@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::{
     ContextData, Ctx, ExecutionId, ExecutionOutcome, ExecutionSettings, ExecutionView, InputRecord,
-    InvocationId, InvocationView, RequestId,
+    InvocationId, InvocationView, RequestId, SessionAdmission, SessionMetadataUpdate,
     protocol::{Content, SessionSummary},
 };
 
@@ -21,6 +21,8 @@ pub enum SessionControlError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Storage(String),
 }
 
 pub type ControlResult<T> = Result<T, SessionControlError>;
@@ -29,6 +31,7 @@ pub type ControlResult<T> = Result<T, SessionControlError>;
 pub struct ExecutionEnvironment {
     pub origin: Option<String>,
     pub timer: Option<Arc<crate::TimerExecutionBinding>>,
+    pub session_tools: Option<Arc<crate::SessionToolContext>>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +117,36 @@ pub trait SessionControl: std::fmt::Debug + Send + Sync + 'static {
         reservation: &str,
         update: crate::protocol::ConfigUpdateRequest,
     ) -> ControlResult<crate::SessionConfig>;
+    fn commit_config_with_metadata(
+        &self,
+        reservation: &str,
+        update: crate::protocol::ConfigUpdateRequest,
+        _metadata: SessionMetadataUpdate,
+    ) -> ControlResult<crate::SessionConfig> {
+        self.commit_config(reservation, update)
+    }
     fn commit_clear(&self, reservation: &str) -> ControlResult<()>;
     fn archive(&self) -> ControlResult<crate::SessionConfig>;
+    fn update_metadata(&self, _update: SessionMetadataUpdate) -> ControlResult<()> {
+        Err(SessionControlError::Invalid(
+            "session management is unavailable".into(),
+        ))
+    }
+    fn register_callback(
+        &self,
+        record: crate::SessionCallbackRecord,
+    ) -> ControlResult<crate::SessionCallbackRecord>;
+    fn callback(&self, id: &RequestId, caller: &str) -> Option<crate::SessionCallbackRecord>;
+    fn reject_callback(&self, id: &RequestId) -> ControlResult<()>;
+    fn confirm_callback(&self, id: &RequestId, execution: &ExecutionId) -> ControlResult<()>;
+    fn claim_callbacks(
+        &self,
+        execution: &ExecutionId,
+        invocation: &InvocationId,
+        caller: &str,
+        limit: usize,
+        close_if_empty: bool,
+    ) -> ControlResult<Vec<crate::SessionCallback>>;
     fn execution(&self, expected: Option<&ExecutionId>) -> ControlResult<ExecutionView>;
     fn prepare(&self, settings: ExecutionSettings) -> ControlResult<ExecutionHandle>;
     fn prepare_with_environment(
@@ -123,6 +154,14 @@ pub trait SessionControl: std::fmt::Debug + Send + Sync + 'static {
         settings: ExecutionSettings,
         environment: ExecutionEnvironment,
     ) -> ControlResult<ExecutionHandle>;
+    fn prepare_admission(
+        &self,
+        settings: ExecutionSettings,
+        environment: ExecutionEnvironment,
+        _admission: Option<SessionAdmission>,
+    ) -> ControlResult<ExecutionHandle> {
+        self.prepare_with_environment(settings, environment)
+    }
     fn running(&self, execution_id: &ExecutionId) -> ControlResult<()>;
     fn steer(
         &self,
@@ -130,6 +169,16 @@ pub trait SessionControl: std::fmt::Debug + Send + Sync + 'static {
         request_id: RequestId,
         content: Content,
     ) -> ControlResult<InputRecord>;
+    fn steer_with_metadata(
+        &self,
+        execution_id: &ExecutionId,
+        request_id: RequestId,
+        content: Content,
+        _metadata: SessionMetadataUpdate,
+        _run_fingerprint: Option<String>,
+    ) -> ControlResult<InputRecord> {
+        self.steer(execution_id, request_id, content)
+    }
     fn take_inputs(&self, execution_id: &ExecutionId) -> ControlResult<Vec<QueuedInput>>;
     fn initial_input(&self, execution_id: &ExecutionId) -> ControlResult<Option<RequestId>>;
     fn stop(&self, execution_id: &ExecutionId, reason: String) -> ControlResult<bool>;
